@@ -958,12 +958,15 @@ class ChatClient:
                 pass
 
     def stream_chat(self, body: bytes, cancel_event, on_delta,
-                    on_warning=None) -> dict:
+                    on_warning=None, on_reasoning=None) -> dict:
         if len(body) > MAX_CHAT_REQUEST_BYTES:
             raise ChatError("chat request exceeds size limit", "REQUEST_TOO_LARGE")
         warnings: list = []
         emitted_chars = 0
+        reasoning_chars = 0
+        reasoning_truncated = False
         completion_tokens = None
+        reasoning_tokens = None
         saw_done = False
         disconnected = False
         truncated = False
@@ -995,6 +998,59 @@ class ChatClient:
             except Exception:
                 return False
             return not truncated
+
+        def emit_reasoning(text: str) -> None:
+            nonlocal reasoning_chars, reasoning_truncated
+            if not text:
+                return
+            remaining = self.max_response_chars - reasoning_chars
+            if remaining <= 0:
+                reasoning_truncated = True
+                return
+            if len(text) > remaining:
+                text = text[:remaining]
+                reasoning_truncated = True
+            reasoning_chars += len(text)
+            if on_reasoning is not None:
+                try:
+                    on_reasoning(text)
+                except Exception:
+                    pass
+
+        def read_usage(usage) -> None:
+            nonlocal completion_tokens, reasoning_tokens
+            if not isinstance(usage, dict):
+                return
+            ct = usage.get("completion_tokens")
+            if isinstance(ct, int) and ct >= 0:
+                completion_tokens = ct
+            rt = None
+            details = usage.get("completion_tokens_details")
+            if isinstance(details, dict):
+                candidate = details.get("reasoning_tokens")
+                if isinstance(candidate, int) and candidate >= 0:
+                    rt = candidate
+            if rt is None:
+                candidate = usage.get("reasoning_tokens")
+                if isinstance(candidate, int) and candidate >= 0:
+                    rt = candidate
+            if rt is not None:
+                reasoning_tokens = rt
+
+        def delta_parts(obj: dict):
+            delta = obj.get("delta")
+            if not isinstance(delta, dict):
+                delta = obj.get("message")
+            if not isinstance(delta, dict):
+                return None, None
+            reasoning = delta.get("reasoning_content")
+            if not isinstance(reasoning, str):
+                r_alt = delta.get("reasoning")
+                reasoning = r_alt if isinstance(r_alt, str) else None
+            content = delta.get("content")
+            if not isinstance(content, str):
+                content = None
+            return reasoning, content
 
         conn = http.client.HTTPConnection(self.host, self.port,
                                           timeout=CHAT_CONNECT_TIMEOUT)
@@ -1039,23 +1095,16 @@ class ChatClient:
                     else:
                         msg = str(err)
                     raise ChatError(sanitize_untrusted(msg, 300, 300), "UPSTREAM_ERROR")
-                usage = obj.get("usage")
-                if isinstance(usage, dict):
-                    ct = usage.get("completion_tokens")
-                    if isinstance(ct, int) and ct >= 0:
-                        completion_tokens = ct
+                read_usage(obj.get("usage"))
                 choices = obj.get("choices")
                 if isinstance(choices, list):
                     for choice in choices:
                         if not isinstance(choice, dict):
                             continue
-                        delta = choice.get("delta")
-                        if not isinstance(delta, dict):
-                            delta = choice.get("message")
-                        if not isinstance(delta, dict):
-                            continue
-                        content = delta.get("content")
-                        if isinstance(content, str) and content:
+                        reasoning, content = delta_parts(choice)
+                        if reasoning:
+                            emit_reasoning(reasoning)
+                        if content:
                             if not emit(content):
                                 return False
                 return True
@@ -1073,12 +1122,12 @@ class ChatClient:
                 if isinstance(obj, dict):
                     choices = obj.get("choices")
                     if isinstance(choices, list) and choices and isinstance(choices[0], dict):
-                        msg = choices[0].get("message")
-                        if isinstance(msg, dict) and isinstance(msg.get("content"), str):
-                            emit(msg.get("content"))
-                    usage = obj.get("usage")
-                    if isinstance(usage, dict) and isinstance(usage.get("completion_tokens"), int):
-                        completion_tokens = usage.get("completion_tokens")
+                        reasoning, content = delta_parts(choices[0])
+                        if reasoning:
+                            emit_reasoning(reasoning)
+                        if content:
+                            emit(content)
+                    read_usage(obj.get("usage"))
                 return True
             return True
 
@@ -1218,17 +1267,23 @@ class ChatClient:
             if not saw_done and sse_seen and emitted_chars > 0 and not disconnected:
                 disconnected = True
                 warn("upstream disconnected before [DONE]; response may be incomplete")
-            if not sse_seen and not saw_done and emitted_chars == 0 and not disconnected:
+            if emitted_chars == 0 and reasoning_chars > 0 and not disconnected:
+                warn("model returned reasoning only (no final answer content)")
+            elif not sse_seen and not saw_done and emitted_chars == 0 and not disconnected:
                 warn("upstream returned no content")
+            if reasoning_truncated:
+                warn("reasoning display truncated at the UI output limit")
             if truncated:
                 warn("response truncated at the UI output limit")
             return {
                 "completion_tokens": completion_tokens,
+                "reasoning_tokens": reasoning_tokens,
                 "saw_done": saw_done,
                 "disconnected": disconnected,
                 "truncated": truncated,
                 "warnings": warnings,
                 "output_chars": emitted_chars,
+                "reasoning_chars": reasoning_chars,
                 "content_type": content_type,
             }
         finally:
@@ -1336,6 +1391,8 @@ class TuiApp:
         self.chat_client = None
         self.chat_stats = ""
         self.chat_worker = None
+        self.chat_had_reasoning = False
+        self.chat_had_content = False
 
         self.tasks: dict = {}
         self.worker_threads: list = []
@@ -1650,8 +1707,29 @@ class TuiApp:
                 self.exit_reason = "stopped_verified" if verified else "teardown_unverified"
                 self._running = False
             return
+        if kind == "chat_reasoning":
+            text = event.get("text") or ""
+            if text:
+                if not self.chat_had_reasoning:
+                    self.append_chat("assistant> [thinking] ")
+                    self.chat_had_reasoning = True
+                self.append_chat(text)
+            return
         if kind == "chat_chunk":
-            self.append_chat(event.get("text") or "")
+            text = event.get("text") or ""
+            if text:
+                if not self.chat_had_content:
+                    if self.chat_had_reasoning:
+                        self.append_chat("\nassistant> ")
+                    else:
+                        self.append_chat("assistant> ")
+                    self.chat_had_content = True
+                self.append_chat(text)
+            return
+        if kind == "chat_warning":
+            text = event.get("text") or ""
+            if text:
+                self.append_chat(text)
             return
         if kind == "chat_done":
             self.chat_in_progress = False
@@ -1663,6 +1741,10 @@ class TuiApp:
                 self._set_notice(
                     f"Chat error: {sanitize_untrusted(meta.get('error'), 300, 300)}",
                     "error")
+            else:
+                if (self.chat_had_reasoning and not self.chat_had_content and
+                        not meta.get("reasoning_only_warned")):
+                    self.append_chat("\n[no final answer content]\n")
             return
         if kind == "chat_error":
             self.chat_in_progress = False
@@ -1800,7 +1882,9 @@ class TuiApp:
     def format_chat_stats(self, meta: dict) -> str:
         first = meta.get("first_token_seconds")
         speed = meta.get("decode_tokens_per_second")
-        tokens = meta.get("completion_tokens")
+        visible = meta.get("visible_tokens")
+        total = meta.get("completion_tokens")
+        reasoning = meta.get("reasoning_tokens")
         parts = []
         if first is not None:
             try:
@@ -1814,8 +1898,15 @@ class TuiApp:
                 parts.append(f"decode {float(speed):.1f} tok/s")
             except (TypeError, ValueError):
                 pass
-        if tokens is not None:
-            parts.append(f"{_safe(tokens, 20)} tokens")
+        if reasoning:
+            if visible:
+                parts.append(f"{_safe(visible, 20)} visible (+{_safe(reasoning, 20)} reasoning) tokens")
+            else:
+                parts.append(f"reasoning only ({_safe(reasoning, 20)} tokens, no final content)")
+        elif visible is not None:
+            parts.append(f"{_safe(visible, 20)} tokens")
+        elif total is not None:
+            parts.append(f"{_safe(total, 20)} tokens")
         if meta.get("truncated"):
             parts.append("truncated")
         if meta.get("disconnected"):
@@ -2072,12 +2163,14 @@ class TuiApp:
         except ChatError as exc:
             self._set_notice(f"Chat request rejected: {exc}", "error")
             return
-        self.append_chat(f"\nyou> {cleaned}\nassistant> ")
+        self.append_chat(f"\nyou> {cleaned}\n")
         self.chat_messages.append({"role": "user", "content": cleaned})
         self.input_buffer = ""
         self.line_buffer = ""
         self.chat_in_progress = True
         self.chat_stats = ""
+        self.chat_had_reasoning = False
+        self.chat_had_content = False
         self.chat_cancel_event = threading.Event()
         cancel_event = self.chat_cancel_event
         try:
@@ -2095,12 +2188,24 @@ class TuiApp:
                                   max_line_chars=1000)
         output_chars = [0]
         first_tokens = [None]
+        reasoning_sanitizer = TextSanitizer(max_chars=MAX_CHAT_RESPONSE_CHARS,
+                                            max_line_chars=1000)
         assistant_parts: list = []
+        warnings_seen: list = []
 
-        def on_delta(text_part: str) -> None:
+        def mark_first() -> None:
             if first_tokens[0] is None:
                 first_tokens[0] = self.clock() - start
                 meta_box["first_token_seconds"] = first_tokens[0]
+
+        def on_reasoning(text_part: str) -> None:
+            mark_first()
+            safe = reasoning_sanitizer.feed(text_part)
+            if safe:
+                self.events.put({"type": "chat_reasoning", "text": safe})
+
+        def on_delta(text_part: str) -> None:
+            mark_first()
             output_chars[0] += len(text_part)
             assistant_parts.append(text_part)
             safe = sanitizer.feed(text_part)
@@ -2108,29 +2213,60 @@ class TuiApp:
                 self.events.put({"type": "chat_chunk", "text": safe})
 
         def on_warning(msg: str) -> None:
+            safe_msg = sanitize_untrusted(msg, 300, 300)
+            warnings_seen.append(safe_msg)
             self.events.put({
-                "type": "chat_chunk",
-                "text": f"\n[stream warning] {sanitize_untrusted(msg, 300, 300)}\n",
+                "type": "chat_warning",
+                "text": f"\n[stream warning] {safe_msg}\n",
             })
 
         def worker():
             try:
                 meta = client.stream_chat(body, cancel_event, on_delta,
-                                          on_warning=on_warning)
+                                          on_warning=on_warning,
+                                          on_reasoning=on_reasoning)
+                tail = reasoning_sanitizer.finish()
+                if tail:
+                    self.events.put({"type": "chat_reasoning", "text": tail})
                 tail = sanitizer.finish()
                 if tail:
                     self.events.put({"type": "chat_chunk", "text": tail})
                 now = self.clock()
                 elapsed_decode = max(
                     0.001, (now - start) - (first_tokens[0] or (now - start)))
-                tokens = meta.get("completion_tokens")
-                if not isinstance(tokens, int) or tokens <= 0:
-                    tokens = max(0, int(output_chars[0] / 4.0))
-                speed = (tokens / elapsed_decode) if (tokens and output_chars[0]) else 0.0
+                total_tokens = meta.get("completion_tokens")
+                reasoning_chars = int(meta.get("reasoning_chars") or 0)
+                reasoning_est = (max(1, (reasoning_chars + 3) // 4)
+                                 if reasoning_chars else None)
+                reasoning_tokens = meta.get("reasoning_tokens")
+                if not isinstance(reasoning_tokens, int) or reasoning_tokens < 0:
+                    reasoning_tokens = reasoning_est
+                if (isinstance(total_tokens, int) and total_tokens > 0 and
+                        reasoning_tokens is not None):
+                    visible_tokens = max(0, total_tokens - reasoning_tokens)
+                elif (isinstance(total_tokens, int) and total_tokens > 0 and
+                      not reasoning_chars):
+                    visible_tokens = total_tokens
+                elif output_chars[0]:
+                    visible_tokens = max(1, (output_chars[0] + 3) // 4)
+                else:
+                    visible_tokens = 0
+                if (reasoning_tokens is not None and reasoning_tokens > 0 and
+                        isinstance(total_tokens, int) and total_tokens >= reasoning_tokens and
+                        visible_tokens == 0 and output_chars[0] > 0):
+                    visible_tokens = 1
+                speed = (visible_tokens / elapsed_decode
+                         if (visible_tokens and output_chars[0]) else None)
                 meta.update(meta_box)
-                meta["completion_tokens"] = tokens
-                meta["decode_tokens_per_second"] = round(speed, 2)
+                meta["visible_tokens"] = visible_tokens
+                meta["reasoning_tokens"] = reasoning_tokens
+                meta["completion_tokens"] = total_tokens
+                meta["decode_tokens_per_second"] = (round(speed, 2)
+                                                    if speed is not None else None)
                 meta["output_chars"] = output_chars[0]
+                if not output_chars[0] and reasoning_chars:
+                    meta["reasoning_only_warned"] = any(
+                        "reasoning only" in w for w in warnings_seen)
                 if assistant_parts:
                     self.chat_messages.append({
                         "role": "assistant",
@@ -2141,6 +2277,9 @@ class TuiApp:
                     self.chat_messages = self.chat_messages[-MAX_CHAT_HISTORY_MESSAGES:]
                 self.events.put({"type": "chat_done", "meta": meta})
             except ChatCancelled:
+                tail = reasoning_sanitizer.finish()
+                if tail:
+                    self.events.put({"type": "chat_reasoning", "text": tail})
                 tail = sanitizer.finish()
                 if tail:
                     self.events.put({"type": "chat_chunk", "text": tail})

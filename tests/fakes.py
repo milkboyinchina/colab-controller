@@ -250,9 +250,13 @@ class FakeChatServer:
     def __init__(self, mode: str = "ok", chunks=None, delay: float = 0.0,
                  content: str = "hello world", include_done: bool = True,
                  header_delay: float = 0.0, initial_delay: float = 0.0,
-                 gate_after_first=None):
+                 gate_after_first=None, reasoning_chunks=None,
+                 usage_completion_tokens=None, usage_reasoning_tokens=None):
         self.mode = mode
         self.chunks = list(chunks) if chunks is not None else [content]
+        self.reasoning_chunks = list(reasoning_chunks) if reasoning_chunks is not None else []
+        self.usage_completion_tokens = usage_completion_tokens
+        self.usage_reasoning_tokens = usage_reasoning_tokens
         self.delay = float(delay)
         self.header_delay = float(header_delay)
         self.initial_delay = float(initial_delay)
@@ -344,6 +348,10 @@ class FakeChatServer:
         payload = {"choices": [{"delta": {"content": text}}]}
         return ("data: " + json.dumps(payload, ensure_ascii=False) + "\n\n").encode("utf-8")
 
+    def _sse_reasoning(self, text: str) -> bytes:
+        payload = {"choices": [{"delta": {"reasoning_content": text}}]}
+        return ("data: " + json.dumps(payload, ensure_ascii=False) + "\n\n").encode("utf-8")
+
     def _handle(self, conn):
         try:
             request_line, headers, body = self._read_request(conn)
@@ -426,17 +434,35 @@ class FakeChatServer:
                 if self.include_done:
                     self._send(conn, b"data: [DONE]\n\n")
             else:
+                for token in self.reasoning_chunks:
+                    if self._stop.is_set():
+                        break
+                    if not self._send(conn, self._sse_reasoning(token)):
+                        break
+                    if self.delay:
+                        time.sleep(self.delay)
                 for idx, token in enumerate(self.chunks):
                     if self._stop.is_set():
                         break
                     if not self._send(conn, self._sse(token)):
                         break
-                    if idx == 0 and self.gate_after_first is not None:
+                    if (idx == 0 and self.gate_after_first is not None and
+                            not self.reasoning_chunks):
                         self.gate_after_first.wait(timeout=3.0)
                     if self.delay:
                         time.sleep(self.delay)
                 if self.include_done:
-                    usage = {"choices": [], "usage": {"completion_tokens": len(self.chunks)}}
+                    total = (self.usage_completion_tokens
+                             if self.usage_completion_tokens is not None
+                             else len(self.chunks) + len(self.reasoning_chunks))
+                    usage_obj = {"completion_tokens": total}
+                    if self.reasoning_chunks:
+                        reasoning_total = (self.usage_reasoning_tokens
+                                           if self.usage_reasoning_tokens is not None
+                                           else len(self.reasoning_chunks))
+                        usage_obj["completion_tokens_details"] = {
+                            "reasoning_tokens": reasoning_total}
+                    usage = {"choices": [], "usage": usage_obj}
                     self._send(conn, b"data: " + json.dumps(usage).encode() + b"\n\n")
                     self._send(conn, b"data: [DONE]\n\n")
         except OSError:

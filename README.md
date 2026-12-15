@@ -630,7 +630,11 @@ Screens/actions:
 - **Chat:** direct loopback streaming (`127.0.0.1:<TUNNEL_PORT>/v1/chat/completions`)
   with proxies ignored, redirects rejected, no credentials, bounded request
   input/history, bounded sanitized scrollback, cancellation-aware timeouts,
-  partial-chunk/disconnect handling, first-token time and decode speed. Leaving
+  partial-chunk/disconnect handling, first-token time and decode speed.
+  Reasoning content (`reasoning_content`) is shown separately as
+  `assistant> [thinking] ...`; decode speed uses visible answer tokens only
+  (`N visible (+M reasoning) tokens`), and a reasoning-only completion is
+  labeled clearly instead of reporting a bogus tokens/second figure. Leaving
   chat or pressing Esc cancels the active response and closes the upstream
   connection.
 - **Sanitization:** model output, status/errors and journal fields are stripped
@@ -696,6 +700,14 @@ sessions (2.12–2.15 CU/hr effective against 2.17 advertised); the earlier
 1.41 CU / 49 min reading (1.72 CU/hr) was a settlement artifact, not a real
 discount. Always budget from the balance delta.
 
+**Settlement lag:** Colab's balance can settle minutes after teardown. A paid
+ledger row is written as `settlement: pending` with start/seen balances and
+marked with `*` in `ledger.md`; the recorded `cu_used` is provisional. Later
+`colabctl cost`, `down`, or `start`/budget checks reconcile it against the
+current balance (updating `cu_used`/rate/tok-per-CU when the balance drops) and
+mark it `settled` after a stable confirmation window or before the next start.
+No reconciliation runs while a session is active or teardown is unverified.
+
 `down` stops only `COLAB_SESSION`. If other sessions exist it warns and tells you
 to run `colabctl down --all`; the last line of a clean teardown is
 **`STOP CONFIRMED: 0 active assignments, no sessions listed`**.
@@ -725,7 +737,7 @@ Every row is a failure that has actually happened.
 |---|---|---|
 | `/health` returns **404** | Colab's `node` owns 8080 and 404s | `POLY_PORT=auto`, or any port but 8080 |
 | installer asks for Python 3.10+ *after installing it* | Colab's `python3` is 3.13 with no `ensurepip`; the apt fallback installs venv for 3.12 and `$PY` never changes | the shim in `bootstrap.sh` finds a capable interpreter by capability, not name |
-| `colab ssh` fails with **HTTP 429** | one ssh channel per runtime; the tunnel holds it | `colabctl shell` / `logs` close the tunnel first |
+| `colab ssh` fails with **HTTP 429** / “another colab ssh is connected” | one ssh channel per runtime; the tunnel or concurrent `up` worker holds it | `logs` serializes short ssh calls with a lock and retries 429 with backoff; `shell`/`logs` close the tunnel first; retry `logs` after `up` if still busy |
 | `install-launcher` says symlink refused | target or its `applications` parent is a symlink | remove the symlink or use the default XDG path, then re-run |
 | macOS double-click is blocked by Gatekeeper | downloaded archive has quarantine and the `.command` is unsigned | verify checksum; right-click Open / Privacy & Security, or `xattr -dr com.apple.quarantine` the checkout |
 | WSL2 endpoint not reachable from Windows | WSL localhost forwarding is not assumed | use TUI chat inside WSL or run the client in WSL |

@@ -475,7 +475,8 @@ class ErrorMappingTests(BaseCase):
         self.assertIn("could not read RAM", err.getvalue())
         # Fresh hosts have no default ~/.ssh/id_ed25519: every colab ssh call
         # must pass the dedicated --identity explicitly.
-        with mock.patch.object(self.mod, "run") as run_mock:
+        ok = subprocess.CompletedProcess(["colab", "ssh"], 0, "", "")
+        with mock.patch.object(self.mod, "run", return_value=ok) as run_mock:
             self.mod.ssh("qwen4-t4", "true", identity="/tmp/custom_key")
         args = run_mock.call_args.args[0]
         self.assertEqual(args[:2], ["colab", "ssh"])
@@ -676,6 +677,33 @@ class JournalAndContractsTests(BaseCase):
         self.assertEqual(free_payload["plan"]["metering"], "account_dependent")
         self.assertIn("records", free_payload)
         self.assertIn("current", free_payload)
+
+    def test_logs_retries_http_429_and_serializes_ssh_lock(self):
+        cfg = self.cfg()
+        busy = subprocess.CompletedProcess(
+            ["colab", "ssh"], 1, "",
+            "HTTP 429: another colab ssh is connected to this runtime")
+        ok = subprocess.CompletedProcess(
+            ["colab", "ssh"], 0, "bootstrap log tail\n", "")
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(self.mod, "run",
+                               side_effect=[busy, ok]) as run_mock, \
+                mock.patch.object(self.mod, "load_cfg", return_value=cfg), \
+                mock.patch.object(self.mod, "tunnel_down"), \
+                mock.patch.object(self.mod, "ssh_identity",
+                                  return_value=Path("/tmp/key")), \
+                mock.patch.object(self.mod.time, "sleep") as sleep_mock, \
+                contextlib.redirect_stdout(out), \
+                contextlib.redirect_stderr(err):
+            code = self.mod.main(["logs"])
+        self.assertEqual(code, 0)
+        self.assertEqual(run_mock.call_count, 2)
+        sleep_mock.assert_called_once()
+        self.assertIn("bootstrap log tail", out.getvalue())
+        self.assertIn("HTTP 429", out.getvalue() + err.getvalue())
+        lock_path = self.root / "state" / "colab-ssh.lock"
+        self.assertTrue(lock_path.exists())
+        self.assertEqual(lock_path.stat().st_mode & 0o777, 0o600)
 
     def test_stop_timeout_records_uncertain_and_preserves_state(self):
         state = self.root / "state"

@@ -279,6 +279,52 @@ class DownTests(BaseCase):
         self.assertEqual(rows[0]["session"], "qwen4-t4")
         self.assertEqual(rows[0]["cu_used"], 2.5)
         self.assertEqual(rows[0]["accounting"], "cu")
+        self.assertEqual(rows[0]["settlement"], "pending")
+        self.assertEqual(rows[0]["balance_start"], 12.5)
+        self.assertEqual(rows[0]["balance_end_seen"], 10.0)
+        ledger_md = (self.root / "ledger.md").read_text(encoding="utf-8")
+        self.assertIn("Provisional cost", ledger_md)
+
+    def test_ledger_pending_settlement_reconciles_late_balance_drop(self):
+        self.seed_state()
+        fake = FakeColab(sessions=["qwen4-t4"], assignments=1,
+                         balance_cu=12.45)
+        self.mod.colab = fake
+        code, _out, _err = self.run_down(fake, ("--json",))
+        self.assertEqual(code, 0)
+        rows = self.mod.read_ledger()
+        self.assertEqual(rows[0]["cu_used"], 0.05)
+        self.assertEqual(rows[0]["settlement"], "pending")
+
+        # A late settlement drops the balance further (12.45 -> 12.28).
+        settled_balance = 12.28
+        fake.balance = settled_balance
+        state = self.root / "state"
+        (state / "started_at").write_text(str(int(time.time())),
+                                          encoding="utf-8")
+        self.assertEqual(self.mod.reconcile_pending_settlements(now=1000), [])
+        self.assertEqual(self.mod.read_ledger()[0]["cu_used"], 0.05)
+        (state / "started_at").unlink()
+
+        changed = self.mod.reconcile_pending_settlements(now=1000)
+        self.assertTrue(changed)
+        row = self.mod.read_ledger()[0]
+        self.assertEqual(row["cu_used"], 0.22)
+        self.assertEqual(row["settlement"], "pending")
+        self.assertEqual(row["balance_end_seen"], 12.28)
+        self.assertGreater(row["rate_cu_hr"], 0.1)
+        # Unchanged balance before the confirmation window keeps it pending.
+        self.assertEqual(
+            self.mod.reconcile_pending_settlements(now=1000 + 10), [])
+        settled = self.mod.reconcile_pending_settlements(
+            now=1000 + self.mod.SETTLEMENT_CONFIRM_SECONDS)
+        self.assertTrue(settled)
+        row = self.mod.read_ledger()[0]
+        self.assertEqual(row["settlement"], "settled")
+        self.assertEqual(row["cu_used"], 0.22)
+        self.assertIn("settlement_settled_at", row)
+        self.assertNotIn("Provisional cost",
+                         (self.root / "ledger.md").read_text(encoding="utf-8"))
 
     def test_down_unverified_preserves_state_and_does_not_finalize_ledger(self):
         before = self.seed_state()

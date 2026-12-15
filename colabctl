@@ -73,6 +73,10 @@ CLIENT_WAIT_TIMEOUT = 45 * 60.0
 OP_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{7,79}$")
 RUNTIME_READY_TIMEOUT = 180.0
 RUNTIME_PROBE_INTERVAL = 3.0
+SETTLEMENT_CONFIRM_SECONDS = 180.0
+SSH_BUSY_RETRIES = 5
+SSH_BUSY_DELAY = 2.0
+_UNSET = object()
 
 STATES = ("STOPPED", "STARTING", "READY", "DEGRADED", "STOPPING", "ERROR")
 
@@ -735,13 +739,86 @@ def run(args, check: bool = True, timeout=None) -> subprocess.CompletedProcess:
     return proc
 
 
+@contextlib.contextmanager
+def colab_ssh_lock():
+    """Serialize short `colab ssh` commands across local processes.
+
+    Colab's runtime allows only one SSH channel at a time; concurrent `logs`
+    during `up` can otherwise race the worker's ssh calls and hit HTTP 429.
+    """
+    ensure_state_dir()
+    path = STATE / "colab-ssh.lock"
+    try:
+        fd = os.open(str(path), os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+        except OSError:
+            pass
+        handle = os.fdopen(fd, "a+")
+    except OSError:
+        yield
+        return
+    try:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+        except OSError:
+            pass
+        yield
+    finally:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        try:
+            handle.close()
+        except OSError:
+            pass
+
+
+def _is_ssh_busy_output(proc) -> bool:
+    stdout = getattr(proc, "stdout", "")
+    stderr = getattr(proc, "stderr", "")
+    if not isinstance(stdout, str):
+        stdout = ""
+    if not isinstance(stderr, str):
+        stderr = ""
+    text = (stdout + "\n" + stderr).lower()
+    return bool(re.search(
+        r"(?<!\d)429(?!\d)|too many requests|too many active sessions|"
+        r"too many ssh|only one ssh|another colab ssh|colab ssh is connected|"
+        r"ssh channel[^\\n]*busy", text))
+
+
 def ssh(session: str, script: str, check: bool = True, timeout=None,
         identity=None) -> subprocess.CompletedProcess:
     if not identity:
         fail("CONFIG_INVALID", "SSH identity was not resolved for colab ssh")
-    return run(["colab", "ssh", "--identity", str(identity),
-                "-s", session, "--", "sh", "-lc", script],
-               check=check, timeout=timeout)
+    argv = ["colab", "ssh", "--identity", str(identity),
+            "-s", session, "--", "sh", "-lc", script]
+    attempts = max(1, int(SSH_BUSY_RETRIES) + 1)
+    proc = None
+    for attempt in range(attempts):
+        with colab_ssh_lock():
+            proc = run(argv, check=False, timeout=timeout)
+        if proc.returncode == 0:
+            return proc
+        if attempt < attempts - 1 and _is_ssh_busy_output(proc):
+            delay = max(0.0, float(SSH_BUSY_DELAY) * (attempt + 1))
+            info(f"colab ssh is busy (HTTP 429); retrying in {delay:.0f}s "
+                 f"({attempt + 1}/{SSH_BUSY_RETRIES})")
+            time.sleep(delay)
+            continue
+        break
+    if check:
+        if proc is not None and proc.returncode == 124:
+            fail("OPERATION_TIMEOUT",
+                 f"timed out after {timeout}s: {' '.join(map(str, argv[:3]))}")
+        detail = ((proc.stderr or proc.stdout or "").strip().splitlines()
+                  if proc is not None else [])
+        last = detail[-1] if detail else "no output"
+        fail(classify_error_message(last),
+             f"{' '.join(map(str, argv[:3]))} failed: {last}")
+    return proc
 
 
 def colab(args, check: bool = True, timeout=None) -> subprocess.CompletedProcess:
@@ -3252,6 +3329,10 @@ def execute_start_operation(cfg: dict, request: dict,
         sess.preflight()
         ctx.emit("preflight", "local preflight passed")
         start_balance = cu_balance()
+        # Settle any provisional post-stop record at this clean boundary
+        # before recording a new start balance.
+        if start_balance is not None:
+            reconcile_pending_settlements(balance=start_balance, force=True)
         ctx.emit("balance", f"balance before: {start_balance if start_balance is not None else 'n/a (free tier?)'}")
         ctx.token.check()
         watchdog_pid = spawn_startup_watchdog(ctx.operation_id, os.getpid())
@@ -3539,6 +3620,116 @@ def render_operation_result(args, operation_id: str, result: "dict | None", *,
     return exit_code
 
 
+def _refresh_ledger_metrics(record: dict) -> None:
+    """Recompute derived ledger fields after a settlement update."""
+    try:
+        hours = float(record.get("hours") or 0.0)
+    except (TypeError, ValueError):
+        hours = 0.0
+    cu_used = record.get("cu_used")
+    try:
+        cu_val = float(cu_used) if cu_used is not None else None
+    except (TypeError, ValueError):
+        cu_val = None
+    record["rate_cu_hr"] = (round(cu_val / hours, 2)
+                            if (cu_val is not None and hours > 0) else None)
+    for key in ("tokens_per_cu", "cu_per_1m_output", "total_tokens_per_cu"):
+        record.pop(key, None)
+    ptok = record.get("prompt_tokens") or 0
+    otok = record.get("output_tokens") or 0
+    if cu_val and otok:
+        record["tokens_per_cu"] = round(otok / cu_val)
+        record["cu_per_1m_output"] = round(cu_val * 1_000_000 / otok, 2)
+    if cu_val and (otok or ptok):
+        record["total_tokens_per_cu"] = round((otok + ptok) / cu_val)
+
+
+def _write_ledger(rows: list) -> None:
+    text = "".join(json.dumps(row, sort_keys=True) + "\n" for row in rows)
+    atomic_write_text(LEDGER_JSONL, text, mode=0o600)
+
+
+def reconcile_pending_settlements(balance=_UNSET, force: bool = False,
+                                  now: "float | None" = None) -> list:
+    """Reconcile provisional post-stop CU records against a later balance.
+
+    Colab's balance can settle minutes after teardown. A paid session is
+    written with `settlement: pending` and its start/seen balances; later
+    read-only balance checks (cost/budget/start) update `cu_used` if the
+    balance dropped further, and mark it settled after a stable confirmation
+    window or when forced (e.g. before a new session starts). Never touches
+    the ledger while a session is active or teardown is unverified.
+    """
+    rows = read_ledger()
+    has_pending = any(
+        row.get("accounting") == "cu" and row.get("settlement") == "pending"
+        for row in rows)
+    if not has_pending:
+        return []
+    if balance is _UNSET:
+        if session_started_at() is not None:
+            return []
+        if (STATE / "teardown_unverified").exists():
+            return []
+        balance = cu_balance()
+    if balance is None:
+        return []
+    try:
+        balance_val = float(balance)
+    except (TypeError, ValueError):
+        return []
+    now_val = float(time.time() if now is None else now)
+    changed = []
+    for row in rows:
+        if row.get("accounting") != "cu" or row.get("settlement") != "pending":
+            continue
+        try:
+            start = float(row.get("balance_start"))
+            old_end = float(row.get("balance_end_seen"))
+        except (TypeError, ValueError):
+            # Legacy/pending row without balance endpoints: cannot reconcile.
+            continue
+        old_cu = float(row.get("cu_used") or 0.0)
+        touched = False
+        if balance_val < old_end - 1e-9:
+            new_cu = round(max(0.0, start - balance_val), 2)
+            if new_cu > old_cu:
+                row["cu_used"] = new_cu
+                _refresh_ledger_metrics(row)
+            row["balance_end_seen"] = round(balance_val, 4)
+            try:
+                row["settlement_checks"] = int(row.get("settlement_checks") or 1) + 1
+            except (TypeError, ValueError):
+                row["settlement_checks"] = 2
+            row["settlement_checked_at"] = int(now_val)
+            touched = True
+            if force:
+                row["settlement"] = "settled"
+                row["settlement_settled_at"] = int(now_val)
+        elif balance_val > old_end + 1e-9:
+            # A top-up/grant can raise the balance; do not infer spend from it.
+            if force:
+                row["settlement"] = "settled"
+                row["settlement_settled_at"] = int(now_val)
+                touched = True
+        else:
+            try:
+                checked = float(row.get("settlement_checked_at") or now_val)
+            except (TypeError, ValueError):
+                checked = now_val
+            if force or (now_val - checked) >= SETTLEMENT_CONFIRM_SECONDS:
+                row["settlement"] = "settled"
+                row["settlement_settled_at"] = int(now_val)
+                row["settlement_checked_at"] = int(now_val)
+                touched = True
+        if touched:
+            changed.append(row)
+    if changed:
+        _write_ledger(rows)
+        render_ledger()
+    return changed
+
+
 def record_session(cfg: dict, profile: dict) -> None:
     session = cfg_str(cfg, "COLAB_SESSION")
     started = session_started_at() or int(time.time())
@@ -3550,7 +3741,7 @@ def record_session(cfg: dict, profile: dict) -> None:
     cu_used = None
     accounting = "hours"
     if start_bal and end_bal is not None:
-        cu_used = round(float(start_bal) - end_bal, 2)
+        cu_used = round(max(0.0, float(start_bal) - end_bal), 2)
         accounting = "cu"
 
     gpu_name = read_state("gpu") or ""
@@ -3569,6 +3760,14 @@ def record_session(cfg: dict, profile: dict) -> None:
         "cu_used": cu_used,
         "rate_cu_hr": round(cu_used / hours, 2) if (cu_used is not None and hours > 0) else None,
     }
+    if accounting == "cu":
+        record.update({
+            "settlement": "pending",
+            "balance_start": round(float(start_bal), 4),
+            "balance_end_seen": round(float(end_bal), 4),
+            "settlement_checked_at": ended,
+            "settlement_checks": 1,
+        })
     record.update(gather_telemetry(session, started))
 
     # Tokens per compute unit: the only figure that compares cards honestly.
@@ -3581,9 +3780,13 @@ def record_session(cfg: dict, profile: dict) -> None:
         record["total_tokens_per_cu"] = round((otok + ptok) / cu_used)
 
     with LEDGER_JSONL.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(record) + "\n")
+        handle.write(json.dumps(record, sort_keys=True) + "\n")
     render_ledger()
-    info(f"ledger: {hours:.2f} h, {cu_used if cu_used is not None else 'n/a'} CU")
+    suffix = ""
+    if accounting == "cu":
+        suffix = (" (provisional; Colab balance may settle later — run "
+                  "`colabctl cost` to reconcile)")
+    info(f"ledger: {hours:.2f} h, {cu_used if cu_used is not None else 'n/a'} CU{suffix}")
 
 
 def read_ledger() -> list:
@@ -3612,16 +3815,27 @@ def render_ledger() -> None:
         "| tok/CU |",
         "|---|---|---|---|---:|---|---:|---:|---:|",
     ]
+    pending_seen = False
     for rec in rows:
         cost = rec.get("cu_used")
+        pending = rec.get("settlement") == "pending"
+        pending_seen = pending_seen or pending
+        cost_text = f"{cost if cost is not None else '—'}{'*' if pending else ''}"
         lines.append(
             f"| {rec.get('date')} | {rec.get('session')} | {rec.get('gpu')} "
             f"| {rec.get('family')} / {rec.get('model')} "
             f"| {rec.get('hours', 0):.2f} | {rec.get('accounting')} "
-            f"| {cost if cost is not None else '—'} "
+            f"| {cost_text} "
             f"| {rec.get('rate_cu_hr') or '—'} "
             f"| {rec.get('tokens_per_cu') or '—'} |"
         )
+    if pending_seen:
+        lines += [
+            "",
+            "* Provisional cost: Colab's balance had not finished settling at "
+            "teardown. Run `colabctl cost` (or `colabctl down`/`start`) to "
+            "reconcile against the current balance.",
+        ]
     LEDGER_MD.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
@@ -3632,9 +3846,6 @@ def render_ledger() -> None:
 def ledger_cu() -> float:
     """Compute units already recorded by finished sessions."""
     return round(sum(r.get("cu_used") or 0 for r in read_ledger()), 2)
-
-
-_UNSET = object()
 
 
 def current_cu(cfg: dict, live_balance=_UNSET) -> float:
@@ -3675,6 +3886,7 @@ def budget_total(cfg: dict) -> tuple:
 
 def budget_gate(cfg: dict) -> None:
     """Refuse to start a session that would blow the hard budget."""
+    reconcile_pending_settlements()
     spent, soft, hard = budget_total(cfg)
     if spent >= hard:
         fail("BUDGET_REACHED",
@@ -3691,6 +3903,7 @@ def median(values: list) -> "float | None":
 
 def cmd_cost(args) -> int:
     cfg = load_cfg()
+    reconcile_pending_settlements()
     rows = read_ledger()
 
     if getattr(args, "rates", False):
@@ -4401,6 +4614,10 @@ def cmd_logs(args) -> int:
     )
     proc = ssh(cfg_str(cfg, "COLAB_SESSION"), script, check=False, timeout=180,
                identity=ssh_identity(cfg))
+    if proc.returncode != 0 and _is_ssh_busy_output(proc):
+        warn("colab ssh is still busy after retries (only one SSH channel per "
+             "runtime; `up` may still be using it). Try `colabctl logs` again "
+             "shortly.")
     sys.stdout.write(proc.stdout or "")
     sys.stderr.write(proc.stderr or "")
     return 0

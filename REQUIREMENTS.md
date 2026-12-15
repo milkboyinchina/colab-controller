@@ -467,6 +467,14 @@ and the single-owner lifecycle worker, queue, journal and startup watchdog**
   and `poll`; it exits 0 whenever a valid document is emitted, including
   `STOPPED`. Live status polls coalesce through `state/status_poll.lock` and
   `state/status_cache.json` (mode 0600) so slow Colab calls cannot overlap.
+- **Ledger settlement reconciliation (P4.6 follow-up):** paid ledger rows are
+  written as `settlement: pending` with `balance_start`/`balance_end_seen` and
+  provisional `cu_used` (marked `*` in `ledger.md`); `cost`, `down`, and
+  `start`/budget checks reconcile them later against the settled balance and
+  mark them `settled`. Reconciliation is skipped while a session is active or
+  `teardown_unverified` exists. `logs`/short `colab ssh` calls serialize via a
+  private lock and retry HTTP 429/“another colab ssh is connected” with bounded
+  backoff.
 - **Error taxonomy (P2.3):** stable codes include `MISSING_CLI`, `NO_AUTH`,
   `AUTH_UNKNOWN`, `KEYRING`, `NO_ENTITLEMENT`, `PORT_BUSY`, `MODEL_MISMATCH`,
   `HEALTH_TIMEOUT`, `STALE_SESSION`, `TEARDOWN_UNVERIFIED`, `BUDGET_REACHED`,
@@ -575,7 +583,10 @@ and the single-owner lifecycle worker, queue, journal and startup watchdog**
   input/history and SSE lines/output bounded, malformed/oversized chunks
   ignored with warnings, partial chunks/disconnects reported honestly and
   cancellation closes the upstream response. First-token time and decode speed
-  are displayed; streamed model text is sanitized incrementally.
+  are displayed; streamed model text is sanitized incrementally. Reasoning
+  content (`reasoning_content`) is displayed separately as `[thinking]`, decode
+  speed counts visible answer tokens only, and reasoning-only completions are
+  labeled honestly without a bogus tokens/second value.
 - **Safety tests/test doubles (P3.5/P3.6):** in-repo `tests/fakes.py` provides
   scripted thin-client/fake chat/loopback and guarded fake `colab`/`ssh` test
   doubles; `tests/test_tui.py` covers non-TTY refusal, import/allowlist/no

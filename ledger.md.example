@@ -11,5 +11,9 @@ Generated from `ledger.jsonl` by `colabctl down`. Do not edit by hand.
   Free-tier accounts have no unit balance, so `cost` is the hour count.
 - `rate` is derived from the measured balance delta, not from the CLI's
   `Usage rate` line, which overstates consumption.
+- Paid rows marked `*` are provisional (`settlement: pending`): Colab's
+  balance can settle minutes after teardown. Run `colabctl cost` (or `down`/
+  `start`) to reconcile against the settled balance; the ledger marks rows
+  `settled` once stable or before the next session starts.
 - Query it with `colabctl cost`, `colabctl cost --month YYYY-MM`,
   or `colabctl cost --json`.

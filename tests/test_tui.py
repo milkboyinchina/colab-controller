@@ -843,6 +843,43 @@ class ChatTests(TuiBase):
             release.set()
             server.stop()
 
+    def test_chat_reasoning_content_display_and_metrics(self):
+        server = fakes.FakeChatServer(
+            mode="ok", chunks=["Ok."],
+            reasoning_chunks=["think ", "briefly"],
+            usage_completion_tokens=56, usage_reasoning_tokens=55)
+        try:
+            app = self._chat_app(server)
+            app.open_chat()
+            app.submit_chat("Say ok")
+            self.assertTrue(app.pump_until(lambda: not app.chat_in_progress, 3.0))
+            text = "".join(app.chat_scrollback)
+            self.assertIn("[thinking] think briefly", text)
+            self.assertIn("assistant> Ok.", text)
+            self.assertIn("1 visible (+55 reasoning) tokens", app.chat_stats)
+            self.assertNotIn("56000", app.chat_stats)
+            self.assertNotIn("reasoning only", app.chat_stats)
+        finally:
+            server.stop()
+
+    def test_chat_reasoning_only_shows_honest_no_final_content(self):
+        server = fakes.FakeChatServer(
+            mode="ok", chunks=[], reasoning_chunks=["still ", "thinking"],
+            usage_completion_tokens=8, usage_reasoning_tokens=8)
+        try:
+            app = self._chat_app(server)
+            app.open_chat()
+            app.submit_chat("Say ok")
+            self.assertTrue(app.pump_until(lambda: not app.chat_in_progress, 3.0))
+            text = "".join(app.chat_scrollback)
+            self.assertIn("[thinking] still thinking", text)
+            self.assertIn("reasoning only", app.chat_stats)
+            self.assertIn("no final content", text + app.chat_stats)
+            self.assertNotIn("tok/s", app.chat_stats)
+            self.assertNotIn("infinite", app.chat_stats)
+        finally:
+            server.stop()
+
     def test_chat_control_sequence_payload_sanitized(self):
         server = fakes.FakeChatServer(
             mode="ok", chunks=["\x1b[31mred\x1b]52;c;BAD\x07\rnext\u202e"])
