@@ -120,6 +120,20 @@ pre-Start check is a read-only non-interactive probe (§9.2) and never initiates
 OAuth; it reports `AUTH_UNKNOWN` until authentication is verified in a
 separate foreground step.
 
+`colabctl setup` performs read-only/offline prerequisite detection for `uv`,
+Python 3.12+, the Colab CLI, PATH, SSH and keyring (auth/keyring are reported
+as “not checked in dry-run”). It prints exact safe commands for anything
+missing and never auto-runs `curl | sh`; optional `--install-cli` (after
+confirmation, never in dry-run) runs only `uv tool install
+google-colab-cli`. `--offline` or `COLABCTL_OFFLINE=1` skips auth/install, and
+a read-only checkout is detected before any write. `colabctl auth` runs the
+fixed-argv read-only probe (`colab usage`, `stdin=DEVNULL`, no TTY,
+`BROWSER=/bin/false`, `DISPLAY=""`, bounded timeout) and reports
+`authenticated`, `unauthenticated` or `AUTH_UNKNOWN` (versioned `--json`).
+`colabctl auth --verify` is the explicit interactive foreground fallback with
+inherited TTY. `start`/`up` block provisioning until auth verifies; Retry only
+re-runs the probe and never provisions.
+
 The default OAuth2 flow caches the token in the OS keyring (Secret Service on
 Linux, Keychain on macOS). A headless Linux host with no unlocked keyring can
 authenticate the CLI with Application Default Credentials,
@@ -282,6 +296,16 @@ watchdog, journal or TUI runtime code.
 - Start stays disabled until auth is verified; Retry never provisions; no
   in-app OAuth claim. `setup --dry-run` reports auth unknown and makes no
   auth/network call.
+- Implementation (P1.9): `setup_wizard.probe_auth()` uses fixed argv
+  `colab usage` with `stdin=DEVNULL`, captured pipes, `BROWSER=/bin/false`,
+  `DISPLAY=""` and a bounded timeout; classification never emits raw output
+  (and therefore never prints balances or OAuth URLs). `colabctl auth --json`
+  emits `schema_version`, `status`, `code`, `checked`, `message`,
+  `auth_command`, `retry_command`, `foreground_verify_command`,
+  `foreground_verify_available` and `probe` metadata. The explicit
+  `colabctl auth --verify` requires an interactive TTY, inherits it for the
+  foreground `colab usage`, then re-runs the non-interactive probe. Setup's
+  Retry/foreground flow is tested with fake probes and never provisions.
 
 ### 9.3 M2 — Watchdog, heartbeat, lease and stale requests
 

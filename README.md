@@ -143,6 +143,27 @@ relative paths predictable.
 
 Run these from this `colab-controller/` directory.
 
+The guided setup path is:
+
+```sh
+./colabctl setup --dry-run   # strictly read-only/offline preview; no auth or network
+./colabctl setup             # review first; default answer is No
+./colabctl auth              # read-only non-interactive sign-in check
+./colabctl start             # alias for `up`; asks before paid provisioning
+```
+
+`setup` detects prerequisites without installing anything automatically, offers
+Free / Paid T4 / Paid L4 profiles with plain-language trade-offs, shows the
+exact allowed `colab.env` diff and files before writing (default **No**), and
+keeps the previous file as `colab.env.bak` (mode 0600). `./colabctl setup
+--restore` restores that backup and refuses symlinks. `./colabctl config --json`
+prints safe effective values (secret values are never included);
+`./colabctl config set KEY=VALUE` edits only an allowlist of non-secret keys.
+
+If `setup` reports missing prerequisites, it prints exact commands to run; it
+never auto-runs `curl | sh`. On a prepared host, the manual path below remains
+available:
+
 ```sh
 test -f colab.env || cp colab.env.example colab.env
 chmod 600 colab.env
@@ -184,8 +205,13 @@ OpenAI-compatible client at the rendered URL. When you are done:
 
 | | |
 |---|---|
-| `up` | provision → install → start → tunnel → supervise → render clients |
+| `up` | provision → install → start → tunnel → supervise → render clients; paid start needs interactive confirmation or `--yes` |
+| `start` | alias for `up` (same options and safety checks) |
 | `down` | stop `COLAB_SESSION`, verify, record. `--all` stops every session |
+| `stop` | alias for `down` (same options and safety checks) |
+| `setup` | guided config/prerequisite/auth wizard; `--dry-run`, `--json`, `--yes`, `--restore`, `--offline`, `--install-cli` |
+| `config` | safe effective config (`--json`) or allowlisted `config set KEY=VALUE` |
+| `auth` | read-only non-interactive auth probe (`--json`); `--verify` runs the explicit foreground `colab usage` check |
 | `status` | session, health, VRAM, expert residency, supervisor |
 | `metrics` | `/metrics` summary plus a per-request prefill/decode table |
 | `cost` | current accrual + history; `--month`, `--session`, `--json` |
@@ -200,6 +226,32 @@ OpenAI-compatible client at the rendered URL. When you are done:
 | `doctor` | preflight checks, including an `.env` syntax and typo diff |
 | `lint` | scan tracked files for secrets before publishing |
 | `selftest` | offline tests of the pure functions — run before you trust `up` |
+
+### Setup, auth and spend safety
+
+- **Free vs paid:** Free never says “paid GPU” and shows “no CU metering”.
+  Paid T4/L4 report separate conservative startup estimates. A noninteractive
+  paid `start`/`up` without `--yes` fails safely before provisioning; the
+  harness never silently adds `--yes`.
+- **Budgets:** Light = 5 soft / 10 hard CU; Standard = 20 soft / 40 hard CU;
+  Custom accepted. Hard values are local cumulative stop thresholds over
+  finished ledger + current session, not guaranteed account caps; polling or
+  settlement delay can overshoot. Conservative estimates: 10 CU ≈ 4.6 T4 h or
+  3.7 L4 h; 40 CU ≈ 18.4 T4 h or 14.7 L4 h.
+- **Dry run:** `./colabctl setup --dry-run [--json]` performs no network,
+  Colab, OAuth, keyring unlock, keygen, install, worker start or writes — it
+  leaves the checkout and `HOME` untouched, overrides `--yes`,
+  `--install-cli` and autostart, and reports `AUTH_UNKNOWN` / `DRY_RUN_NO_AUTH`.
+- **Auth ordering:** `start`/`up` refuses to provision until the read-only
+  probe reports `authenticated`. If unauthenticated or `AUTH_UNKNOWN`, run
+  `colab usage` in a separate terminal, then `./colabctl auth` (Retry). If
+  Retry still reports `AUTH_UNKNOWN`, the explicit user-triggered foreground
+  fallback is `./colabctl auth --verify` (runs `colab usage` with inherited
+  TTY). No in-app OAuth or browser automation is claimed.
+- **Offline/read-only:** `setup --offline` or `COLABCTL_OFFLINE=1` skips auth
+  and install commands; setup detects a read-only checkout and refuses to
+  write. `CLEANUP_ON_FAILURE` stays `false` in wizard output until the P2.8
+  verified-cleanup gate and P2.9 enablement.
 
 ## Configuration
 

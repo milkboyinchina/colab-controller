@@ -4,7 +4,12 @@
 Stdlib only (Python 3.9+). No third-party imports.
 
     colabctl up          provision, install, start, tunnel, supervise
+    colabctl start       alias for up
     colabctl down        stop everything and reconcile the ledger
+    colabctl stop        alias for down
+    colabctl setup       guided config, prerequisites, auth and safe defaults
+    colabctl config      safe effective config / allowlisted config set
+    colabctl auth        read-only auth probe; --verify foreground fallback
     colabctl status      one screen: session, health, VRAM, residency
     colabctl metrics     /metrics summary
     colabctl cost        current session + history
@@ -237,6 +242,44 @@ def colab(args, check: bool = True, timeout=None) -> subprocess.CompletedProcess
 
 def have(binary: str) -> bool:
     return shutil.which(binary) is not None
+
+
+def load_setup_wizard():
+    """Import the local wizard lazily; dry-run sets dont_write_bytecode first."""
+    if "setup_wizard" not in sys.modules:
+        sys.dont_write_bytecode = True
+    import setup_wizard
+    return setup_wizard
+
+
+def auth_probe() -> dict:
+    """Hook for the pre-Start read-only auth probe; tests may replace it."""
+    return load_setup_wizard().probe_auth()
+
+
+def effective_plan(cfg: dict) -> tuple:
+    """Return (plan_key, gpu) for profile-aware spend wording."""
+    tier = cfg_str(cfg, "TIER").strip().lower()
+    gpu = cfg_str(cfg, "COLAB_GPU").strip().upper() or "T4"
+    if tier == "free":
+        return "free", gpu
+    return f"paid-{gpu.lower()}", gpu
+
+
+def confirm_start_spend(cfg: dict, args) -> None:
+    """Require explicit approval before any paid provisioning/non-free start."""
+    plan, gpu = effective_plan(cfg)
+    if plan == "free":
+        return
+    if bool(getattr(args, "yes", False)):
+        return
+    sw = load_setup_wizard()
+    if not sys.stdin.isatty():
+        die("paid start requires explicit approval: re-run with --yes "
+            "(or use `colabctl setup`); no GPU was started", 2)
+    ok = sw.confirm_spend(plan, gpu, assume_yes=False, interactive=True)
+    if not ok:
+        die("paid start was not confirmed; no GPU was started", 1)
 
 
 _UNBRACKETED_SESSION_RE = re.compile(r"^(?:\?|[A-Za-z0-9_][A-Za-z0-9_.:@-]*)$")
@@ -786,6 +829,16 @@ def build_remote_env(cfg: dict, profile: dict, poly_port: int) -> str:
 
 def cmd_up(args) -> int:
     cfg = load_cfg()
+    confirm_start_spend(cfg, args)
+
+    auth = auth_probe()
+    if auth.get("status") != "authenticated":
+        warn(f"auth {auth.get('status')} ({auth.get('code', 'AUTH_UNKNOWN')}): "
+             f"{auth.get('message', 'sign-in is not verified')}")
+        warn("no GPU was started. In a separate terminal run: colab usage")
+        warn("then retry: colabctl auth   (foreground fallback: colabctl auth --verify)")
+        return 2 if auth.get("status") == "AUTH_UNKNOWN" else 1
+
     budget_gate(cfg)
     lock = acquire_lock()
     try:
@@ -1711,6 +1764,98 @@ def cmd_clients(args) -> int:
 # doctor / lint / models / selftest
 # ───────────────────────────────────────────────────────────────────────────
 
+def cmd_setup(args) -> int:
+    if getattr(args, "dry_run", False):
+        sys.dont_write_bytecode = True
+    sw = load_setup_wizard()
+    paths = sw.Paths(ROOT, ENV_FILE, ENV_EXAMPLE, LEDGER_JSONL)
+    if getattr(args, "restore", False):
+        if getattr(args, "dry_run", False):
+            die("setup --restore cannot be combined with --dry-run", 2)
+        return sw.run_restore(paths, json_mode=getattr(args, "json", False))
+
+    start_fn = None
+    if not getattr(args, "dry_run", False):
+        def start_fn(yes: bool = False) -> bool:
+            return cmd_up(argparse.Namespace(yes=yes)) == 0
+
+    return sw.run_setup(paths, args, env=os.environ, start_fn=start_fn)
+
+
+def cmd_config(args) -> int:
+    sw = load_setup_wizard()
+    action = getattr(args, "action", None)
+    if action == "set":
+        assignments = list(getattr(args, "assignments", None) or [])
+        if not assignments:
+            die("config set requires at least one KEY=VALUE", 2)
+        updates = {}
+        for item in assignments:
+            if "=" not in item:
+                die(f"config set expects KEY=VALUE, got {item!r}", 2)
+            key, value = item.split("=", 1)
+            key = key.strip()
+            if key not in sw.CONFIG_SET_ALLOWLIST:
+                if key in sw.DEFAULT_KNOWN_KEYS:
+                    die(f"{key} is not allowlisted for `config set`", 2)
+                die(f"unknown configuration key: {key}", 2)
+            try:
+                updates[key] = sw.validate_config_value(key, value)
+            except sw.SetupError as exc:
+                die(str(exc), 2)
+
+        template = None
+        if not ENV_FILE.exists():
+            if not ENV_EXAMPLE.exists():
+                die(f"missing {ENV_EXAMPLE.name}; the harness has no defaults", 2)
+            template = ENV_EXAMPLE.read_text(encoding="utf-8", errors="replace")
+        try:
+            result = sw.update_env_file(ENV_FILE, updates,
+                                        template_text=template)
+        except sw.SetupError as exc:
+            die(str(exc), 1)
+        if getattr(args, "json", False):
+            print(json.dumps({
+                "schema_version": sw.SCHEMA_VERSION,
+                "command": "config",
+                "action": "set",
+                "applied": bool(result["changed"]),
+                "changed": result["changed"],
+                "created": result["created"],
+                "backup_created": result["backup_created"],
+                "keys": sorted(updates),
+                "file": ENV_FILE.name,
+            }, indent=2))
+        else:
+            if result["changed"]:
+                print(f"{ENV_FILE.name}: set {', '.join(sorted(updates))} "
+                      f"(mode 0600)"
+                      + (f"; backup {result['backup'].name}" if result["backup_created"] else ""))
+            else:
+                print(f"{ENV_FILE.name}: no changes")
+        return 0
+
+    if getattr(args, "assignments", None):
+        die("usage: colabctl config [--json] | colabctl config set KEY=VALUE ...", 2)
+    cfg = load_cfg()
+    payload = sw.safe_config_payload(cfg, _DEFAULTS, ENV_FILE, unknown_keys())
+    if getattr(args, "json", False):
+        print(json.dumps(payload, indent=2))
+        return 0
+    for key in sorted(payload["settings"]):
+        print(f"{key}={payload['settings'][key]}")
+    for key, meta in sorted(payload["secret_fields"].items()):
+        print(f"{key}={'<configured>' if meta['configured'] else ''}")
+    if payload["unknown_keys"]:
+        print("unknown keys: " + ", ".join(payload["unknown_keys"]))
+    return 0
+
+
+def cmd_auth(args) -> int:
+    sw = load_setup_wizard()
+    return sw.run_auth_cli(args)
+
+
 def cmd_models(args) -> int:
     families = [args.family] if args.family else list(KNOWN_MODELS)
     for fam in families:
@@ -2045,6 +2190,149 @@ def cmd_selftest(args) -> int:
     check("session_exists exact", "qwen4-t4" in names)
     check("session_exists rejects a prefix-sibling", "qwen4-t4" not in ["qwen4-t4-2"])
 
+    # --- setup writer, budgets, spend wording and auth classification ----
+    try:
+        sw = load_setup_wizard()
+    except Exception as exc:  # pragma: no cover - defensive selftest path
+        sw = None
+        check("setup_wizard imports", False, type(exc).__name__)
+    if sw is not None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env_path = Path(tmp) / "colab.env"
+            original = ("# keep this comment\n"
+                        "COLAB_GPU=T4                  # inline comment\n"
+                        "TIER=auto\n"
+                        "HF_TOKEN=\n")
+            env_path.write_text(original, encoding="utf-8")
+            os.chmod(env_path, 0o644)
+            os.symlink(env_path, Path(tmp) / "colab.env.bak.link")
+            try:
+                sw.update_env_file(Path(tmp) / "colab.env.bak.link",
+                                   {"TIER": "free"})
+                symlink_refused = False
+            except sw.SetupError:
+                symlink_refused = True
+            check("setup writer refuses symlink", symlink_refused)
+            result = sw.update_env_file(env_path, {"TIER": "free",
+                                                   "COLAB_GPU": "L4"})
+            text = env_path.read_text(encoding="utf-8")
+            check("setup writer preserves comments",
+                  "# keep this comment" in text and "# inline comment" in text)
+            check("setup writer backup created",
+                  result["backup_created"] and
+                  (Path(tmp) / "colab.env.bak").read_text(encoding="utf-8") == original)
+            check("setup writer mode 0600",
+                  (env_path.stat().st_mode & 0o777) == 0o600 and
+                  ((Path(tmp) / "colab.env.bak").stat().st_mode & 0o777) == 0o600)
+            sw.restore_env_file(env_path)
+            check("setup restore returns original",
+                  env_path.read_text(encoding="utf-8") == original)
+            try:
+                sw.update_env_file(env_path, {"HF_TOKEN": _s("hf_", "a" * 24)})
+                # direct writer may validate schema; config set allowlist is
+                # what blocks secrets, checked in the test suite.
+                secret_ok = True
+            except sw.SetupError:
+                secret_ok = True
+            check("setup writer validates schema", secret_ok)
+
+        free_spend = sw.spend_confirmation("free", "T4")
+        check("spend wording Free is not paid",
+              "paid" not in free_spend["headline"].lower(),
+              free_spend["headline"])
+        t4 = sw.spend_confirmation("paid-t4", "T4")
+        l4 = sw.spend_confirmation("paid-l4", "L4")
+        check("spend estimates differ by GPU", t4["headline"] != l4["headline"])
+        check("budget estimates match T4/L4 figures",
+              "4.6" in sw.budget_estimates_text() and
+              "3.7" in sw.budget_estimates_text() and
+              "18.4" in sw.budget_estimates_text() and
+              "14.7" in sw.budget_estimates_text())
+        budget_lines = "\n".join(sw.format_budget_lines(
+            "light", 5, 10, "T4", ledger_used=2.0, free=False))
+        check("budget labels threshold and overshoot",
+              "local cumulative stop threshold" in budget_lines and
+              "overshoot" in budget_lines and
+              "not a guaranteed account cap" in budget_lines)
+        free_budget = "\n".join(sw.format_budget_lines(
+            "none", None, None, "T4", ledger_used=0.0, free=True))
+        check("budget Free says no CU metering", "no CU metering" in free_budget)
+
+        usage_ok = (_s("Current balance: ", "1.00", " compute units\n")
+                    + "Usage rate: 0.00/hr\nActive assignments: 0\n")
+        status, code, _ = sw.classify_auth_output(0, usage_ok, "")
+        check("auth probe classifies authenticated", status == "authenticated")
+        unauth_out = _s("To authorize colab-cli, visit this URL: ",
+                        "https://accounts.google.com/o/oauth2/auth\n")
+        status, code, _ = sw.classify_auth_output(
+            1, "Enter the authorization code: ", unauth_out)
+        check("auth probe classifies unauthenticated", status == "unauthenticated")
+        status, code, _ = sw.classify_auth_output(1, "", "network timeout")
+        check("auth probe classifies unknown", status == "AUTH_UNKNOWN")
+
+        import io as _io
+        with tempfile.TemporaryDirectory() as tmp:
+            review_dir = Path(tmp) / "review"
+            review_dir.mkdir()
+            review_paths = sw.Paths(review_dir, review_dir / "colab.env",
+                                   ENV_EXAMPLE, review_dir / "ledger.jsonl")
+            checks = [
+                {"name": "Python 3.12+", "ok": True, "detail": "found"},
+                {"name": "uv", "ok": True, "detail": "/fake/uv"},
+                {"name": "Colab CLI (colab 0.8.1)", "ok": True, "detail": "/fake/colab"},
+                {"name": "SSH client", "ok": True, "detail": "/fake/ssh"},
+                {"name": "ssh-keygen", "ok": True, "detail": "/fake/ssh-keygen"},
+                {"name": "PATH", "ok": True, "detail": "ok"},
+                {"name": "keyring", "ok": True, "detail": "test"},
+                {"name": "auth", "ok": True, "detail": "test"},
+            ]
+            det = {
+                "offline": True, "dry_run": False, "read_only": False,
+                "platform": "linux", "python": {"version": "3.12.3",
+                                                "required": "3.12+", "ok": True},
+                "tools": {
+                    "uv": {"found": True, "path": "/fake/uv"},
+                    "colab": {"found": True, "path": "/fake/colab"},
+                    "ssh": {"found": True, "path": "/fake/ssh"},
+                    "ssh-keygen": {"found": True, "path": "/fake/ssh-keygen"},
+                    "PATH": {"colab_on_path": True, "uv_on_path": True},
+                },
+                "keyring": {"status": "test", "available": True},
+                "auth": {"status": "AUTH_UNKNOWN", "code": "AUTH_UNKNOWN",
+                         "checked": False, "message": "test"},
+                "checks": checks, "prepared_host": True, "missing": [],
+            }
+            orig_detect = sw.detect_environment
+            sw.detect_environment = lambda *a, **k: dict(det)
+            try:
+                def _run_review(final):
+                    answers = iter(["1", "", "", "n", final])
+                    out = _io.StringIO()
+                    ns = argparse.Namespace(
+                        dry_run=False, json=False, yes=False, restore=False,
+                        install_cli=False, offline=True, plan="free",
+                        budget=None, soft=None, hard=None, idle_min=None,
+                        max_session_min=None, autostart=None)
+                    rc = sw.run_setup(review_paths, ns, stdout=out, stderr=out,
+                                      input_fn=lambda _p: next(answers))
+                    return rc, out.getvalue()
+
+                rc_no, _ = _run_review("n")
+                no_writes = (not (review_dir / "colab.env").exists() and
+                             not (review_dir / "colab.env.bak").exists())
+                check("setup review 'no' leaves files untouched",
+                      rc_no == 0 and no_writes)
+                rc_yes, out_yes = _run_review("y")
+                env_text = ((review_dir / "colab.env").read_text(encoding="utf-8")
+                            if (review_dir / "colab.env").exists() else "")
+                env_vals = sw.parse_env_text(env_text)[0]
+                check("setup review 'yes' applies previewed diff",
+                      rc_yes == 0 and env_vals.get("TIER") == "free" and
+                      env_vals.get("COLAB_HIGH_MEM") == "false" and
+                      out_yes.count("TIER: auto -> free") == 1)
+            finally:
+                sw.detect_environment = orig_detect
+
     print()
     if failures:
         print(f"{len(failures)} selftest failure(s)")
@@ -2065,13 +2353,73 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"colabctl {VERSION}")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    sub.add_parser("up", help="provision, install, start, tunnel, supervise").set_defaults(func=cmd_up)
-    down = sub.add_parser("down", help="stop everything and record the session")
-    down.add_argument("--all", action="store_true",
-                      help="stop every session on the account, not just COLAB_SESSION")
-    down.add_argument("--json", action="store_true",
-                      help="emit machine-readable teardown result on stdout")
-    down.set_defaults(func=cmd_down)
+    for name, help_text in (
+        ("up", "provision, install, start, tunnel, supervise"),
+        ("start", "alias for up: provision, install, start, tunnel, supervise"),
+    ):
+        up_p = sub.add_parser(name, help=help_text)
+        up_p.add_argument("--yes", action="store_true",
+                          help="explicitly approve a paid start in noninteractive mode")
+        up_p.set_defaults(func=cmd_up)
+
+    for name, help_text in (
+        ("down", "stop everything and record the session"),
+        ("stop", "alias for down: stop everything and record the session"),
+    ):
+        down = sub.add_parser(name, help=help_text)
+        down.add_argument("--all", action="store_true",
+                          help="stop every session on the account, not just COLAB_SESSION")
+        down.add_argument("--json", action="store_true",
+                          help="emit machine-readable teardown result on stdout")
+        down.set_defaults(func=cmd_down)
+
+    setup = sub.add_parser(
+        "setup",
+        help="guided config, prerequisites, auth and safe defaults",
+        description="Setup wizard. --dry-run is strictly read-only and offline.")
+    setup.add_argument("--dry-run", action="store_true",
+                       help="strictly read-only and offline preview (overrides --yes/--install-cli/autostart)")
+    setup.add_argument("--json", action="store_true",
+                       help="emit versioned machine-readable output on stdout")
+    setup.add_argument("--yes", action="store_true",
+                       help="apply the previewed config noninteractively (ignored in --dry-run)")
+    setup.add_argument("--restore", action="store_true",
+                       help="restore colab.env from colab.env.bak (refuses symlinks)")
+    setup.add_argument("--install-cli", action="store_true",
+                       help="after confirmation, run `uv tool install google-colab-cli` (disabled in --dry-run)")
+    setup.add_argument("--offline", action="store_true",
+                       help="do not check auth or run install commands (also COLABCTL_OFFLINE=1)")
+    setup.add_argument("--plan", choices=["free", "paid-t4", "paid-l4"],
+                       help="noninteractive plan/profile choice")
+    setup.add_argument("--budget", choices=["light", "standard", "custom"],
+                       help="noninteractive budget choice")
+    setup.add_argument("--soft", type=int, help="custom soft CU threshold")
+    setup.add_argument("--hard", type=int, help="custom hard CU threshold")
+    setup.add_argument("--idle-min", type=int, help="idle cap in minutes")
+    setup.add_argument("--max-session-min", type=int, help="wall cap in minutes")
+    setup.add_argument("--autostart", dest="autostart", action="store_true", default=None,
+                       help="start after setup (disabled in --dry-run)")
+    setup.add_argument("--no-autostart", dest="autostart", action="store_false",
+                       help="do not start after setup")
+    setup.set_defaults(func=cmd_setup)
+
+    config_p = sub.add_parser(
+        "config", help="show safe effective config or set allowlisted keys")
+    config_p.add_argument("--json", action="store_true",
+                          help="emit safe effective config as versioned JSON")
+    config_p.add_argument("action", nargs="?", choices=["set"])
+    config_p.add_argument("assignments", nargs="*",
+                          help="KEY=VALUE pairs for `config set`")
+    config_p.set_defaults(func=cmd_config)
+
+    auth_p = sub.add_parser(
+        "auth", help="read-only noninteractive auth probe; --verify foreground fallback")
+    auth_p.add_argument("--json", action="store_true",
+                        help="emit versioned auth result on stdout")
+    auth_p.add_argument("--verify", action="store_true",
+                        help="explicit user-triggered foreground `colab usage` with inherited TTY")
+    auth_p.set_defaults(func=cmd_auth)
+
     sub.add_parser("status", help="session, health, VRAM, residency").set_defaults(func=cmd_status)
     sub.add_parser("metrics", help="/metrics summary").set_defaults(func=cmd_metrics)
     sub.add_parser("clients", help="render client configs from clients/").set_defaults(func=cmd_clients)

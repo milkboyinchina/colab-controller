@@ -1,0 +1,810 @@
+#!/usr/bin/env python3
+"""Offline tests for Phase 1: setup wizard, writer, spend/budget and auth probe.
+
+No real Colab/network/OAuth/keygen installation is performed.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import importlib.util
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from importlib.machinery import SourceFileLoader
+from pathlib import Path
+from unittest import mock
+
+REPO = Path(__file__).resolve().parents[1]
+CTL_PATH = REPO / "colabctl"
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))
+
+import setup_wizard as sw
+
+
+def _s(*parts):
+    return "".join(parts)
+
+
+def load_colabctl():
+    loader = SourceFileLoader("colabctl_phase1", str(CTL_PATH))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+def prepared_detection():
+    return {
+        "offline": False,
+        "dry_run": False,
+        "read_only": False,
+        "platform": "linux",
+        "python": {"version": "3.12.3", "required": "3.12+", "ok": True},
+        "tools": {
+            "uv": {"found": True, "path": "/fake/uv"},
+            "colab": {"found": True, "path": "/fake/colab",
+                      "version_check": "detected"},
+            "ssh": {"found": True, "path": "/fake/ssh"},
+            "ssh-keygen": {"found": True, "path": "/fake/ssh-keygen"},
+            "PATH": {"colab_on_path": True, "uv_on_path": True},
+        },
+        "keyring": {"status": "available (test; not unlocked)", "available": True},
+        "auth": {"status": "AUTH_UNKNOWN", "code": "AUTH_UNKNOWN",
+                 "checked": False, "message": "checked separately"},
+        "checks": [
+            {"name": "Python 3.12+", "ok": True, "detail": "found 3.12.3"},
+            {"name": "uv", "ok": True, "detail": "/fake/uv"},
+            {"name": "Colab CLI (colab 0.8.1)", "ok": True, "detail": "/fake/colab"},
+            {"name": "SSH client", "ok": True, "detail": "/fake/ssh"},
+            {"name": "ssh-keygen", "ok": True, "detail": "/fake/ssh-keygen"},
+            {"name": "PATH", "ok": True, "detail": "uv and colab resolvable"},
+            {"name": "keyring", "ok": True, "detail": "available (test)"},
+            {"name": "auth", "ok": True, "detail": "checked separately before Start"},
+        ],
+        "prepared_host": True,
+        "missing": [],
+    }
+
+
+def missing_detection():
+    det = prepared_detection()
+    det["tools"]["uv"] = {"found": False, "path": None}
+    det["tools"]["colab"] = {"found": False, "path": None,
+                             "version_check": "not checked in dry-run"}
+    det["tools"]["PATH"] = {"colab_on_path": False, "uv_on_path": False}
+    for item in det["checks"]:
+        if item["name"] in ("uv", "Colab CLI (colab 0.8.1)", "PATH"):
+            item["ok"] = False
+            item["detail"] = "not found"
+    det["prepared_host"] = False
+    det["missing"] = ["uv", "Colab CLI (colab 0.8.1)", "PATH"]
+    return det
+
+
+def authenticated_result():
+    return {
+        "status": "authenticated",
+        "code": "AUTH_OK",
+        "checked": True,
+        "message": "Google sign-in verified via `colab usage`.",
+        "probe": {"argv": ["colab", "usage"], "non_interactive": True,
+                  "timeout_seconds": sw.AUTH_TIMEOUT},
+    }
+
+
+class FakeTTY:
+    def __init__(self, tty=True):
+        self._tty = tty
+
+    def isatty(self):
+        return self._tty
+
+
+class WriterTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.env = self.root / "colab.env"
+        self.example = self.root / "colab.env.example"
+        shutil.copyfile(REPO / "colab.env.example", self.example)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_roundtrip_preserves_comments_backup_permissions_and_restore(self):
+        original = (
+            "# unrelated header\n"
+            "COLAB_GPU=T4                  # inline gpu comment\n"
+            "TIER=auto\n"
+            "HF_TOKEN=not-a-real-secret\n"
+            "CU_BUDGET_SOFT=20\n"
+            "CU_BUDGET_HARD=40\n"
+            "\n"
+            "# trailing comment\n"
+        ).replace("not-a-real-secret", _s("placeholder", "-", "value"))
+        self.env.write_text(original, encoding="utf-8")
+        os.chmod(self.env, 0o644)
+        result = sw.update_env_file(self.env, {
+            "COLAB_GPU": "L4", "TIER": "pro",
+            "CU_BUDGET_SOFT": "5", "CU_BUDGET_HARD": "10",
+        })
+        self.assertTrue(result["changed"])
+        self.assertTrue(result["backup_created"])
+        updated = self.env.read_text(encoding="utf-8")
+        self.assertIn("# unrelated header", updated)
+        self.assertIn("# trailing comment", updated)
+        self.assertIn("# inline gpu comment", updated)
+        self.assertIn("COLAB_GPU=L4", updated)
+        self.assertIn("TIER=pro", updated)
+        self.assertIn("HF_TOKEN=placeholder-value", updated)
+        self.assertEqual(self.env.stat().st_mode & 0o777, 0o600)
+        bak = self.root / "colab.env.bak"
+        self.assertEqual(bak.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(bak.read_text(encoding="utf-8"), original)
+        restored = sw.restore_env_file(self.env)
+        self.assertTrue(restored["restored"])
+        self.assertTrue(restored["backup_kept"])
+        self.assertIn("colab.env.bak", restored["message"])
+        self.assertEqual(self.env.read_text(encoding="utf-8"), original)
+        self.assertEqual(self.env.stat().st_mode & 0o777, 0o600)
+        self.assertTrue(bak.exists())
+
+    def test_new_file_from_template_mode_and_valid(self):
+        result = sw.update_env_file(
+            self.env, {"TIER": "free", "COLAB_HIGH_MEM": "false"},
+            template_text=self.example.read_text(encoding="utf-8"))
+        self.assertTrue(result["created"])
+        self.assertFalse(result["backup_created"])
+        self.assertEqual(self.env.stat().st_mode & 0o777, 0o600)
+        values = sw.parse_env_text(self.env.read_text(encoding="utf-8"))[0]
+        self.assertEqual(values["TIER"], "free")
+        self.assertEqual(values["COLAB_HIGH_MEM"], "false")
+        self.assertIn("# colabctl configuration", self.env.read_text(encoding="utf-8"))
+
+    def test_validation_before_replace_leaves_original_untouched(self):
+        original = self.example.read_text(encoding="utf-8")
+        self.env.write_text(original, encoding="utf-8")
+        before = self.env.read_bytes()
+        bad_updates = [
+            {"NOT_A_KEY": "x"},
+            {"TIER": "bogus"},
+            {"CU_BUDGET_SOFT": "99", "CU_BUDGET_HARD": "10"},
+            {"COLAB_GPU": "BOGUS"},
+            {"POLY_PORT": "8080"},
+            {"POLY_MODEL": "NOPE"},
+            {"IDLE_MIN": "zero"},
+        ]
+        for updates in bad_updates:
+            with self.subTest(updates=updates):
+                with self.assertRaises(sw.SetupError):
+                    sw.update_env_file(self.env, updates)
+                self.assertEqual(self.env.read_bytes(), before)
+                self.assertFalse((self.root / "colab.env.bak").exists())
+        self.assertFalse(list(self.root.glob(".*.tmp")))
+
+    def test_symlink_refusal_target_backup_and_restore(self):
+        real = self.root / "real.env"
+        real.write_text(self.example.read_text(encoding="utf-8"), encoding="utf-8")
+        os.symlink(real, self.env)
+        for call in (
+            lambda: sw.update_env_file(self.env, {"TIER": "free"}),
+            lambda: sw.restore_env_file(self.env),
+        ):
+            with self.assertRaises(sw.SetupError) as ctx:
+                call()
+            self.assertIn("symlink", str(ctx.exception))
+
+        self.env.unlink()
+        self.env.write_text(self.example.read_text(encoding="utf-8"), encoding="utf-8")
+        bak_target = self.root / "real.bak"
+        bak_target.write_text(self.env.read_text(encoding="utf-8"), encoding="utf-8")
+        os.symlink(bak_target, self.root / "colab.env.bak")
+        with self.assertRaises(sw.SetupError) as ctx:
+            sw.update_env_file(self.env, {"TIER": "free"})
+        self.assertIn("symlink", str(ctx.exception))
+        with self.assertRaises(sw.SetupError) as ctx:
+            sw.restore_env_file(self.env)
+        self.assertIn("symlink", str(ctx.exception))
+
+    def test_restore_missing_and_invalid_backup(self):
+        with self.assertRaises(sw.SetupError):
+            sw.restore_env_file(self.env)
+        bak = self.root / "colab.env.bak"
+        bak.write_text("TIER=bogus\n", encoding="utf-8")
+        with self.assertRaises(sw.SetupError):
+            sw.restore_env_file(self.env)
+        self.assertFalse(self.env.exists())
+
+    def test_no_temp_files_after_success(self):
+        sw.update_env_file(self.env, {"TIER": "free"},
+                           template_text=self.example.read_text(encoding="utf-8"))
+        leftovers = [p.name for p in self.root.iterdir()
+                     if p.name.startswith(".") and p.name.endswith(".tmp")]
+        self.assertEqual(leftovers, [])
+
+
+class SafeConfigTests(unittest.TestCase):
+    def test_config_json_omits_secret_values_and_unknown_keys(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        env = root / "colab.env"
+        secret = _s("hf_", "a" * 24)
+        env.write_text(f"HF_TOKEN={secret}\nTUNNEL_IDENTITY=/tmp/key\n", encoding="utf-8")
+        defaults = sw.parse_env_text((REPO / "colab.env.example").read_text(encoding="utf-8"))[0]
+        cfg = dict(defaults)
+        cfg.update(sw.parse_env_text(env.read_text(encoding="utf-8"))[0])
+        payload = sw.safe_config_payload(cfg, defaults, env, unknown=["WEIRD_KEY"])
+        text = json.dumps(payload)
+        self.assertNotIn(secret, text)
+        self.assertNotIn("TUNNEL_IDENTITY", payload["settings"])
+        self.assertTrue(payload["secret_fields"]["HF_TOKEN"]["configured"])
+        self.assertEqual(payload["unknown_keys"], ["WEIRD_KEY"])
+        self.assertEqual(payload["schema_version"], 1)
+
+
+class BudgetSpendTests(unittest.TestCase):
+    def test_budget_formatting_light_standard_custom_and_free(self):
+        light = "\n".join(sw.format_budget_lines("light", 5, 10, "T4", 2.0, False))
+        self.assertIn("5 CU", light)
+        self.assertIn("10 CU", light)
+        self.assertIn("8.00 CU", light)
+        self.assertIn("local cumulative stop threshold", light)
+        self.assertIn("overshoot", light)
+        self.assertIn("not a guaranteed account cap", light)
+        self.assertIn("4.6", sw.budget_estimates_text())
+        self.assertIn("3.7", sw.budget_estimates_text())
+        self.assertIn("18.4", sw.budget_estimates_text())
+        self.assertIn("14.7", sw.budget_estimates_text())
+        self.assertEqual(sw.estimated_hours(10, "T4"), 4.6)
+        self.assertEqual(sw.estimated_hours(10, "L4"), 3.7)
+        self.assertEqual(sw.estimated_hours(40, "T4"), 18.4)
+        self.assertEqual(sw.estimated_hours(40, "L4"), 14.7)
+        standard = "\n".join(sw.format_budget_lines("standard", 20, 40, "L4", 0.0, False))
+        self.assertIn("20 CU", standard)
+        self.assertIn("40 CU", standard)
+        custom = "\n".join(sw.format_budget_lines("custom", 7, 17, "T4", 1.0, False))
+        self.assertIn("Custom", custom)
+        self.assertIn("16.00 CU", custom)
+        blocked = "\n".join(sw.format_budget_lines("light", 5, 10, "T4", 12.0, False))
+        self.assertIn("already reached", blocked)
+        free = "\n".join(sw.format_budget_lines("none", None, None, "T4", 0.0, True))
+        self.assertIn("no CU metering", free)
+        self.assertNotIn("guaranteed account cap", free)
+
+    def test_spend_confirmation_profile_aware(self):
+        free = sw.spend_confirmation("free", "T4")
+        self.assertFalse(free["is_paid"])
+        self.assertNotIn("paid gpu", (free["headline"] + " " + free["detail"]).lower())
+        self.assertNotIn("paid", free["headline"].lower())
+        t4 = sw.spend_confirmation("paid-t4", "T4")
+        l4 = sw.spend_confirmation("paid-l4", "L4")
+        self.assertTrue(t4["is_paid"] and l4["is_paid"])
+        self.assertNotEqual(t4["startup_estimate_cu"], l4["startup_estimate_cu"])
+        self.assertIn("T4", t4["headline"])
+        self.assertIn("L4", l4["headline"])
+        self.assertTrue(sw.confirm_spend("free", "T4", assume_yes=False,
+                                         interactive=False))
+        self.assertFalse(sw.confirm_spend("paid-t4", "T4", assume_yes=False,
+                                          interactive=False))
+        self.assertTrue(sw.confirm_spend("paid-t4", "T4", assume_yes=True,
+                                         interactive=False))
+        out = io.StringIO()
+        self.assertTrue(sw.confirm_spend(
+            "paid-l4", "L4", assume_yes=False, interactive=True,
+            input_fn=lambda _p: "y", out=out))
+        self.assertIn("L4", out.getvalue())
+
+
+class AuthProbeTests(unittest.TestCase):
+    def _env_with_fake_colab(self, tmp: Path):
+        bindir = tmp / "bin"
+        bindir.mkdir()
+        colab = bindir / "colab"
+        colab.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        os.chmod(colab, 0o755)
+        env = dict(os.environ)
+        env["PATH"] = str(bindir) + os.pathsep + env.get("PATH", "")
+        return env
+
+    def test_probe_fixed_argv_env_stdin_and_timeout(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        tmp = Path(temp.name)
+        env = self._env_with_fake_colab(tmp)
+        out = _s("Current balance: ", "1.00", " compute units\n") + \
+            "Usage rate: 0.00/hr\nActive assignments: 0\n"
+        completed = subprocess.CompletedProcess(["colab", "usage"], 0, out, "")
+        with mock.patch.object(sw.subprocess, "run", return_value=completed) as run:
+            result = sw.probe_auth(env=env, timeout=7)
+        self.assertEqual(result["status"], "authenticated")
+        args, kwargs = run.call_args
+        self.assertEqual(args[0], ["colab", "usage"])
+        self.assertIs(kwargs["stdin"], subprocess.DEVNULL)
+        self.assertEqual(kwargs["timeout"], 7)
+        self.assertFalse(kwargs.get("shell", False))
+        self.assertEqual(kwargs["env"]["BROWSER"], "/bin/false")
+        self.assertEqual(kwargs["env"]["DISPLAY"], "")
+        self.assertEqual(result["probe"]["argv"], ["colab", "usage"])
+
+    def test_probe_missing_cli_timeout_and_unknown(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        tmp = Path(temp.name)
+        empty = dict(os.environ)
+        empty["PATH"] = str(tmp)
+        missing = sw.probe_auth(env=empty)
+        self.assertEqual(missing["status"], "AUTH_UNKNOWN")
+        self.assertEqual(missing["code"], "NO_CLI")
+
+        env = self._env_with_fake_colab(tmp)
+        with mock.patch.object(sw.subprocess, "run",
+                               side_effect=subprocess.TimeoutExpired(["colab"], 1)):
+            timed = sw.probe_auth(env=env, timeout=1)
+        self.assertEqual(timed["status"], "AUTH_UNKNOWN")
+
+        completed = subprocess.CompletedProcess(["colab", "usage"], 1, "", "mystery")
+        with mock.patch.object(sw.subprocess, "run", return_value=completed):
+            unknown = sw.probe_auth(env=env)
+        self.assertEqual(unknown["status"], "AUTH_UNKNOWN")
+
+    def test_classification_authenticated_unauthenticated_unknown(self):
+        good = _s("Current balance: ", "1.00", " compute units\n") + \
+            "Usage rate: 0.00/hr\n"
+        self.assertEqual(sw.classify_auth_output(0, good, "")[0], "authenticated")
+        auth_url = _s("To authorize colab-cli, visit this URL: ",
+                      "https://accounts.google.com/o/oauth2/auth\n")
+        self.assertEqual(sw.classify_auth_output(
+            1, "Enter the authorization code: ", auth_url)[0], "unauthenticated")
+        self.assertEqual(sw.classify_auth_output(
+            1, "", "network timeout")[0], "AUTH_UNKNOWN")
+
+    def test_payload_never_contains_account_output(self):
+        result = authenticated_result()
+        payload = sw.auth_payload(result)
+        self.assertEqual(payload["schema_version"], 1)
+        self.assertEqual(payload["status"], "authenticated")
+        self.assertEqual(payload["auth_command"], "colab usage")
+        self.assertEqual(payload["retry_command"], "colabctl auth")
+        self.assertEqual(payload["foreground_verify_command"], "colabctl auth --verify")
+        text = json.dumps(payload)
+        self.assertNotIn("Current balance", text)
+        self.assertNotIn("compute units", text)
+
+    def test_foreground_verify_non_tty_and_tty(self):
+        with mock.patch.object(sys, "stdin", FakeTTY(False)):
+            with mock.patch.object(sw.subprocess, "run") as run:
+                result = sw.foreground_verify()
+        self.assertFalse(result["probe"]["inherited_tty"])
+        run.assert_not_called()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env = self._env_with_fake_colab(Path(tmp))
+            with mock.patch.object(sys, "stdin", FakeTTY(True)), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                with mock.patch.object(sw.subprocess, "run",
+                                       return_value=subprocess.CompletedProcess([], 0)) as run:
+                    with mock.patch.object(sw, "probe_auth",
+                                           return_value=authenticated_result()):
+                        result = sw.foreground_verify(env=env)
+            self.assertEqual(result["status"], "authenticated")
+            self.assertEqual(run.call_args[0][0], ["colab", "usage"])
+
+    def test_retry_and_foreground_fallback_never_provision(self):
+        calls = {"probe": 0, "verify": 0}
+
+        def probe():
+            calls["probe"] += 1
+            if calls["probe"] == 1:
+                return {"status": "AUTH_UNKNOWN", "code": "AUTH_UNKNOWN",
+                        "checked": True, "message": "unknown"}
+            return {"status": "authenticated", "code": "AUTH_OK",
+                    "checked": True, "message": "ok"}
+
+        def verify():
+            calls["verify"] += 1
+            return {"status": "authenticated", "code": "AUTH_OK",
+                    "checked": True, "message": "ok"}
+
+        answers = iter(["r"])
+        out = io.StringIO()
+        result = sw.run_auth_flow(probe_fn=probe, verify_fn=verify,
+                                  input_fn=lambda _p: next(answers), out=out,
+                                  interactive=True)
+        self.assertEqual(result["status"], "authenticated")
+        self.assertEqual(calls, {"probe": 2, "verify": 0})
+        text = out.getvalue()
+        self.assertIn("colab usage", text)
+        self.assertIn("Retry", text)
+        self.assertIn("AUTH_UNKNOWN", text)
+
+        calls = {"probe": 0, "verify": 0}
+
+        def probe_unknown():
+            calls["probe"] += 1
+            return {"status": "AUTH_UNKNOWN", "code": "AUTH_UNKNOWN",
+                    "checked": True, "message": "unknown"}
+
+        def verify_ok():
+            calls["verify"] += 1
+            return {"status": "authenticated", "code": "AUTH_OK",
+                    "checked": True, "message": "ok"}
+
+        with mock.patch.object(sys, "stdin", FakeTTY(True)):
+            out2 = io.StringIO()
+            answers = iter(["v"])
+            result2 = sw.run_auth_flow(probe_fn=probe_unknown,
+                                       verify_fn=verify_ok,
+                                       input_fn=lambda _p: next(answers),
+                                       out=out2, interactive=True)
+        self.assertEqual(result2["status"], "authenticated")
+        self.assertEqual(calls, {"probe": 1, "verify": 1})
+        self.assertIn("Foreground verification", out2.getvalue())
+
+    def test_auth_cli_json_and_verify_json_rejected(self):
+        mod = load_colabctl()
+        out = io.StringIO()
+        with mock.patch.object(sw, "probe_auth", return_value=authenticated_result()):
+            with contextlib.redirect_stdout(out):
+                code = mod.main(["auth", "--json"])
+        self.assertEqual(code, 0)
+        payload = json.loads(out.getvalue())
+        self.assertEqual(payload["status"], "authenticated")
+        self.assertEqual(payload["schema_version"], 1)
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(err):
+            code = mod.main(["auth", "--verify", "--json"])
+        self.assertEqual(code, 2)
+        self.assertIn("cannot be combined", err.getvalue())
+
+
+class SetupCliTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.mod = load_colabctl()
+        self.mod.ROOT = self.root
+        self.mod.ENV_FILE = self.root / "colab.env"
+        self.mod.ENV_EXAMPLE = REPO / "colab.env.example"
+        self.mod.STATE = self.root / "state"
+        self.mod.TELEMETRY = self.root / "telemetry"
+        self.mod.LEDGER_JSONL = self.root / "ledger.jsonl"
+        self.mod.LEDGER_MD = self.root / "ledger.md"
+        self.mod.LEDGER_EXAMPLE = REPO / "ledger.md.example"
+        self.mod.CLIENTS_SRC = REPO / "clients"
+        self.mod.CLIENTS_OUT = self.root / "clients-out"
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def run_cli(self, argv, answers=None, detection=None, probe=None):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.ExitStack() as stack:
+            if detection is not None:
+                stack.enter_context(mock.patch.object(
+                    sw, "detect_environment", return_value=detection))
+            if probe is not None:
+                stack.enter_context(mock.patch.object(
+                    sw, "probe_auth", return_value=probe))
+            if answers is not None:
+                iterator = iter(answers)
+
+                def fake_input(prompt=""):
+                    sys.stdout.write(prompt)
+                    sys.stdout.flush()
+                    return next(iterator)
+
+                stack.enter_context(mock.patch("builtins.input",
+                                               side_effect=fake_input))
+            try:
+                with contextlib.redirect_stdout(stdout), \
+                        contextlib.redirect_stderr(stderr):
+                    code = self.mod.main(argv)
+            except SystemExit as exc:
+                code = exc.code
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def test_dry_run_offline_no_side_effects_json_and_overrides(self):
+        copy = self.root / "checkout"
+        copy.mkdir()
+        shutil.copy2(REPO / "colabctl", copy / "colabctl")
+        shutil.copy2(REPO / "setup_wizard.py", copy / "setup_wizard.py")
+        shutil.copy2(REPO / "colab.env.example", copy / "colab.env.example")
+        home = self.root / "fake-home"
+        home.mkdir()
+        env = dict(os.environ)
+        env["HOME"] = str(home)
+        env.pop("PYTHONDONTWRITEBYTECODE", None)
+        env["COLABCTL_OFFLINE"] = "1"
+
+        def snapshot():
+            items = []
+            for base in (copy, home):
+                for path in sorted(base.rglob("*")):
+                    rel = str(path.relative_to(base))
+                    if path.is_file():
+                        items.append(("f", str(base.name), rel,
+                                      path.read_bytes(), path.stat().st_mode & 0o777))
+                    elif path.is_dir():
+                        items.append(("d", str(base.name), rel, b"", 0))
+            return items
+
+        before = snapshot()
+        argv = [sys.executable, str(copy / "colabctl"), "setup", "--dry-run",
+                "--json", "--yes", "--install-cli", "--autostart"]
+        proc1 = subprocess.run(argv, cwd=str(copy), env=env, text=True,
+                               capture_output=True, timeout=30)
+        proc2 = subprocess.run(argv, cwd=str(copy), env=env, text=True,
+                               capture_output=True, timeout=30)
+        self.assertEqual(proc1.returncode, 0, proc1.stderr)
+        self.assertEqual(proc1.stdout, proc2.stdout)
+        payload = json.loads(proc1.stdout)
+        self.assertEqual(payload["schema_version"], 1)
+        self.assertEqual(payload["mode"], "dry_run")
+        self.assertTrue(payload["dry_run"])
+        self.assertTrue(payload["offline"])
+        self.assertFalse(payload["applied"])
+        self.assertFalse(payload["selection"]["autostart"])
+        self.assertEqual(payload["auth"]["status"], "AUTH_UNKNOWN")
+        self.assertEqual(payload["auth"]["code"], "DRY_RUN_NO_AUTH")
+        self.assertFalse(payload["auth"]["checked"])
+        self.assertEqual(set(payload["overridden_flags"]),
+                         {"--yes", "--install-cli", "--autostart"})
+        self.assertIn("detection", payload)
+        self.assertIn("review", payload)
+        self.assertIn("env_diff", payload)
+        self.assertEqual(snapshot(), before)
+        self.assertFalse((copy / "colab.env").exists())
+        self.assertFalse((copy / "colab.env.bak").exists())
+        self.assertFalse((copy / "state").exists())
+        self.assertFalse((copy / "__pycache__").exists())
+
+    def test_review_no_writes_and_yes_applies_exact_previewed_diff(self):
+        self.mod.ENV_FILE.write_text(
+            (REPO / "colab.env.example").read_text(encoding="utf-8"),
+            encoding="utf-8")
+        os.chmod(self.mod.ENV_FILE, 0o644)
+        original = self.mod.ENV_FILE.read_bytes()
+        answers = ["2", "1", "", "", "n", "n"]  # paid T4, Light, defaults, no autostart, No
+        code, out, err = self.run_cli(["setup"], answers=answers,
+                                      detection=prepared_detection())
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.mod.ENV_FILE.read_bytes(), original)
+        self.assertFalse((self.root / "colab.env.bak").exists())
+        self.assertFalse((self.root / "state").exists())
+        self.assertIn("Allowed colab.env diff", out)
+        self.assertIn("Apply these changes? [y/N]", out)
+        self.assertIn("TIER: auto -> pro", out)
+        self.assertIn("CU_BUDGET_HARD: 40 -> 10", out)
+        self.assertIn("Not a guaranteed account cap".lower(), out.lower())
+
+        answers = ["2", "1", "", "", "n", "y"]
+        code, out, err = self.run_cli(
+            ["setup"], answers=answers, detection=prepared_detection(),
+            probe=authenticated_result())
+        self.assertEqual(code, 0, err)
+        values = sw.parse_env_text(self.mod.ENV_FILE.read_text(encoding="utf-8"))[0]
+        self.assertEqual(values["TIER"], "pro")
+        self.assertEqual(values["COLAB_GPU"], "T4")
+        self.assertEqual(values["CU_BUDGET_SOFT"], "5")
+        self.assertEqual(values["CU_BUDGET_HARD"], "10")
+        self.assertEqual(values["CLEANUP_ON_FAILURE"], "false")
+        self.assertEqual(self.mod.ENV_FILE.stat().st_mode & 0o777, 0o600)
+        bak = self.root / "colab.env.bak"
+        self.assertTrue(bak.exists())
+        self.assertEqual(bak.read_bytes(), original)
+        self.assertEqual(out.count("TIER: auto -> pro"), 1)
+
+    def test_apply_yes_offline_json_and_files(self):
+        code, out, err = self.run_cli(
+            ["setup", "--yes", "--offline", "--plan", "paid-l4",
+             "--budget", "custom", "--soft", "7", "--hard", "17",
+             "--no-autostart", "--json"],
+            detection=prepared_detection())
+        self.assertEqual(code, 0, err)
+        payload = json.loads(out)
+        self.assertTrue(payload["applied"])
+        self.assertEqual(payload["auth"]["code"], "OFFLINE_NO_AUTH")
+        values = sw.parse_env_text(self.mod.ENV_FILE.read_text(encoding="utf-8"))[0]
+        self.assertEqual(values["COLAB_GPU"], "L4")
+        self.assertEqual(values["CU_BUDGET_SOFT"], "7")
+        self.assertEqual(values["CU_BUDGET_HARD"], "17")
+        self.assertEqual(values["CLEANUP_ON_FAILURE"], "false")
+        self.assertFalse((self.root / "state").exists())
+
+    def test_free_setup_review_no_paid_gpu_and_no_metering(self):
+        code, out, err = self.run_cli(
+            ["setup", "--dry-run", "--plan", "free"],
+            detection=prepared_detection())
+        self.assertEqual(code, 0, err)
+        self.assertIn("no CU metering", out)
+        self.assertNotIn("paid GPU", out)
+
+    def test_fresh_host_guidance_and_config_only_resume(self):
+        code, out, err = self.run_cli(
+            ["setup", "--yes", "--plan", "free", "--no-autostart",
+             "--offline", "--json"],
+            detection=missing_detection())
+        self.assertEqual(code, 0, err)
+        payload = json.loads(out)
+        self.assertTrue(payload["applied"])
+        self.assertFalse(payload["prepared_host"])
+        self.assertIn("commands", payload)
+        commands = "\n".join(cmd for cmds in payload["commands"].values() for cmd in cmds)
+        self.assertIn("uv tool install google-colab-cli", commands)
+        self.assertNotIn("curl", commands)
+        self.assertTrue(self.mod.ENV_FILE.exists())
+
+        self.mod.ENV_FILE.unlink()
+        code, out, err = self.run_cli(
+            ["setup"], answers=["n"], detection=missing_detection())
+        self.assertEqual(code, 0)
+        self.assertFalse(self.mod.ENV_FILE.exists())
+        self.assertIn("Continue with configuration-only setup", out)
+        self.assertIn("Stopped before writing anything", out)
+
+    def test_setup_restore_cli(self):
+        original = (REPO / "colab.env.example").read_text(encoding="utf-8")
+        self.mod.ENV_FILE.write_text(original, encoding="utf-8")
+        sw.update_env_file(self.mod.ENV_FILE, {"TIER": "free"})
+        self.assertNotEqual(self.mod.ENV_FILE.read_text(encoding="utf-8"), original)
+        code, out, err = self.run_cli(["setup", "--restore"])
+        self.assertEqual(code, 0, err)
+        self.assertIn("Restored colab.env from colab.env.bak", out)
+        self.assertEqual(self.mod.ENV_FILE.read_text(encoding="utf-8"), original)
+        code, out, err = self.run_cli(["setup", "--restore", "--dry-run"])
+        self.assertNotEqual(code, 0)
+        self.assertIn("cannot be combined", err)
+
+
+class ConfigCliTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.mod = load_colabctl()
+        self.mod.ROOT = self.root
+        self.mod.ENV_FILE = self.root / "colab.env"
+        self.mod.ENV_EXAMPLE = REPO / "colab.env.example"
+        self.mod.STATE = self.root / "state"
+        self.mod.TELEMETRY = self.root / "telemetry"
+        self.mod.LEDGER_JSONL = self.root / "ledger.jsonl"
+        self.mod.LEDGER_MD = self.root / "ledger.md"
+        self.mod.LEDGER_EXAMPLE = REPO / "ledger.md.example"
+        self.mod.CLIENTS_SRC = REPO / "clients"
+        self.mod.CLIENTS_OUT = self.root / "clients-out"
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def run_main(self, argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                code = self.mod.main(argv)
+            except SystemExit as exc:
+                code = exc.code
+        return code, out.getvalue(), err.getvalue()
+
+    def test_config_json_safe_and_config_set_allowlist_writer(self):
+        secret = _s("hf_", "a" * 24)
+        self.mod.ENV_FILE.write_text(
+            "# keep\nTIER=auto # tier comment\nHF_TOKEN=" + secret + "\n",
+            encoding="utf-8")
+        code, out, err = self.run_main(["config", "--json"])
+        self.assertEqual(code, 0, err)
+        payload = json.loads(out)
+        self.assertEqual(payload["settings"]["TIER"], "auto")
+        self.assertNotIn(secret, out)
+        self.assertNotIn("HF_TOKEN", payload["settings"])
+
+        code, out, err = self.run_main(
+            ["config", "set", "TIER=pro", "CU_BUDGET_SOFT=5", "CU_BUDGET_HARD=10"])
+        self.assertEqual(code, 0, err)
+        text = self.mod.ENV_FILE.read_text(encoding="utf-8")
+        self.assertIn("# keep", text)
+        self.assertIn("# tier comment", text)
+        self.assertIn("TIER=pro", text)
+        self.assertIn("CU_BUDGET_SOFT=5", text)
+        self.assertIn("CU_BUDGET_HARD=10", text)
+        self.assertEqual(self.mod.ENV_FILE.stat().st_mode & 0o777, 0o600)
+        self.assertEqual((self.root / "colab.env.bak").stat().st_mode & 0o777, 0o600)
+
+        for bad in ("HF_TOKEN=abc", "TUNNEL_IDENTITY=/tmp/key",
+                    "UNKNOWN_KEY=1", "TIER=bogus", "CU_BUDGET_SOFT=99"):
+            with self.subTest(bad=bad):
+                code, out, err = self.run_main(["config", "set", bad])
+                self.assertNotEqual(code, 0)
+                self.assertIn("ERROR", err)
+
+    def test_config_set_creates_from_example(self):
+        code, out, err = self.run_main(["config", "set", "TIER=free"])
+        self.assertEqual(code, 0, err)
+        self.assertTrue(self.mod.ENV_FILE.exists())
+        values = sw.parse_env_text(self.mod.ENV_FILE.read_text(encoding="utf-8"))[0]
+        self.assertEqual(values["TIER"], "free")
+        self.assertIn("# colabctl configuration", self.mod.ENV_FILE.read_text(encoding="utf-8"))
+
+
+class StartAliasSafetyTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.mod = load_colabctl()
+        self.mod.ROOT = self.root
+        self.mod.ENV_FILE = self.root / "colab.env"
+        self.mod.ENV_EXAMPLE = REPO / "colab.env.example"
+        self.mod.STATE = self.root / "state"
+        self.mod.TELEMETRY = self.root / "telemetry"
+        self.mod.LEDGER_JSONL = self.root / "ledger.jsonl"
+        self.mod.LEDGER_MD = self.root / "ledger.md"
+        self.mod.LEDGER_EXAMPLE = REPO / "ledger.md.example"
+        self.mod.CLIENTS_SRC = REPO / "clients"
+        self.mod.CLIENTS_OUT = self.root / "clients-out"
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_start_stop_aliases_parse(self):
+        parser = self.mod.build_parser()
+        self.assertIs(parser.parse_args(["up"]).func, self.mod.cmd_up)
+        self.assertIs(parser.parse_args(["start"]).func, self.mod.cmd_up)
+        self.assertIs(parser.parse_args(["down"]).func, self.mod.cmd_down)
+        stop_args = parser.parse_args(["stop", "--all", "--json"])
+        self.assertIs(stop_args.func, self.mod.cmd_down)
+        self.assertTrue(stop_args.all and stop_args.json)
+
+    def test_noninteractive_paid_start_fails_before_auth_or_provision(self):
+        cfg = sw.parse_env_text((REPO / "colab.env.example").read_text(encoding="utf-8"))[0]
+        cfg.update({"TIER": "pro", "COLAB_GPU": "T4"})
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(self.mod, "load_cfg", return_value=cfg), \
+                mock.patch.object(self.mod, "auth_probe") as probe, \
+                mock.patch.object(sys, "stdin", FakeTTY(False)), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            with self.assertRaises(SystemExit) as ctx:
+                self.mod.main(["start"])
+        self.assertEqual(ctx.exception.code, 2)
+        probe.assert_not_called()
+        self.assertFalse((self.root / "state").exists())
+        self.assertIn("explicit approval", err.getvalue())
+        self.assertIn("no GPU was started", err.getvalue())
+
+    def test_auth_gate_blocks_before_lock_or_provision(self):
+        cfg = sw.parse_env_text((REPO / "colab.env.example").read_text(encoding="utf-8"))[0]
+        cfg.update({"TIER": "free"})
+        out, err = io.StringIO(), io.StringIO()
+        unauth = {"status": "unauthenticated", "code": "NO_AUTH",
+                  "checked": True, "message": "sign in"}
+        with mock.patch.object(self.mod, "load_cfg", return_value=cfg), \
+                mock.patch.object(self.mod, "auth_probe", return_value=unauth), \
+                mock.patch.object(self.mod, "acquire_lock") as lock, \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = self.mod.main(["start"])
+        self.assertEqual(code, 1)
+        lock.assert_not_called()
+        self.assertFalse((self.root / "state").exists())
+        self.assertIn("no GPU was started", err.getvalue())
+        self.assertIn("colab usage", err.getvalue())
+
+        unknown = {"status": "AUTH_UNKNOWN", "code": "AUTH_UNKNOWN",
+                   "checked": True, "message": "unknown"}
+        with mock.patch.object(self.mod, "load_cfg", return_value=cfg), \
+                mock.patch.object(self.mod, "auth_probe", return_value=unknown), \
+                mock.patch.object(self.mod, "acquire_lock") as lock, \
+                contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            code = self.mod.main(["start"])
+        self.assertEqual(code, 2)
+        lock.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()
