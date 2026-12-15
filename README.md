@@ -109,10 +109,11 @@ The recommended path for a medium-low technical user is the terminal UI,
 5. **Start.** Select **Start**. It is disabled until auth verifies. Paid
    starts require an explicit confirmation (default **No**); only after that
    confirmation does the TUI pass `--yes` to the lifecycle thin client
-   (Free-shaped starts omit it). Progress is shown in plain language; cold
-   start is about five minutes on Pro T4. The 2-vCPU Free-shaped profile can
-   take roughly 30 minutes on its first CUDA kernel build (the setup wizard
-   sets `HEALTH_TIMEOUT=2700` / 45 minutes for it).
+   (Free-shaped starts omit it). Progress is shown in plain language; a fresh
+   Pro T4 cold start was measured at roughly 5–13 minutes depending on the
+   CUDA kernel build/download. The 2-vCPU Free-shaped profile took roughly 30
+   minutes on its first CUDA kernel build (the setup wizard/example default is
+   `HEALTH_TIMEOUT=2700` / 45 minutes).
 
 6. **Chat.** Select **Chat**, send a message, and read the streamed response,
    first-token time and decode speed. The TUI connects only to the literal

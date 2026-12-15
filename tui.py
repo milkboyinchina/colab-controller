@@ -1077,8 +1077,6 @@ class ChatClient:
         try:
             try:
                 conn.connect()
-                if conn.sock is not None:
-                    conn.sock.settimeout(CHAT_SOCKET_POLL)
             except (OSError, socket.timeout) as exc:
                 if cancel_event is not None and cancel_event.is_set():
                     raise ChatCancelled("chat cancelled")
@@ -1089,17 +1087,44 @@ class ChatClient:
                 "Accept": "text/event-stream",
                 "Connection": "close",
             }
-            try:
-                conn.request("POST", "/v1/chat/completions", body=body,
-                             headers=headers)
-                resp = conn.getresponse()
-            except socket.timeout:
-                raise ChatError("chat request timed out", "CHAT_TIMEOUT")
-            except (OSError, http.client.HTTPException) as exc:
-                if cancel_event is not None and cancel_event.is_set():
+            sent = False
+            while resp is None:
+                if (cancel_event is not None and cancel_event.is_set()) or self._closed:
                     raise ChatCancelled("chat cancelled")
-                raise ChatError(f"upstream request failed ({type(exc).__name__})",
-                                "UPSTREAM_ERROR")
+                if self.clock() > deadline:
+                    raise ChatError("chat request timed out", "CHAT_TIMEOUT")
+                if conn.sock is not None:
+                    try:
+                        conn.sock.settimeout(CHAT_CONNECT_TIMEOUT if not sent
+                                             else CHAT_SOCKET_POLL)
+                    except OSError:
+                        pass
+                try:
+                    if not sent:
+                        conn.request("POST", "/v1/chat/completions", body=body,
+                                     headers=headers)
+                        sent = True
+                        if conn.sock is not None:
+                            try:
+                                conn.sock.settimeout(CHAT_SOCKET_POLL)
+                            except OSError:
+                                pass
+                    resp = conn.getresponse()
+                except socket.timeout:
+                    # Response headers may take longer than the poll interval
+                    # while the engine prefills; retry until the deadline or
+                    # cancellation instead of treating it as a timeout.
+                    continue
+                except (OSError, http.client.HTTPException) as exc:
+                    if (cancel_event is not None and cancel_event.is_set()) or self._closed:
+                        raise ChatCancelled("chat cancelled")
+                    raise ChatError(f"upstream request failed ({type(exc).__name__})",
+                                    "UPSTREAM_ERROR")
+            if conn.sock is not None:
+                try:
+                    conn.sock.settimeout(CHAT_SOCKET_POLL)
+                except OSError:
+                    pass
             status = int(resp.status)
             if 300 <= status < 400:
                 try:

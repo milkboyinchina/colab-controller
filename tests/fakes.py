@@ -248,10 +248,12 @@ class FakeChatServer:
     """Tiny raw loopback HTTP server for deterministic streaming-chat tests."""
 
     def __init__(self, mode: str = "ok", chunks=None, delay: float = 0.0,
-                 content: str = "hello world", include_done: bool = True):
+                 content: str = "hello world", include_done: bool = True,
+                 header_delay: float = 0.0):
         self.mode = mode
         self.chunks = list(chunks) if chunks is not None else [content]
         self.delay = float(delay)
+        self.header_delay = float(header_delay)
         self.include_done = bool(include_done)
         self.requests = []
         self.connection_count = 0
@@ -373,6 +375,8 @@ class FakeChatServer:
                         self.client_closed.set()
                         break
                 return
+            if self.header_delay:
+                time.sleep(self.header_delay)
             self._send(conn, b"HTTP/1.1 200 OK\r\n"
                              b"Content-Type: text/event-stream\r\n"
                              b"Cache-Control: no-cache\r\n"

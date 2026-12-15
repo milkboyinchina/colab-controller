@@ -773,6 +773,23 @@ class ChatTests(TuiBase):
         finally:
             server.stop()
 
+    def test_chat_waits_for_slow_response_headers_beyond_poll_interval(self):
+        # Regression: the client used to apply the 0.25s streaming poll timeout
+        # while waiting for response headers, failing any real prefill >0.25s.
+        server = fakes.FakeChatServer(mode="ok", chunks=["slow ", "ok"],
+                                      header_delay=0.6)
+        try:
+            app = self._chat_app(server)
+            app.open_chat()
+            app.submit_chat("Say ok")
+            self.assertTrue(app.pump_until(lambda: not app.chat_in_progress, 3.0))
+            text = "".join(app.chat_scrollback)
+            self.assertIn("slow ok", text)
+            self.assertNotIn("chat request timed out", app.notice)
+            self.assertIn("first token", app.chat_stats)
+        finally:
+            server.stop()
+
     def test_chat_control_sequence_payload_sanitized(self):
         server = fakes.FakeChatServer(
             mode="ok", chunks=["\x1b[31mred\x1b]52;c;BAD\x07\rnext\u202e"])

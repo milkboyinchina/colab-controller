@@ -310,11 +310,12 @@ either side.
 These are properties of the target, not of the harness. They are listed so they
 are not mistaken for bugs:
 
-- **Cold start is roughly five minutes** on Pro; the 2-vCPU Free-shaped
-  profile took about 30 minutes on its first CUDA kernel build (still compiling
-  at 7 minutes, bootstrap complete at ~30 minutes; setup uses
-  `HEALTH_TIMEOUT=2700`). The VM is ephemeral; weights re-download each
-  session. Caching on Drive is slower than re-downloading.
+- **Cold start varies:** fresh Pro T4 measured ~5–13 minutes depending on the
+  155-target CUDA kernel build and download; the 2-vCPU Free-shaped profile
+  took about 30 minutes (still compiling at 7 minutes, bootstrap complete at
+  ~30 minutes). `HEALTH_TIMEOUT=2700` (45 minutes) is the default/setup Free
+  value. The VM is ephemeral; weights re-download each session. Caching on
+  Drive is slower than re-downloading.
 - **The T4 is power-capped at 70 W** and runs near base clock. Measured
   ~1 005 MHz against a 1 590 MHz boost, with no thermal throttling.
 - **Only one `colab ssh` channel per runtime.** The tunnel occupies it, so
