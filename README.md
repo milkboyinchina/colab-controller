@@ -111,8 +111,8 @@ The recommended path for a medium-low technical user is the terminal UI,
    confirmation does the TUI pass `--yes` to the lifecycle thin client
    (Free-shaped starts omit it). Progress is shown in plain language; cold
    start is about five minutes on Pro T4. The 2-vCPU Free-shaped profile can
-   take substantially longer on its first CUDA kernel build (the setup wizard
-   sets `HEALTH_TIMEOUT=1800` for it).
+   take roughly 30 minutes on its first CUDA kernel build (the setup wizard
+   sets `HEALTH_TIMEOUT=2700` / 45 minutes for it).
 
 6. **Chat.** Select **Chat**, send a message, and read the streamed response,
    first-token time and decode speed. The TUI connects only to the literal
@@ -478,8 +478,8 @@ The shipped fallback is **Inkling 2 Mini `UD-Q2_K_XL`** (9.7 GB, no PLE table).
 > request), not a guarantee that the account is unmetered. A Pro/Pro+ account
 > can still consume CU on a standard T4; check `colab usage` and the ledger.
 > Use a genuinely non-metered Free account for zero-CU runs. The Free plan in
-> `setup` sets `HEALTH_TIMEOUT=1800` because the 2-vCPU kernel build can take
-> much longer than the paid 8-vCPU shape.
+> `setup` sets `HEALTH_TIMEOUT=2700` because the 2-vCPU kernel build can take
+> roughly 30 minutes, far longer than the paid 8-vCPU shape.
 
 Which model, quant and GPU to pick, with speed and cost for each, is in
 **[TIERS.md](TIERS.md)**.

@@ -246,8 +246,8 @@ actually reports. `TIER=free` is a **Free-shaped profile** (12 GB T4 / inkling,
 no High-RAM request), not proof that the signed-in account is unmetered: on a
 Pro/Pro+ account the standard T4 can still consume CU. Verify actual usage with
 `colab usage` and the ledger; use a genuinely non-metered Free account for
-zero-CU runs. The Free setup profile sets `HEALTH_TIMEOUT=1800` for the slower
-2-vCPU kernel build (manual example default `1200`).
+zero-CU runs. The Free setup profile sets `HEALTH_TIMEOUT=2700` for the slower
+2-vCPU kernel build (observed ~30 minutes; manual example default `2700`).
 
 > The Pro figures are from one Pro account (50 GiB RAM, 236 GB disk, 8 vCPU);
 > the free figures were measured on a free-tier T4 (12 GB RAM, 113 GB disk,
@@ -311,9 +311,9 @@ These are properties of the target, not of the harness. They are listed so they
 are not mistaken for bugs:
 
 - **Cold start is roughly five minutes** on Pro; the 2-vCPU Free-shaped
-  profile can take substantially longer on its first CUDA kernel build (observed
-  still compiling at 7 minutes; the Free setup profile uses
-  `HEALTH_TIMEOUT=1800`). The VM is ephemeral; weights re-download each
+  profile took about 30 minutes on its first CUDA kernel build (still compiling
+  at 7 minutes, bootstrap complete at ~30 minutes; setup uses
+  `HEALTH_TIMEOUT=2700`). The VM is ephemeral; weights re-download each
   session. Caching on Drive is slower than re-downloading.
 - **The T4 is power-capped at 70 W** and runs near base clock. Measured
   ~1 005 MHz against a 1 590 MHz boost, with no thermal throttling.

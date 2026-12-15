@@ -630,7 +630,7 @@ class SetupCliTests(unittest.TestCase):
         self.assertIn("CU metering depends", out)
         self.assertNotIn("no CU metering", out)
         self.assertNotIn("paid GPU", out)
-        self.assertIn("HEALTH_TIMEOUT: 1200 -> 1800", out)
+        self.assertIn("HEALTH_TIMEOUT is set to 2700s", out)
 
     def test_fresh_host_guidance_and_config_only_resume(self):
         code, out, err = self.run_cli(
@@ -644,7 +644,7 @@ class SetupCliTests(unittest.TestCase):
         free_values = sw.parse_env_text(
             self.mod.ENV_FILE.read_text(encoding="utf-8"))[0]
         self.assertEqual(free_values["TIER"], "free")
-        self.assertEqual(free_values["HEALTH_TIMEOUT"], "1800")
+        self.assertEqual(free_values["HEALTH_TIMEOUT"], "2700")
         self.assertIn("commands", payload)
         commands = "\n".join(cmd for cmds in payload["commands"].values() for cmd in cmds)
         self.assertIn("uv tool install google-colab-cli", commands)

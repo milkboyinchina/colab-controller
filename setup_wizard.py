@@ -92,9 +92,10 @@ GPU_BUDGET_HOURS = {
 }
 SPEND_ESTIMATE_MINUTES = 10
 # The 2-vCPU Free shape builds the CUDA kernels far more slowly than paid
-# shapes; 420s expired mid-build (68/155 targets). Give the Free profile a
-# bounded 30-minute health window while still allowing explicit cancellation.
-FREE_HEALTH_TIMEOUT = 1800
+# shapes; observed still compiling at 420s (68/155) and the full first build
+# taking ~30 minutes before engine startup. Give the Free profile a bounded
+# 45-minute health window while still allowing explicit cancellation.
+FREE_HEALTH_TIMEOUT = 2700
 
 PLAN_INFO = {
     "free": {
@@ -1589,8 +1590,8 @@ def build_review(paths, cfg, selection: dict, updates: dict,
     if selection["free"]:
         warnings.append("Free-shaped profile: CU metering depends on your Colab "
                         "account (verify with `colab usage`); existing CU budget "
-                        "values are unchanged. HEALTH_TIMEOUT is set to 1800s for "
-                        "the slower 2-vCPU kernel build.")
+                        "values are unchanged. HEALTH_TIMEOUT is set to "
+                        f"{FREE_HEALTH_TIMEOUT}s for the slower 2-vCPU kernel build.")
     warnings.append("CLEANUP_ON_FAILURE=true is enabled for wizard-written configs: Start failures use the same verified teardown (manual colab.env.example default stays false).")
     return {
         "plan": selection["plan_label"],
