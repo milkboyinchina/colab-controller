@@ -8,11 +8,11 @@ outputs in the external `../reports/` workspace directory, **not** in the
 published repository; redact personal identifiers, account details and raw
 balances before sharing summaries.
 
-> **Execution status:** protocol/template only. The live usability gate
-> (P4.5/P4.6) has **not** been run yet; it requires owner approval, human
-> medium-low technical participants, fresh Linux and macOS accounts (WSL2
-> best-effort), and the remaining D14 live-test allowance. Do not record
-> placeholder or simulated rows as a passing gate.
+> **Execution status:** P4.5 human usability test was **skipped by owner on
+> 2026-12-16** and was not run; this protocol/template is retained. No
+> participant rows are recorded and no human-gate pass is claimed. P4.6
+> operator/live pilot findings, fixes and residual re-test requirements are in
+> `../reports/2026-12-16-p4-2-p4-6-launcher-and-live-pilot.md`.
 
 ## 1. Persona and preconditions
 
