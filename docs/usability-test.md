@@ -96,8 +96,10 @@ Expected flow:
 4. **Start** the session, review/confirm spend if paid (explicit confirmation;
    no silent `--yes`), and observe plain progress.
 5. **Send one message** in the TUI chat and observe the response/speed.
-6. **Read cost and time-left** (local-threshold wording; Free shows no CU
-   metering; unknown/unavailable time-left is labeled honestly).
+6. **Read cost and time-left** (local-threshold wording; Free-shaped profiles
+   report account-dependent CU metering — verify with `colab usage`; paid
+   accounts can meter even a standard T4; unknown/unavailable time-left is
+   labeled honestly).
 7. **Stop** and observe verified teardown. “Stopped, no billing” may appear
    only after zero active assignments and no listed session. A failed or
    unverified stop must show `TEARDOWN_UNVERIFIED`, not a false confirmation.

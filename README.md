@@ -108,16 +108,19 @@ The recommended path for a medium-low technical user is the terminal UI,
 
 5. **Start.** Select **Start**. It is disabled until auth verifies. Paid
    starts require an explicit confirmation (default **No**); only after that
-   confirmation does the TUI pass `--yes` to the lifecycle thin client (Free
-   starts omit it). Progress is shown in plain language; cold start is about
-   five minutes on Pro T4 and eight minutes on the free shape.
+   confirmation does the TUI pass `--yes` to the lifecycle thin client
+   (Free-shaped starts omit it). Progress is shown in plain language; cold
+   start is about five minutes on Pro T4. The 2-vCPU Free-shaped profile can
+   take substantially longer on its first CUDA kernel build (the setup wizard
+   sets `HEALTH_TIMEOUT=1800` for it).
 
 6. **Chat.** Select **Chat**, send a message, and read the streamed response,
    first-token time and decode speed. The TUI connects only to the literal
    loopback endpoint `http://127.0.0.1:18081/v1` (proxies ignored, redirects
    rejected, no credentials sent). Cost so far and time-left are shown with
    local-threshold wording and honest `unknown` labels when deadlines are
-   missing; Free shows “no CU metering”.
+   missing; a Free-shaped profile reports that CU metering depends on your
+   Colab account (verify with `colab usage`).
 
 7. **Stop.** Select **Stop** (global action `3` or `Ctrl-X`). The TUI says
    billing stopped only after verified teardown: 0 active assignments and no
@@ -408,7 +411,10 @@ OpenAI-compatible client at the rendered URL. When you are done:
 
 ### Setup, auth and spend safety
 
-- **Free vs paid:** Free never says “paid GPU” and shows “no CU metering”.
+- **Free-shaped vs paid:** The `TIER=free` profile never says “paid GPU”; it
+  requests the 12 GB T4 / inkling profile and states that **CU metering
+  depends on your Colab account** (on a Pro/Pro+ account even a standard
+  shape can consume compute units; verify with `colab usage`/the ledger).
   Paid T4/L4 report separate conservative startup estimates. A noninteractive
   paid `start`/`up` without `--yes` fails safely before provisioning; the
   harness never silently adds `--yes`.
@@ -468,6 +474,13 @@ The shipped fallback is **Inkling 2 Mini `UD-Q2_K_XL`** (9.7 GB, no PLE table).
 **24.6 tok/s** decode on a 27,688-token prompt, **427.9 tok/s** prefill, and
 **1.14 GiB `RssAnon`** — the free path works.
 
+> **Billing note:** `TIER=free` is a **Free-shaped profile** (no High-RAM
+> request), not a guarantee that the account is unmetered. A Pro/Pro+ account
+> can still consume CU on a standard T4; check `colab usage` and the ledger.
+> Use a genuinely non-metered Free account for zero-CU runs. The Free plan in
+> `setup` sets `HEALTH_TIMEOUT=1800` because the 2-vCPU kernel build can take
+> much longer than the paid 8-vCPU shape.
+
 Which model, quant and GPU to pick, with speed and cost for each, is in
 **[TIERS.md](TIERS.md)**.
 
@@ -510,8 +523,9 @@ and records `TEARDOWN_UNVERIFIED` with preserved state if verification fails.
   byte-for-byte. `status --plain` prints the plain-language state, deadlines
   and honest unknown/time-left labels (exit 0 if a session is live, else 1).
   `status --json` prints `schema_version`, `state`, operation/reason,
-  session/tunnel/engine/supervisor/profile, plan/metering (Free says
-  “no CU metering”), balance/assignments, `started_at`, `last_activity_at`,
+  session/tunnel/engine/supervisor/profile, plan/metering (Free-shaped
+  profiles report account-dependent metering; verify with `colab usage`),
+  balance/assignments, `started_at`, `last_activity_at`,
   `idle_deadline`, `wall_deadline`, `estimate_source`, `time_left`,
   `unknown_fields`, `errors` and `poll`; it exits **0 whenever it emits a
   valid document, including `STOPPED`** (nonzero only for command failure).

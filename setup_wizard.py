@@ -91,14 +91,18 @@ GPU_BUDGET_HOURS = {
     40: {"T4": 18.4, "L4": 14.7},
 }
 SPEND_ESTIMATE_MINUTES = 10
+# The 2-vCPU Free shape builds the CUDA kernels far more slowly than paid
+# shapes; 420s expired mid-build (68/155 targets). Give the Free profile a
+# bounded 30-minute health window while still allowing explicit cancellation.
+FREE_HEALTH_TIMEOUT = 1800
 
 PLAN_INFO = {
     "free": {
-        "plan": "Free",
+        "plan": "Free-shaped",
         "tier": "free",
         "gpu": "T4",
         "high_mem": False,
-        "tradeoff": "$0; no CU metering; 12 GB T4; uses the small inkling profile",
+        "tradeoff": "12 GB T4; small inkling profile; CU metering depends on your Colab account",
     },
     "paid-t4": {
         "plan": "Paid T4",
@@ -691,9 +695,10 @@ def format_budget_lines(budget: str, soft: "int | None", hard: "int | None",
                         free: bool = False) -> list:
     lines = []
     if free:
-        lines.append("Budget: no CU metering on the Free tier.")
-        lines.append("Existing ledger usage is shown for reference only; "
-                     "local CU thresholds do not apply to Free.")
+        lines.append("Budget: Free-shaped profile — CU metering depends on your "
+                     "Colab account (verify with `colab usage`).")
+        lines.append("Local CU thresholds do not gate this profile; existing "
+                     "ledger usage is shown for reference.")
         lines.append(f"Existing ledger usage: {ledger_used:.2f} CU")
         return lines
 
@@ -732,11 +737,13 @@ def spend_confirmation(plan: str, gpu: str) -> dict:
     if plan_key == "free":
         return {
             "is_paid": False,
-            "headline": "Free tier: no charge and no CU metering.",
-            "detail": "Uses a free T4 (12 GB RAM) and the inkling profile.",
+            "headline": ("Free-shaped profile: no high-memory GPU shape requested; "
+                         "CU metering depends on your Colab account."),
+            "detail": ("Uses a T4 (12 GB RAM) and the inkling profile; verify with "
+                       "`colab usage` before/after and stop with verified teardown."),
             "startup_estimate_cu": 0.0,
             "rates_cu_hr": {},
-            "confirm_prompt": "Start now on the Free tier? [y/N]: ",
+            "confirm_prompt": "Start now on the Free-shaped profile? [y/N]: ",
         }
     gpu_up = str(gpu).upper()
     rate = gpu_rate(gpu_up)
@@ -1329,7 +1336,8 @@ def collect_selection(paths, cfg, args, detection: dict, interactive: bool = Tru
     if interactive:
         print("", file=out)
         print("Do you have a paid Colab plan?", file=out)
-        print("  1) Free — $0; no CU metering; 12 GB T4; small inkling profile", file=out)
+        print("  1) Free-shaped — 12 GB T4; small inkling profile; "
+              "CU metering depends on your Colab account", file=out)
         print("  2) Paid T4 — paid compute units (~2.17 CU/hr); High-RAM T4; qwen4 profile", file=out)
         print("  3) Paid L4 — paid compute units (~2.72 CU/hr); faster L4; qwen4 profile", file=out)
         default_num = {"free": "1", "paid-t4": "2", "paid-l4": "3"}[defaults["plan"]]
@@ -1353,7 +1361,8 @@ def collect_selection(paths, cfg, args, detection: dict, interactive: bool = Tru
 
     ledger_used = read_ledger_usage(paths.ledger_jsonl)
     if free:
-        # Free tier has no CU metering; leave existing budget values alone.
+        # Free-shaped profile: keep existing budget values; actual metering is
+        # decided by the Colab account tier.
         soft, hard = defaults["soft"], defaults["hard"]
         budget_name = "none"
         if interactive:
@@ -1487,7 +1496,9 @@ def updates_for_selection(selection: dict, cfg: dict, args) -> dict:
         "COLAB_GPU": selection["gpu"],
         "COLAB_HIGH_MEM": "true" if selection["high_mem"] else "false",
     }
-    if not selection["free"]:
+    if selection["free"]:
+        updates["HEALTH_TIMEOUT"] = str(FREE_HEALTH_TIMEOUT)
+    else:
         updates["CU_BUDGET_SOFT"] = str(selection["soft"])
         updates["CU_BUDGET_HARD"] = str(selection["hard"])
     if getattr(args, "idle_min", None) is not None:
@@ -1576,7 +1587,10 @@ def build_review(paths, cfg, selection: dict, updates: dict,
         warnings.append("Fresh host / missing prerequisites: " +
                         ", ".join(detection.get("missing", [])))
     if selection["free"]:
-        warnings.append("Free tier: no CU metering; existing CU budget values are unchanged.")
+        warnings.append("Free-shaped profile: CU metering depends on your Colab "
+                        "account (verify with `colab usage`); existing CU budget "
+                        "values are unchanged. HEALTH_TIMEOUT is set to 1800s for "
+                        "the slower 2-vCPU kernel build.")
     warnings.append("CLEANUP_ON_FAILURE=true is enabled for wizard-written configs: Start failures use the same verified teardown (manual colab.env.example default stays false).")
     return {
         "plan": selection["plan_label"],

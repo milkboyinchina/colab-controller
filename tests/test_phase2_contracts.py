@@ -227,7 +227,10 @@ class StatusContractTests(BaseCase):
         free_cfg = self.cfg(TIER="free")
         free_probes = dict(stopped_probes)
         free_doc = self.mod.build_status_document(free_cfg, free_probes)
-        self.assertIn("no CU metering", self.mod.format_status_plain(free_doc))
+        free_plain = self.mod.format_status_plain(free_doc)
+        self.assertIn("CU metering depends", free_plain)
+        self.assertNotIn("no CU metering", free_plain)
+        self.assertEqual(free_doc["plan"]["metering"], "account_dependent")
 
     def test_status_poll_coalescing_prevents_overlapping_slow_calls(self):
         cfg = self.cfg()
@@ -376,7 +379,8 @@ class ErrorMappingTests(BaseCase):
     def test_stable_codes_and_three_section_text(self):
         for code in ("MISSING_CLI", "NO_AUTH", "AUTH_UNKNOWN", "NO_ENTITLEMENT",
                      "PORT_BUSY", "MODEL_MISMATCH", "HEALTH_TIMEOUT",
-                     "STALE_SESSION", "KEYRING", "TEARDOWN_UNVERIFIED"):
+                     "STALE_SESSION", "KEYRING", "TEARDOWN_UNVERIFIED",
+                     "RUNTIME_NOT_READY"):
             with self.subTest(code=code):
                 info = self.mod.error_info(code)
                 self.assertEqual(info["code"], code)
@@ -418,6 +422,7 @@ class ErrorMappingTests(BaseCase):
             "stale session found": "STALE_SESSION",
             "keyring locked": "KEYRING",
             "TEARDOWN_UNVERIFIED: sessions still listed": "TEARDOWN_UNVERIFIED",
+            "runtime did not become reachable over ssh": "RUNTIME_NOT_READY",
             "hard budget reached": "BUDGET_REACHED",
         }
         for msg, expected in cases.items():
@@ -438,6 +443,48 @@ class ErrorMappingTests(BaseCase):
             with self.assertRaises(self.mod.ColabctlError) as ctx:
                 sess.preflight()
         self.assertEqual(ctx.exception.error_code, "MODEL_MISMATCH")
+
+    def test_runtime_measure_retries_and_die_carries_stable_code(self):
+        cfg = self.cfg()
+        sess = self.mod.Session(cfg)
+        sess.identity = Path("/tmp/key")
+        failed = subprocess.CompletedProcess(
+            ["colab", "ssh"], 1, "", "Connection refused")
+        ok = subprocess.CompletedProcess(
+            ["colab", "ssh"], 0, "12\nTesla T4, 15360 MiB\n", "")
+        with mock.patch.object(self.mod, "ssh",
+                               side_effect=[failed, ok]) as ssh_mock, \
+                mock.patch.object(self.mod, "RUNTIME_READY_TIMEOUT", 0.5), \
+                mock.patch.object(self.mod, "RUNTIME_PROBE_INTERVAL", 0.01):
+            ram, gpu = sess.measure()
+        self.assertEqual((ram, gpu), (12, "Tesla T4, 15360 MiB"))
+        self.assertEqual(ssh_mock.call_count, 2)
+        with mock.patch.object(self.mod, "ssh", return_value=failed), \
+                mock.patch.object(self.mod, "RUNTIME_READY_TIMEOUT", 0.0), \
+                mock.patch.object(self.mod, "RUNTIME_PROBE_INTERVAL", 0.01):
+            with self.assertRaises(self.mod.ColabctlError) as ctx:
+                sess.measure()
+        self.assertEqual(ctx.exception.error_code, "RUNTIME_NOT_READY")
+        self.assertEqual(ctx.exception.exit_code, 1)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            with self.assertRaises(self.mod.ColabctlError) as ctx:
+                self.mod.die("could not read RAM from the runtime")
+        self.assertEqual(ctx.exception.error_code, "RUNTIME_NOT_READY")
+        self.assertEqual(ctx.exception.exit_code, 1)
+        self.assertIn("could not read RAM", err.getvalue())
+        # Fresh hosts have no default ~/.ssh/id_ed25519: every colab ssh call
+        # must pass the dedicated --identity explicitly.
+        with mock.patch.object(self.mod, "run") as run_mock:
+            self.mod.ssh("qwen4-t4", "true", identity="/tmp/custom_key")
+        args = run_mock.call_args.args[0]
+        self.assertEqual(args[:2], ["colab", "ssh"])
+        self.assertIn("--identity", args)
+        self.assertEqual(args[args.index("--identity") + 1], "/tmp/custom_key")
+        with mock.patch.object(self.mod, "run"):
+            with self.assertRaises(self.mod.ColabctlError) as ctx:
+                self.mod.ssh("qwen4-t4", "true")
+        self.assertEqual(ctx.exception.error_code, "CONFIG_INVALID")
 
 
 class PidVerificationTests(BaseCase):
@@ -623,8 +670,10 @@ class JournalAndContractsTests(BaseCase):
                 contextlib.redirect_stdout(out2):
             self.mod.main(["cost", "--json"])
         free_payload = json.loads(out2.getvalue())
-        self.assertEqual(free_payload["effective_caps"]["metering"], "none")
-        self.assertIn("no CU metering", free_payload["next_action"]["text"])
+        self.assertEqual(free_payload["effective_caps"]["metering"],
+                         "account_dependent")
+        self.assertIn("CU metering depends", free_payload["next_action"]["text"])
+        self.assertEqual(free_payload["plan"]["metering"], "account_dependent")
         self.assertIn("records", free_payload)
         self.assertIn("current", free_payload)
 

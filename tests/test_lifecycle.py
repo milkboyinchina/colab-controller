@@ -611,6 +611,9 @@ class WorkerContractTests(LifecycleBase):
             self.assertEqual(result["error_code"], "HEALTH_TIMEOUT")
             self.assertTrue(result["data"]["verified"])
             self.assertTrue(result["data"]["teardown_verified"])
+            self.assertFalse(result["data"]["billing_may_be_active"])
+            self.assertIn("verified teardown completed", result["message"])
+            self.assertNotIn("STILL RUNNING", result["message"])
             down.assert_called_once()
             self.assertTrue(down.call_args.kwargs["lock_held"])
             # CLEANUP_ON_FAILURE=false preserves the manual default warning

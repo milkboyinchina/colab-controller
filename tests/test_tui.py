@@ -588,9 +588,11 @@ class LifecycleTuiTests(TuiBase):
             done_event(1, phase="completed", exit_code=0, message="ready")])
         app = self.make_app(runner=runner)
         self.refresh(app)
-        self.assertIn("no CU metering", app.format_cost())
+        self.assertIn("CU metering depends", app.format_cost())
+        self.assertNotIn("no CU metering", app.format_cost())
         app.request_start()
-        self.assertIn("Free plan", app.render())
+        self.assertIn("Free-shaped profile", app.render())
+        self.assertIn("CU metering depends", app.render())
         app.handle_input_chunk("y")
         self.assertTrue(app.pump_until(lambda: not app.start_in_progress))
         starts = [c for c in runner.calls if c[1][0] == "start"]

@@ -71,6 +71,8 @@ JOURNAL_KEEP_ROTATED = 2
 CLIENT_POLL_INTERVAL = 0.15
 CLIENT_WAIT_TIMEOUT = 45 * 60.0
 OP_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{7,79}$")
+RUNTIME_READY_TIMEOUT = 180.0
+RUNTIME_PROBE_INTERVAL = 3.0
 
 STATES = ("STOPPED", "STARTING", "READY", "DEGRADED", "STOPPING", "ERROR")
 
@@ -106,7 +108,10 @@ def warn(msg: str) -> None:
 
 def die(msg: str, code: int = 1) -> "None":
     print(f"[colabctl] ERROR: {msg}", file=sys.stderr, flush=True)
-    raise SystemExit(code)
+    # ColabctlError is a SystemExit subclass carrying a stable error code, so
+    # CLI callers keep the same exit behavior while lifecycle workers do not
+    # misreport a plain SystemExit as an unexpected INTERNAL crash.
+    raise ColabctlError(classify_error_message(msg), msg, code)
 
 
 # ───────────────────────────────────────────────────────────────────────────
@@ -249,8 +254,8 @@ ERROR_CATALOG = {
     },
     "HEALTH_TIMEOUT": {
         "what_happened": "The engine did not answer /health before HEALTH_TIMEOUT.",
-        "what_it_means": "The remote VM may still be running and billing even though the engine is unhealthy.",
-        "what_to_do": "Run `colabctl logs`, then `colabctl down` to verify and stop the session.",
+        "what_it_means": "The engine did not become healthy in time; if cleanup is not verified, the remote VM may still be running and billing.",
+        "what_to_do": "Run `colabctl logs`; if teardown is not verified, run `colabctl down` and confirm `colab usage` shows zero active assignments.",
     },
     "SUPERVISOR_ACTIVATION": {
         "what_happened": "The supervision process did not confirm activation.",
@@ -271,6 +276,11 @@ ERROR_CATALOG = {
         "what_happened": "Teardown could not be verified against active assignments and sessions.",
         "what_it_means": "Billing may still be active; state and ledger were preserved unchanged.",
         "what_to_do": "Check the Colab dashboard or run `colabctl down --all`, then re-run `colabctl down`.",
+    },
+    "RUNTIME_NOT_READY": {
+        "what_happened": "The Colab runtime did not become reachable over SSH after provisioning.",
+        "what_it_means": "The VM may still be starting up; if teardown could not be verified, it may still be billing.",
+        "what_to_do": "If billing may still be active, run `colabctl down --all` and confirm `colab usage` shows zero active assignments, then retry.",
     },
     "BUDGET_REACHED": {
         "what_happened": "The local cumulative hard budget threshold has been reached.",
@@ -398,6 +408,9 @@ def classify_error_message(text: str) -> str:
         return "AUTH_UNKNOWN"
     if "hard budget" in low or "budget reached" in low or "over hard" in low:
         return "BUDGET_REACHED"
+    if "runtime did not become reachable" in low or "runtime not ready" in low or \
+            "could not read ram from the runtime" in low:
+        return "RUNTIME_NOT_READY"
     if "timed out" in low or "timeout" in low:
         return "OPERATION_TIMEOUT"
     if "uncertain" in low:
@@ -722,8 +735,12 @@ def run(args, check: bool = True, timeout=None) -> subprocess.CompletedProcess:
     return proc
 
 
-def ssh(session: str, script: str, check: bool = True, timeout=None) -> subprocess.CompletedProcess:
-    return run(["colab", "ssh", "-s", session, "--", "sh", "-lc", script],
+def ssh(session: str, script: str, check: bool = True, timeout=None,
+        identity=None) -> subprocess.CompletedProcess:
+    if not identity:
+        fail("CONFIG_INVALID", "SSH identity was not resolved for colab ssh")
+    return run(["colab", "ssh", "--identity", str(identity),
+                "-s", session, "--", "sh", "-lc", script],
                check=check, timeout=timeout)
 
 
@@ -2393,10 +2410,17 @@ class Session:
         self.provisioned_here = False
         self.reused_existing = False
         self.cancel = cancel
+        self.identity = None
 
     def checkpoint(self) -> None:
         if self.cancel is not None:
             self.cancel.check()
+
+    def _ssh(self, script: str, check: bool = True, timeout=None):
+        if self.identity is None:
+            self.identity = ssh_identity(self.cfg, create=True)
+        return ssh(self.name, script, check=check, timeout=timeout,
+                   identity=self.identity)
 
     # ---- zero-cost checks -------------------------------------------------
     def preflight(self) -> None:
@@ -2421,7 +2445,7 @@ class Session:
         cfg_int(cfg, "HEALTH_TIMEOUT")
         cfg_int(cfg, "PRO_MIN_RAM_GB")
         port_of(cfg, "POLY_PORT")
-        ssh_identity(cfg, create=True)
+        self.identity = ssh_identity(cfg, create=True)
         if not port_free(self.tunnel_port) and not tunnel_pid(cfg):
             fail("PORT_BUSY", f"local port {self.tunnel_port} is busy; free it or set TUNNEL_PORT")
 
@@ -2491,16 +2515,18 @@ class Session:
 
         self.checkpoint()
         info("starting remote bring-up (downloads the model; this is the long part)")
-        ssh(self.name, "cd /content && setsid nohup sh /content/bootstrap.sh "
-                       "< /dev/null > /content/bootstrap.log 2>&1 & echo started", timeout=180)
+        self._ssh("cd /content && setsid nohup sh /content/bootstrap.sh "
+                  "< /dev/null > /content/bootstrap.log 2>&1 & echo started",
+                  timeout=180)
 
         if not self.wait_health(cfg_int(cfg, "HEALTH_TIMEOUT")):
-            tail = ssh(self.name, "tail -40 /content/bootstrap.log || true",
-                       check=False, timeout=120)
+            tail = self._ssh("tail -40 /content/bootstrap.log || true",
+                             check=False, timeout=120)
             print((tail.stdout or "").rstrip())
+            # Keep this detail neutral about cleanup: _handle_start_failure adds
+            # either "verified teardown completed" or the still-running warning.
             fail("HEALTH_TIMEOUT",
-                 "engine did not become healthy; the session is STILL RUNNING and billing "
-                 "-- run `colabctl down` once you have the log")
+                 "engine did not become healthy before HEALTH_TIMEOUT")
 
     def resolve_poly_port(self) -> int:
         want = port_of(self.cfg, "POLY_PORT")
@@ -2510,35 +2536,55 @@ class Session:
                   "python3 -c 'import socket,sys;s=socket.socket();"
                   "s.bind((\"127.0.0.1\",int(sys.argv[1])));s.close()' $p 2>/dev/null "
                   "&& { echo $p; exit 0; }; done; exit 1")
-        proc = ssh(self.name, script, check=False, timeout=180)
+        proc = self._ssh(script, check=False, timeout=180)
         out = (proc.stdout or "").strip()
         if not out.isdigit():
-            die("no free port in 8081-8099 inside the VM")
+            fail("RUNTIME_NOT_READY", "no free port in 8081-8099 inside the VM")
         return int(out)
 
     def measure(self) -> tuple:
-        proc = ssh(self.name,
-                   "free -g | awk '/^Mem:/{print $2}'; "
-                   "nvidia-smi --query-gpu=name,memory.total --format=csv,noheader",
-                   check=False, timeout=120)
-        ram, gpu = 0, ""
-        for line in (proc.stdout or "").splitlines():
-            line = line.strip()
-            if line.isdigit():
-                ram = int(line)
-            elif "," in line:
-                gpu = line
-        if not ram:
-            die("could not read RAM from the runtime")
-        return ram, gpu
+        # `colab new` can return before SSH is ready on a fresh runtime (seen on
+        # the Free T4 path). Retry a bounded readiness probe instead of failing
+        # the whole Start on the first connection error.
+        deadline = time.time() + RUNTIME_READY_TIMEOUT
+        last_error = ""
+        warned = False
+        while True:
+            self.checkpoint()
+            remaining = max(1.0, deadline - time.time())
+            proc = self._ssh(
+                "free -g | awk '/^Mem:/{print $2}'; "
+                "nvidia-smi --query-gpu=name,memory.total --format=csv,noheader",
+                check=False, timeout=min(60, max(5, int(remaining) + 5)))
+            ram, gpu = 0, ""
+            for line in (proc.stdout or "").splitlines():
+                line = line.strip()
+                if line.isdigit():
+                    ram = int(line)
+                elif "," in line:
+                    gpu = line
+            if ram:
+                return ram, gpu
+            detail_lines = ((proc.stderr or proc.stdout or "").strip().splitlines())
+            last_error = detail_lines[-1] if detail_lines else (
+                f"exit {proc.returncode}" if proc.returncode else "no output")
+            if time.time() >= deadline:
+                fail("RUNTIME_NOT_READY",
+                     f"runtime did not become reachable over ssh: {last_error}")
+            if not warned:
+                info("runtime ssh is not ready yet; waiting briefly "
+                     f"(last: {last_error})")
+                warned = True
+            time.sleep(RUNTIME_PROBE_INTERVAL)
 
     def wait_health(self, timeout: int) -> bool:
         url = f"http://127.0.0.1:{self.poly_port}/health"
         deadline = time.time() + timeout
         while time.time() < deadline:
             self.checkpoint()
-            proc = ssh(self.name, f"curl -s -o /dev/null -w '%{{http_code}}' {url}",
-                       check=False, timeout=120)
+            proc = self._ssh(
+                f"curl -s -o /dev/null -w '%{{http_code}}' {url}",
+                check=False, timeout=120)
             self.checkpoint()
             if (proc.stdout or "").strip() == "200":
                 return True
@@ -3152,9 +3198,11 @@ def _handle_start_failure(cfg: dict, sess: Session, ctx: OperationContext,
                 argparse.Namespace(all=False, operation_id=ctx.operation_id),
                 lock_held=True, cfg=cfg, emit=ctx.emit)
             data["teardown"] = payload
-            data["verified"] = bool(payload.get("verified"))
-            data["teardown_verified"] = bool(payload.get("verified"))
-            if payload.get("verified"):
+            verified = bool(payload.get("verified"))
+            data["verified"] = verified
+            data["teardown_verified"] = verified
+            if verified:
+                data["billing_may_be_active"] = False
                 if uncertain:
                     data["reconciled"] = True
                     ctx.emit("reconciled",
@@ -3163,6 +3211,7 @@ def _handle_start_failure(cfg: dict, sess: Session, ctx: OperationContext,
                 message = detail + "; verified teardown completed"
             else:
                 code = "TEARDOWN_UNVERIFIED"
+                data["billing_may_be_active"] = True
                 message = detail + "; TEARDOWN_UNVERIFIED; billing may still be active"
         else:
             ctx.emit("warning",
@@ -3700,12 +3749,17 @@ def cmd_cost(args) -> int:
             "past_soft" if spent >= soft else "ok")
         if free:
             effective_caps = {
-                "soft": None, "hard": None, "metering": "none",
-                "source": "free_no_metering",
+                "soft": None, "hard": None, "metering": "account_dependent",
+                "source": "free_shape_profile",
+                "note": ("Free-shaped profile requests no high-memory shape; "
+                         "CU metering depends on your Colab account. Check "
+                         "`colab usage` and the ledger for actual usage."),
             }
             next_action = {
                 "code": "none",
-                "text": "Free plan: no CU metering; stop when done and verify teardown.",
+                "text": ("Free-shaped profile: CU metering depends on your Colab "
+                         "account (verify with `colab usage`); stop when done and "
+                         "verify teardown."),
             }
         else:
             effective_caps = {
@@ -3742,8 +3796,10 @@ def cmd_cost(args) -> int:
                 "remaining_soft": round(max(soft - spent, 0.0), 2),
                 "remaining_hard": round(max(hard - spent, 0.0), 2),
                 "state": budget_state,
-                "metering": "none" if free else "compute_units",
-                "metering_text": "no CU metering" if free else "compute units metered by Colab",
+                "metering": "account_dependent" if free else "compute_units",
+                "metering_text": (
+                    "CU metering depends on your Colab account (Free-shaped profile)"
+                    if free else "compute units metered by Colab"),
                 "note": "Hard values are local cumulative stop thresholds with possible polling/settlement overshoot, not guaranteed account caps.",
             },
             "accrued_cu": accrued,
@@ -3753,7 +3809,7 @@ def cmd_cost(args) -> int:
             "effective_caps": effective_caps,
             "next_action": next_action,
             "plan": {"key": plan, "free": free,
-                     "metering": "none" if free else "compute_units"},
+                     "metering": "account_dependent" if free else "compute_units"},
         })
         print(json.dumps(payload, indent=1, sort_keys=True))
         return 0
@@ -3988,8 +4044,10 @@ def build_status_document(cfg: dict, probes: dict, poll_meta: "dict | None" = No
             "key": plan,
             "gpu": gpu,
             "free": free,
-            "metering": "none" if free else "compute_units",
-            "metering_text": "no CU metering" if free else "compute units metered by Colab",
+            "metering": "account_dependent" if free else "compute_units",
+            "metering_text": (
+                "CU metering depends on your Colab account (Free-shaped profile; verify with `colab usage`)"
+                if free else "compute units metered by Colab"),
         },
         "balance": probes.get("balance"),
         "assignments": probes.get("assignments"),
@@ -4123,11 +4181,12 @@ def format_status_plain(doc: dict) -> str:
     prof = doc.get("profile")
     lines.append(f"Profile: {json.dumps(prof, sort_keys=True) if prof else 'unknown'}")
     if doc.get("plan", {}).get("free"):
-        lines.append("Spend: no CU metering (Free plan)")
-    elif doc.get("balance") is not None:
+        lines.append("Spend: Free-shaped profile (CU metering depends on your "
+                     "Colab account; verify with `colab usage`)")
+    if doc.get("balance") is not None:
         lines.append(f"Balance: {doc.get('balance')} CU  "
                      f"(assignments: {doc.get('assignments') if doc.get('assignments') is not None else 'unknown'})")
-    else:
+    elif not doc.get("plan", {}).get("free"):
         lines.append("Balance: unknown")
     lines.append(f"Started: {_fmt_ts(doc.get('started_at'))}")
     lines.append(f"Last activity: {_fmt_ts(doc.get('last_activity_at'))}")
@@ -4272,7 +4331,8 @@ def cmd_pull(args) -> int:
     local.parent.mkdir(parents=True, exist_ok=True)
     tunnel_down(cfg)
     proc = ssh(cfg_str(cfg, "COLAB_SESSION"),
-               f"cat {shlex.quote(args.remote)}", check=False, timeout=300)
+               f"cat {shlex.quote(args.remote)}", check=False, timeout=300,
+               identity=ssh_identity(cfg))
     ok = proc.returncode == 0 and bool((proc.stdout or "").strip())
     if not ok:
         err = (proc.stderr or "").strip().splitlines()
@@ -4311,7 +4371,8 @@ def cmd_shell(args) -> int:
     if args.command:
         script = " ".join(shlex.quote(part) for part in args.command)
         tunnel_down(cfg)
-        proc = ssh(cfg_str(cfg, "COLAB_SESSION"), script, check=False, timeout=600)
+        proc = ssh(cfg_str(cfg, "COLAB_SESSION"), script, check=False, timeout=600,
+                   identity=ssh_identity(cfg))
         sys.stdout.write(proc.stdout or "")
         sys.stderr.write(proc.stderr or "")
         restore_tunnel(cfg)
@@ -4321,7 +4382,9 @@ def cmd_shell(args) -> int:
     write_state("pause", time.time())
     info("tunnel closed so this channel is free; supervisor paused")
     try:
-        return subprocess.call(["colab", "ssh", "-s", cfg_str(cfg, "COLAB_SESSION")])
+        return subprocess.call(["colab", "ssh", "--identity",
+                                str(ssh_identity(cfg)), "-s",
+                                cfg_str(cfg, "COLAB_SESSION")])
     finally:
         (STATE / "pause").unlink(missing_ok=True)
 
@@ -4336,7 +4399,8 @@ def cmd_logs(args) -> int:
         f"f=$(ls -t {shlex.quote(project)}/terminal/strata-*.log 2>/dev/null | head -1); "
         '[ -n "$f" ] && tail -n 40 "$f" || echo "(no engine log yet)"'
     )
-    proc = ssh(cfg_str(cfg, "COLAB_SESSION"), script, check=False, timeout=180)
+    proc = ssh(cfg_str(cfg, "COLAB_SESSION"), script, check=False, timeout=180,
+               identity=ssh_identity(cfg))
     sys.stdout.write(proc.stdout or "")
     sys.stderr.write(proc.stderr or "")
     return 0
@@ -5460,7 +5524,8 @@ def cmd_selftest(args) -> int:
 
         free_spend = sw.spend_confirmation("free", "T4")
         check("spend wording Free is not paid",
-              "paid" not in free_spend["headline"].lower(),
+              "paid" not in free_spend["headline"].lower() and
+              "CU metering depends" in free_spend["headline"],
               free_spend["headline"])
         t4 = sw.spend_confirmation("paid-t4", "T4")
         l4 = sw.spend_confirmation("paid-l4", "L4")
@@ -5478,7 +5543,9 @@ def cmd_selftest(args) -> int:
               "not a guaranteed account cap" in budget_lines)
         free_budget = "\n".join(sw.format_budget_lines(
             "none", None, None, "T4", ledger_used=0.0, free=True))
-        check("budget Free says no CU metering", "no CU metering" in free_budget)
+        check("budget Free says account-dependent CU metering",
+              "CU metering depends" in free_budget and
+              "no CU metering" not in free_budget)
 
         usage_ok = (_s("Current balance: ", "1.00", " compute units\n")
                     + "Usage rate: 0.00/hr\nActive assignments: 0\n")
@@ -5511,14 +5578,16 @@ def cmd_selftest(args) -> int:
         check("status formatting unknown semantics",
               "State: STOPPED" in plain_status and
               "Idle deadline: unknown" in plain_status and
-              "no CU metering" in plain_status)
+              "CU metering depends" in plain_status)
         check("status model has six states",
               set(STATES) == {"STOPPED", "STARTING", "READY", "DEGRADED",
                               "STOPPING", "ERROR"})
         for code, label in (("MISSING_CLI", "command not found: colab"),
                             ("NO_AUTH", "oauth sign-in"),
                             ("PORT_BUSY", "port busy"),
-                            ("TEARDOWN_UNVERIFIED", "TEARDOWN_UNVERIFIED")):
+                            ("TEARDOWN_UNVERIFIED", "TEARDOWN_UNVERIFIED"),
+                            ("RUNTIME_NOT_READY",
+                             "runtime did not become reachable over ssh")):
             info = error_info(code)
             check(f"error mapping {code}",
                   info["code"] == code and bool(info["what_to_do"]) and

@@ -1694,10 +1694,13 @@ class TuiApp:
 
     def format_cost(self) -> str:
         doc = self.cost_doc
-        if self.current_plan().get("free"):
-            return "no CU metering (Free plan)"
+        free = bool(self.current_plan().get("free"))
         if not isinstance(doc, dict):
             err = self.data_errors.get("cost")
+            if free:
+                return ("Free-shaped profile; CU metering depends on your Colab "
+                        "account (verify with colab usage); cost "
+                        + ("unknown" if not err else f"unknown ({err})"))
             return "unknown" + (f" ({err})" if err else " (check pending)")
         budget = doc.get("budget") if isinstance(doc.get("budget"), dict) else {}
         spent = budget.get("spent", doc.get("accrued_cu"))
@@ -1716,6 +1719,9 @@ class TuiApp:
         if state:
             parts.append(f"state {_safe(state, 30)}")
         text = "; ".join(parts) if parts else "unknown"
+        if free:
+            return ("Free-shaped profile; CU metering depends on your Colab account "
+                    "(verify with colab usage); " + text)
         return text + " (local cumulative stop threshold, not a guaranteed account cap)"
 
     def format_time_left(self) -> str:
@@ -2298,7 +2304,7 @@ class TuiApp:
         endpoint = self.endpoint()
         auth_status, auth_detail, auth_cmd = self.auth_summary()
         plan = self.current_plan()
-        plan_text = ("Free (no CU metering)" if plan.get("free")
+        plan_text = ("Free-shaped (account-dependent CU metering)" if plan.get("free")
                      else f"Paid profile ({_safe(plan.get('gpu') or '?', 30)})")
         lines = [
             "Colab Controller — Terminal UI",
@@ -2324,7 +2330,9 @@ class TuiApp:
                 f"  Plan: {plan_text}    Model: {self.profile_text()}",
             ])
             if plan.get("free"):
-                lines.append("  Free plan: no CU metering. Start provisions a Free Colab GPU.")
+                lines.append("  Free-shaped profile: requests a 12 GB T4 (no High-RAM shape).")
+                lines.append("  CU metering depends on your Colab account; verify "
+                             "with `colab usage` before/after Start.")
             else:
                 lines.append(
                     "  Paid start: provisioning a paid Colab GPU may consume compute units.")

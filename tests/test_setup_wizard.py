@@ -276,7 +276,8 @@ class BudgetSpendTests(unittest.TestCase):
         blocked = "\n".join(sw.format_budget_lines("light", 5, 10, "T4", 12.0, False))
         self.assertIn("already reached", blocked)
         free = "\n".join(sw.format_budget_lines("none", None, None, "T4", 0.0, True))
-        self.assertIn("no CU metering", free)
+        self.assertIn("CU metering depends", free)
+        self.assertNotIn("no CU metering", free)
         self.assertNotIn("guaranteed account cap", free)
 
     def test_spend_confirmation_profile_aware(self):
@@ -284,6 +285,7 @@ class BudgetSpendTests(unittest.TestCase):
         self.assertFalse(free["is_paid"])
         self.assertNotIn("paid gpu", (free["headline"] + " " + free["detail"]).lower())
         self.assertNotIn("paid", free["headline"].lower())
+        self.assertIn("CU metering depends", free["headline"])
         t4 = sw.spend_confirmation("paid-t4", "T4")
         l4 = sw.spend_confirmation("paid-l4", "L4")
         self.assertTrue(t4["is_paid"] and l4["is_paid"])
@@ -620,13 +622,15 @@ class SetupCliTests(unittest.TestCase):
         self.assertEqual(values["CLEANUP_ON_FAILURE"], "true")
         self.assertFalse((self.root / "state").exists())
 
-    def test_free_setup_review_no_paid_gpu_and_no_metering(self):
+    def test_free_setup_review_no_paid_gpu_and_account_dependent_metering(self):
         code, out, err = self.run_cli(
             ["setup", "--dry-run", "--plan", "free"],
             detection=prepared_detection())
         self.assertEqual(code, 0, err)
-        self.assertIn("no CU metering", out)
+        self.assertIn("CU metering depends", out)
+        self.assertNotIn("no CU metering", out)
         self.assertNotIn("paid GPU", out)
+        self.assertIn("HEALTH_TIMEOUT: 1200 -> 1800", out)
 
     def test_fresh_host_guidance_and_config_only_resume(self):
         code, out, err = self.run_cli(
@@ -637,6 +641,10 @@ class SetupCliTests(unittest.TestCase):
         payload = json.loads(out)
         self.assertTrue(payload["applied"])
         self.assertFalse(payload["prepared_host"])
+        free_values = sw.parse_env_text(
+            self.mod.ENV_FILE.read_text(encoding="utf-8"))[0]
+        self.assertEqual(free_values["TIER"], "free")
+        self.assertEqual(free_values["HEALTH_TIMEOUT"], "1800")
         self.assertIn("commands", payload)
         commands = "\n".join(cmd for cmds in payload["commands"].values() for cmd in cmds)
         self.assertIn("uv tool install google-colab-cli", commands)

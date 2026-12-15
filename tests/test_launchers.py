@@ -228,7 +228,8 @@ class LauncherInstallTests(unittest.TestCase):
         text = path.read_text(encoding="utf-8")
         values = desktop_key_values(text)
         self.assertEqual(values["Terminal"], "true")
-        self.assertEqual(parse_exec_value(values["Exec"]), [str(self.cli), "app"])
+        self.assertEqual(parse_exec_value(values["Exec"]),
+                         [str(self.cli.resolve()), "app"])
         leftovers = [p.name for p in path.parent.iterdir()
                      if p.name != path.name]
         self.assertEqual(leftovers, [])

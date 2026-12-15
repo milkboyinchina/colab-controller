@@ -238,11 +238,16 @@ tier determines which models are usable.
 | T4 VRAM | 15 GiB | 15 GiB | 15 GiB |
 | vCPU | **2** (measured) | **8** (measured) | 8 |
 | Disk | **113 GB** (measured) | **236 GB** (measured) | 236 GB |
-| Compute units | not applicable | metered | metered |
+| Compute units | not applicable on a Free account | metered | metered |
 
 `colabctl` handles the tier automatically: it requests `--high-mem`, and if that
 is rejected it retries without it and then chooses a profile from the RAM the VM
-actually reports.
+actually reports. `TIER=free` is a **Free-shaped profile** (12 GB T4 / inkling,
+no High-RAM request), not proof that the signed-in account is unmetered: on a
+Pro/Pro+ account the standard T4 can still consume CU. Verify actual usage with
+`colab usage` and the ledger; use a genuinely non-metered Free account for
+zero-CU runs. The Free setup profile sets `HEALTH_TIMEOUT=1800` for the slower
+2-vCPU kernel build (manual example default `1200`).
 
 > The Pro figures are from one Pro account (50 GiB RAM, 236 GB disk, 8 vCPU);
 > the free figures were measured on a free-tier T4 (12 GB RAM, 113 GB disk,
@@ -305,9 +310,11 @@ either side.
 These are properties of the target, not of the harness. They are listed so they
 are not mistaken for bugs:
 
-- **Cold start is roughly five minutes** on Pro, ~8 minutes on the free
-  2-vCPU shape. The VM is ephemeral; weights re-download each session. Caching
-  on Drive is slower than re-downloading.
+- **Cold start is roughly five minutes** on Pro; the 2-vCPU Free-shaped
+  profile can take substantially longer on its first CUDA kernel build (observed
+  still compiling at 7 minutes; the Free setup profile uses
+  `HEALTH_TIMEOUT=1800`). The VM is ephemeral; weights re-download each
+  session. Caching on Drive is slower than re-downloading.
 - **The T4 is power-capped at 70 W** and runs near base clock. Measured
   ~1 005 MHz against a 1 590 MHz boost, with no thermal throttling.
 - **Only one `colab ssh` channel per runtime.** The tunnel occupies it, so
@@ -452,8 +459,9 @@ and the single-owner lifecycle worker, queue, journal and startup watchdog**
   byte-for-byte unchanged. `status --plain` prints the durable state,
   deadlines/time-left with unknown labels (exit 0 when a session is live,
   else 1). `status --json` emits `schema_version=1`, `state`, `reason`,
-  `operation_id`, session/tunnel/engine/supervisor/profile, plan/metering,
-  balance/assignments, `started_at`, `last_activity_at`, `idle_deadline`,
+  `operation_id`, session/tunnel/engine/supervisor/profile, plan/metering
+  (Free-shaped profiles report account-dependent metering; verify with
+  `colab usage`), balance/assignments, `started_at`, `last_activity_at`, `idle_deadline`,
   `wall_deadline`, `estimate_source`, `time_left`, `unknown_fields`, `errors`
   and `poll`; it exits 0 whenever a valid document is emitted, including
   `STOPPED`. Live status polls coalesce through `state/status_poll.lock` and
