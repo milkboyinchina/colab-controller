@@ -1,0 +1,38 @@
+# DeepSeek Harness (dsh). Merge into
+#   $DSH_HOME/profiles/<profile>/cordis.patch.yml
+# (for `dsh web` the profile is "web"). Rendered by `colabctl clients`.
+#
+# WARNING: a Cordis override replaces the COMPLETE entry config. If you already
+# have an `- id: llm-pi-ai` entry, merge these keys into it rather than adding a
+# second one, or you will drop your other providers.
+#
+# The endpoint ignores API keys, but dsh wants a credential reference:
+#   export COLAB_T4_API_KEY=not-needed
+
+- id: llm-pi-ai
+  config:
+    providers:
+      colab-t4:
+        displayName: Colab T4 (PolyStrata)
+        api: openai-completions
+        baseURL: "{{BASE_URL}}"
+        apiKeyEnv: COLAB_T4_API_KEY
+        # PolyStrata's server speaks max_tokens, not max_completion_tokens.
+        compat:
+          maxTokensField: max_tokens
+        models:
+          - id: "{{MODEL}}"
+            contextWindow: {{CONTEXT}}
+            maxTokens: 16384
+            input: [text]
+            # Keys are the levels the picker offers; values are the spelling
+            # sent as reasoning_effort. The endpoint's own enum is
+            # none / low / medium / high / xhigh.
+            reasoningEfforts:
+              # Quoted keys: an unquoted `off:` is parsed as boolean false
+              # by YAML 1.1 parsers, which silently breaks the level.
+              "off": "none"
+              "low": "low"
+              "medium": "medium"
+              "high": "high"
+              "xhigh": "xhigh"

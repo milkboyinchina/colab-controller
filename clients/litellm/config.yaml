@@ -1,0 +1,15 @@
+# LiteLLM proxy config. Rendered by `colabctl clients`.
+#   litellm --config config.yaml
+model_list:
+  - model_name: "{{MODEL}}"
+    litellm_params:
+      model: "openai/{{MODEL}}"
+      api_base: "{{BASE_URL}}"
+      api_key: "{{API_KEY}}"
+      max_tokens: 16384
+    model_info:
+      max_input_tokens: {{CONTEXT}}
+      max_output_tokens: 16384
+
+litellm_settings:
+  drop_params: true

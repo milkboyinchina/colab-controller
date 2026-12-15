@@ -1,0 +1,49 @@
+{
+  // Pi (pi.dev). Merge this "colab-t4" provider into the "providers" object of
+  // your models.json (normally ~/.pi/agent/models.json). Rendered by
+  // `colabctl clients`.
+  //
+  // PolyStrata's server accepts reasoning_effort directly, which is why
+  // supportsReasoningEffort is on and thinkingLevelMap maps "off" to "none" --
+  // the endpoint's own spelling.
+  "$schema": "https://pi.dev/schemas/models.schema.json",
+  "providers": {
+    "colab-t4": {
+      "name": "Colab T4 (PolyStrata)",
+      "baseUrl": "{{BASE_URL}}",
+      "api": "openai-completions",
+      "apiKey": "{{API_KEY}}",
+      "authHeader": true,
+      "compat": {
+        "maxTokensField": "max_tokens",
+        "supportsReasoningEffort": true,
+        "supportsUsageInStreaming": true
+      },
+      "models": [
+        {
+          "id": "{{MODEL}}",
+          "name": "{{FAMILY}} / {{MODEL}} (Colab T4)",
+          "reasoning": true,
+          "input": ["text"],
+          "contextWindow": {{CONTEXT}},
+          "maxTokens": 16384,
+          "cost": {
+            "input": 0,
+            "output": 0,
+            "cacheRead": 0,
+            "cacheWrite": 0
+          },
+          "thinkingLevelMap": {
+            "off": "none",
+            "minimal": null,
+            "low": "low",
+            "medium": "medium",
+            "high": "high",
+            "xhigh": "xhigh",
+            "max": null
+          }
+        }
+      ]
+    }
+  }
+}

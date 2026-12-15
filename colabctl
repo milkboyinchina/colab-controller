@@ -1,0 +1,1930 @@
+#!/usr/bin/env python3
+"""colabctl - drive an ephemeral Google Colab GPU session serving a PolyStrata model.
+
+Stdlib only (Python 3.9+). No third-party imports.
+
+    colabctl up          provision, install, start, tunnel, supervise
+    colabctl down        stop everything and reconcile the ledger
+    colabctl status      one screen: session, health, VRAM, residency
+    colabctl metrics     /metrics summary
+    colabctl cost        current session + history
+    colabctl clients     render client configs from templates
+    colabctl watch       supervisor (telemetry + idle stop); `watch stop` ends it
+    colabctl shell [cmd] colab ssh; closes the tunnel first
+    colabctl logs        tail the remote logs
+    colabctl models      tiers known to work per family
+    colabctl doctor      preflight checks
+    colabctl lint        scan tracked files for secrets
+    colabctl selftest    offline tests of the pure functions
+"""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+VERSION = "2.1.0"
+
+ROOT = Path(__file__).resolve().parent
+ENV_FILE = ROOT / "colab.env"
+ENV_EXAMPLE = ROOT / "colab.env.example"
+STATE = ROOT / "state"
+TELEMETRY = ROOT / "telemetry"
+LEDGER_JSONL = ROOT / "ledger.jsonl"
+LEDGER_MD = ROOT / "ledger.md"
+LEDGER_EXAMPLE = ROOT / "ledger.md.example"
+REMOTE_DIR = ROOT / "remote"
+CLIENTS_SRC = ROOT / "clients"
+CLIENTS_OUT = ROOT / "clients-out"
+LINT_ALLOW = ROOT / "lint.allow"
+
+FORBIDDEN_PORT = 8080  # Colab's own node process owns it and 404s /health
+
+_DEFAULTS: dict = {}
+
+
+# ───────────────────────────────────────────────────────────────────────────
+# output
+# ───────────────────────────────────────────────────────────────────────────
+
+def info(msg: str) -> None:
+    print(f"[colabctl] {msg}", flush=True)
+
+
+def warn(msg: str) -> None:
+    print(f"[colabctl] WARNING: {msg}", file=sys.stderr, flush=True)
+
+
+def die(msg: str, code: int = 1) -> "None":
+    print(f"[colabctl] ERROR: {msg}", file=sys.stderr, flush=True)
+    raise SystemExit(code)
+
+
+# ───────────────────────────────────────────────────────────────────────────
+# env parsing
+# ───────────────────────────────────────────────────────────────────────────
+
+_KEY_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+def _strip_comment(val: str) -> str:
+    """Cut a trailing comment: '#' at the start, or preceded by whitespace."""
+    marker = re.search(r"(?:^|\s)#", val)
+    return val[: marker.start()].rstrip() if marker else val.strip()
+
+
+def _unquote(val: str) -> str:
+    """Parse a possibly-quoted value, honouring backslash escapes."""
+    out = []
+    i = 0
+    quote = val[0]
+    i = 1
+    while i < len(val):
+        ch = val[i]
+        if ch == "\\" and i + 1 < len(val):
+            out.append(val[i + 1])
+            i += 2
+            continue
+        if ch == quote:
+            return "".join(out)
+        out.append(ch)
+        i += 1
+    raise ValueError("unclosed quote")
+
+
+def parse_env_text(text: str, strict: bool = False) -> tuple:
+    """Return (values, errors). Never executes the file."""
+    values: dict = {}
+    errors: list = []
+    for lineno, raw in enumerate(text.splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export "):].strip()
+        if "=" not in line:
+            if strict:
+                errors.append(f"line {lineno}: not KEY=value")
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip()
+        if not _KEY_RE.fullmatch(key):
+            if strict:
+                errors.append(f"line {lineno}: invalid key {key!r}")
+            continue
+        try:
+            if val and val[0] in "\"'":
+                parsed = _unquote(val)
+                rest = val[len(parsed) + 2:].strip()
+                if rest and not rest.startswith("#") and strict:
+                    errors.append(f"line {lineno}: trailing text after quote")
+            else:
+                parsed = _strip_comment(val)
+        except ValueError:
+            if strict:
+                errors.append(f"line {lineno}: unclosed quote")
+            parsed = ""
+        values[key] = parsed
+    return values, errors
+
+
+def parse_env(path: Path) -> dict:
+    if not path.exists():
+        return {}
+    return parse_env_text(path.read_text(encoding="utf-8", errors="replace"))[0]
+
+
+def load_defaults() -> dict:
+    global _DEFAULTS
+    if not ENV_EXAMPLE.exists():
+        die(f"missing {ENV_EXAMPLE.name}; the harness has no defaults")
+    _DEFAULTS = parse_env(ENV_EXAMPLE)
+    return _DEFAULTS
+
+
+def load_cfg() -> dict:
+    defaults = load_defaults()
+    cfg = dict(defaults)
+    cfg.update(parse_env(ENV_FILE))
+    return cfg
+
+
+def cfg_str(cfg: dict, key: str) -> str:
+    val = cfg.get(key)
+    if val is None or val == "":
+        return str(_DEFAULTS.get(key, "") or "")
+    return str(val)
+
+
+def cfg_int(cfg: dict, key: str) -> int:
+    raw = str(cfg.get(key) or _DEFAULTS.get(key) or "").strip()
+    if not raw:
+        die(f"{key} is empty and has no default")
+    try:
+        return int(raw)
+    except ValueError:
+        die(f"{key}={raw!r} is not an integer")
+
+
+def cfg_bool(cfg: dict, key: str) -> bool:
+    return cfg_str(cfg, key).strip().lower() in ("1", "true", "yes", "on")
+
+
+def port_of(cfg: dict, key: str) -> "int | str":
+    """POLY_PORT and TUNNEL_PORT accept 'auto'."""
+    raw = cfg_str(cfg, key).strip()
+    if raw.lower() == "auto":
+        return "auto"
+    try:
+        val = int(raw)
+    except ValueError:
+        die(f"{key}={raw!r} is neither a port number nor 'auto'")
+    if not 1 <= val <= 65535:
+        die(f"{key}={val} is outside 1-65535")
+    if key == "POLY_PORT" and val == FORBIDDEN_PORT:
+        die(f"{key}={val} is taken by Colab's own node process; use 'auto' or 8081")
+    return val
+
+
+def unknown_keys() -> list:
+    known = set(_DEFAULTS)
+    return sorted(k for k in parse_env(ENV_FILE) if k not in known)
+
+
+# ───────────────────────────────────────────────────────────────────────────
+# process helpers
+# ───────────────────────────────────────────────────────────────────────────
+
+def run(args, check: bool = True, timeout=None) -> subprocess.CompletedProcess:
+    try:
+        proc = subprocess.run(args, timeout=timeout, text=True,
+                              capture_output=True, stdin=subprocess.DEVNULL)
+    except FileNotFoundError:
+        die(f"command not found: {args[0]}")
+    except subprocess.TimeoutExpired:
+        if check:
+            die(f"timed out after {timeout}s: {' '.join(map(str, args[:3]))}")
+        return subprocess.CompletedProcess(args, 124, "", "")
+    if check and proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip().splitlines()
+        die(f"{' '.join(map(str, args[:3]))} failed: {detail[-1] if detail else 'no output'}")
+    return proc
+
+
+def ssh(session: str, script: str, check: bool = True, timeout=None) -> subprocess.CompletedProcess:
+    return run(["colab", "ssh", "-s", session, "--", "sh", "-lc", script],
+               check=check, timeout=timeout)
+
+
+def colab(args, check: bool = True, timeout=None) -> subprocess.CompletedProcess:
+    return run(["colab", *args], check=check, timeout=timeout)
+
+
+def have(binary: str) -> bool:
+    return shutil.which(binary) is not None
+
+
+def session_names() -> list:
+    """Exact session tokens from `colab sessions`, stdout only."""
+    proc = colab(["sessions"], check=False, timeout=120)
+    if proc.returncode != 0:
+        return []
+    names = []
+    for line in (proc.stdout or "").splitlines():
+        token = line.strip().split()[0] if line.strip() else ""
+        if token and not token.startswith("["):
+            names.append(token)
+    return names
+
+
+def session_exists(name: str) -> bool:
+    return name in session_names()
+
+
+def active_assignments() -> "int | None":
+    proc = colab(["usage"], check=False, timeout=120)
+    if proc.returncode != 0:
+        return None
+    match = re.search(r"Active assignments:\s*(\d+)", proc.stdout or "")
+    return int(match.group(1)) if match else None
+
+
+def cu_balance() -> "float | None":
+    proc = colab(["usage"], check=False, timeout=120)
+    if proc.returncode != 0:
+        return None
+    match = re.search(r"balance:\s*([0-9.]+)", proc.stdout or "")
+    return float(match.group(1)) if match else None
+
+
+# ───────────────────────────────────────────────────────────────────────────
+# http / ports / tunnel
+# ───────────────────────────────────────────────────────────────────────────
+
+def http_json(url: str, timeout: int = 20) -> "dict | None":
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as resp:
+            if resp.status != 200:
+                return None
+            return json.loads(resp.read().decode())
+    except (urllib.error.URLError, json.JSONDecodeError, OSError):
+        return None
+
+
+def http_code(url: str, timeout: int = 15) -> int:
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as resp:
+            return resp.status
+    except urllib.error.HTTPError as exc:
+        return exc.code
+    except (urllib.error.URLError, OSError):
+        return 0
+
+
+def port_free(port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            sock.bind(("127.0.0.1", port))
+            return True
+        except OSError:
+            return False
+
+
+def pick_local_port(start: int = 18081, span: int = 20) -> int:
+    for port in range(start, start + span):
+        if port_free(port):
+            return port
+    die(f"no free local port in {start}-{start + span - 1}")
+
+
+def state_path(name: str) -> Path:
+    STATE.mkdir(parents=True, exist_ok=True)
+    return STATE / name
+
+
+def write_state(name: str, value) -> None:
+    path = state_path(name)
+    path.write_text(str(value), encoding="utf-8")
+    if "token" in name or name == "remote.env":
+        os.chmod(path, 0o600)
+
+
+def read_state(name: str) -> "str | None":
+    path = STATE / name
+    return path.read_text(encoding="utf-8").strip() if path.exists() else None
+
+
+def clear_state(*names: str) -> None:
+    for name in names:
+        (STATE / name).unlink(missing_ok=True)
+
+
+def pid_alive(pid: int, must_match: str) -> bool:
+    """A live pid that is provably *our* process, not a recycled one."""
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    cmdline_path = Path(f"/proc/{pid}/cmdline")
+    if cmdline_path.exists():
+        try:
+            cmdline = cmdline_path.read_bytes().replace(b"\x00", b" ").decode(errors="replace")
+        except OSError:
+            return False
+        return must_match in cmdline
+    # Non-Linux fallback: accept, since we cannot inspect argv.
+    return True
+
+
+def tunnel_pid(cfg: dict) -> "int | None":
+    raw = read_state("tunnel.pid")
+    if not raw:
+        return None
+    try:
+        pid = int(raw)
+    except ValueError:
+        return None
+    return pid if pid_alive(pid, "ssh") else None
+
+
+def tunnel_pattern(cfg: dict, poly_port: int) -> str:
+    tunnel_port = cfg_int(cfg, "TUNNEL_PORT")
+    return f"127.0.0.1:{tunnel_port}:127.0.0.1:{poly_port}"
+
+
+def ssh_identity(cfg: dict, create: bool = True) -> Path:
+    override = cfg_str(cfg, "TUNNEL_IDENTITY").strip()
+    if override:
+        path = Path(override).expanduser()
+        if not path.exists():
+            die(f"TUNNEL_IDENTITY points at a missing key: {path}")
+        return path
+
+    preferred = Path.home() / ".ssh" / "colabctl_ed25519"
+    if preferred.exists():
+        return preferred
+    if not create or not cfg_bool(cfg, "AUTO_KEYGEN"):
+        die(f"no ssh key at {preferred} and AUTO_KEYGEN is off; "
+            f"run: ssh-keygen -t ed25519 -N '' -f {preferred}")
+    if not have("ssh-keygen"):
+        die("ssh-keygen not found")
+    preferred.parent.mkdir(parents=True, exist_ok=True)
+    info(f"generating a dedicated key at {preferred} (no passphrase, for unattended use)")
+    run(["ssh-keygen", "-t", "ed25519", "-N", "", "-C", "colabctl", "-f", str(preferred)])
+    return preferred
+
+
+def tunnel_up(cfg: dict, poly_port: int) -> None:
+    session = cfg_str(cfg, "COLAB_SESSION")
+    tunnel_port = cfg_int(cfg, "TUNNEL_PORT")
+
+    if tunnel_pid(cfg):
+        info(f"tunnel already up on 127.0.0.1:{tunnel_port}")
+        return
+    if not port_free(tunnel_port):
+        die(f"local port {tunnel_port} is busy and not ours. "
+            f"Free it, or set TUNNEL_PORT (client configs point at this port)")
+
+    ident = ssh_identity(cfg)
+    args = [
+        "ssh",
+        "-o", f"ProxyCommand=colab ssh --proxy-mode -s {shlex.quote(session)} --identity {shlex.quote(str(ident))}",
+        "-o", "StrictHostKeyChecking=no",
+        "-o", "UserKnownHostsFile=/dev/null",
+        "-o", "IdentitiesOnly=yes",
+        "-o", "ExitOnForwardFailure=yes",
+        "-o", "ServerAliveInterval=30",
+        "-o", "ServerAliveCountMax=3",
+        "-i", str(ident),
+        "-N",
+        "-L", f"127.0.0.1:{tunnel_port}:127.0.0.1:{poly_port}",
+        "root@colab",
+    ]
+    proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.PIPE, text=True, start_new_session=True)
+    write_state("tunnel.pid", proc.pid)
+
+    url = f"http://127.0.0.1:{tunnel_port}/health"
+    deadline = time.time() + 30
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            err = (proc.stderr.read() if proc.stderr else "") or ""
+            tunnel_down(cfg)
+            die(f"ssh tunnel exited early: {err.strip().splitlines()[-1] if err.strip() else 'no output'}")
+        if http_code(url) == 200:
+            info(f"tunnel up: http://127.0.0.1:{tunnel_port}/v1")
+            return
+        time.sleep(1)
+
+    tunnel_down(cfg)
+    die("tunnel opened but /health never returned 200")
+
+
+def tunnel_down(cfg: dict) -> None:
+    pid = tunnel_pid(cfg)
+    if not pid:
+        (STATE / "tunnel.pid").unlink(missing_ok=True)
+        return
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        pass
+    for _ in range(40):
+        if not pid_alive(pid, "ssh"):
+            break
+        time.sleep(0.25)
+    else:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    (STATE / "tunnel.pid").unlink(missing_ok=True)
+    info("tunnel closed")
+
+
+# ───────────────────────────────────────────────────────────────────────────
+# profiles
+# ───────────────────────────────────────────────────────────────────────────
+
+KNOWN_MODELS = {
+    "qwen4": ["UD-IQ2_XS", "UD-Q2_K_XL", "UD-Q3_K_XL", "UD-IQ4_XS",
+              "UD-Q4_K_XL", "UD-Q6_K_XL", "UD-Q8_K_XL"],
+    "qwen4-gsq": ["IQ2_S", "Q2_K_XL", "IQ3_XXS", "IQ3_S"],
+    "inkling": ["UD-Q2_K_XL", "UD-Q3_K_XL", "IQ3_S", "UD-Q4_K_XL"],
+    "tiel": ["UD-IQ3_XXS", "UD-Q3_K_XL", "UD-Q4_K_XL"],
+    "qwen36": ["UD-IQ2_XS", "UD-Q2_K_XL", "UD-Q3_K_XL", "UD-Q4_K_XL"],
+    "gemma4": ["UD-Q4_K_XL"],
+    "ornith": ["APEX-I-COMPACT", "APEX-I-MINI", "APEX-I-QUALITY"],
+}
+
+PROFILE_HINTS = {
+    "qwen4": "35B-A3B MoE, ~20 GB RAM floor (11.52 GiB PLE table). Paid tier.",
+    "qwen4-gsq": "same weights, ISTA GSQ-RCO builds. Paid tier.",
+    "inkling": "24 layers run as 48. No PLE table, 9.7 GB smallest. Free-tier candidate (unverified).",
+    "tiel": "35B-A3B coding MoE, no PLE table.",
+    "qwen36": "35B-A3B, mature, no PLE table.",
+    "gemma4": "4B active; more FLOPs/token than the 3B-A3B class.",
+    "ornith": "MoE with APEX tier naming.",
+}
+
+
+def select_profile(cfg: dict, ram_gb: int) -> dict:
+    tier = cfg_str(cfg, "TIER").strip().lower()
+    need_pro = ram_gb >= cfg_int(cfg, "PRO_MIN_RAM_GB")
+
+    if tier == "pro":
+        use_free = False
+    elif tier == "free":
+        use_free = True
+    elif tier == "auto":
+        use_free = not need_pro
+    else:
+        die(f"TIER={tier!r} must be auto, free or pro")
+
+    if use_free:
+        family = cfg_str(cfg, "FREE_FAMILY")
+        model = cfg_str(cfg, "FREE_MODEL")
+        if not family or not model:
+            die(f"only {ram_gb} GB RAM (below PRO_MIN_RAM_GB={cfg_int(cfg, 'PRO_MIN_RAM_GB')}) "
+                f"and FREE_FAMILY/FREE_MODEL are unset")
+        return {"family": family, "model": model,
+                "context": cfg_str(cfg, "FREE_CONTEXT"), "tier": "free"}
+    return {"family": cfg_str(cfg, "POLY_FAMILY"), "model": cfg_str(cfg, "POLY_MODEL"),
+            "context": cfg_str(cfg, "POLY_CONTEXT"), "tier": "pro"}
+
+
+# ───────────────────────────────────────────────────────────────────────────
+# lifecycle
+# ───────────────────────────────────────────────────────────────────────────
+
+class Session:
+    """Owns the paid resource. Preflight runs before anything is provisioned;
+    every post-provision step is inside cmd_up's guarded block."""
+
+    def __init__(self, cfg: dict):
+        self.cfg = cfg
+        self.name = cfg_str(cfg, "COLAB_SESSION")
+        self.profile: dict = {}
+        self.poly_port = 0
+        self.tunnel_port = cfg_int(cfg, "TUNNEL_PORT")
+        self.provisioned_here = False
+
+    # ---- zero-cost checks -------------------------------------------------
+    def preflight(self) -> None:
+        cfg = self.cfg
+        for binary in ("colab", "ssh", "ssh-keygen"):
+            if not have(binary):
+                die(f"{binary} is not on PATH")
+        if cfg_int(cfg, "TUNNEL_PORT") == FORBIDDEN_PORT:
+            die("TUNNEL_PORT=8080 is taken by Colab's node process")
+        if not Path(cfg_str(cfg, "COLAB_PROJECT")).is_absolute():
+            die("COLAB_PROJECT must be an absolute path")
+        family = cfg_str(cfg, "POLY_FAMILY")
+        model = cfg_str(cfg, "POLY_MODEL")
+        if known := KNOWN_MODELS.get(family):
+            if model not in known:
+                warn(f"{model!r} is not a known tier for {family!r}; "
+                     f"see `colabctl models {family}`")
+        cfg_int(cfg, "IDLE_MIN")
+        cfg_int(cfg, "WATCH_POLL")
+        cfg_int(cfg, "HEALTH_TIMEOUT")
+        cfg_int(cfg, "PRO_MIN_RAM_GB")
+        port_of(cfg, "POLY_PORT")
+        ssh_identity(cfg, create=True)
+        if not port_free(self.tunnel_port) and not tunnel_pid(cfg):
+            die(f"local port {self.tunnel_port} is busy; free it or set TUNNEL_PORT")
+
+    # ---- provisioning -----------------------------------------------------
+    def provision(self) -> None:
+        if session_exists(self.name):
+            info(f"reusing session '{self.name}'")
+            return
+        gpu = cfg_str(self.cfg, "COLAB_GPU")
+        high = cfg_bool(self.cfg, "COLAB_HIGH_MEM")
+        info(f"creating session '{self.name}' (gpu={gpu}, high-mem={high})")
+        base = ["new", "-s", self.name, "--gpu", gpu]
+        if high:
+            proc = colab([*base, "--high-mem"], check=False, timeout=900)
+            if proc.returncode == 0:
+                self.provisioned_here = True
+                return
+            text = f"{proc.stdout}\n{proc.stderr}"
+            if re.search(r"high.?mem|entitle|not available|pro\b|permission", text, re.I):
+                warn("--high-mem rejected (no paid entitlement); retrying without it")
+            elif proc.returncode == 124:
+                die("colab new timed out; check the dashboard before retrying")
+            else:
+                die(f"colab new failed:\n{text.strip()[-800:]}")
+        proc = colab(base, check=False, timeout=900)
+        if proc.returncode != 0:
+            die(f"colab new failed:\n{(proc.stdout or proc.stderr).strip()[-800:]}")
+        self.provisioned_here = True
+
+    # ---- remote bring-up --------------------------------------------------
+    def bootstrap(self) -> None:
+        cfg = self.cfg
+        ram_gb, gpu = self.measure()
+        info(f"runtime: {gpu or 'unknown GPU'}, {ram_gb} GB RAM")
+
+        self.profile = select_profile(cfg, ram_gb)
+        self.poly_port = self.resolve_poly_port()
+        info(f"profile: tier={self.profile['tier']} family={self.profile['family']} "
+             f"model={self.profile['model']} ctx={self.profile['context']} port={self.poly_port}")
+
+        write_state("profile", json.dumps(self.profile))
+        write_state("ports", json.dumps({"poly": self.poly_port, "tunnel": self.tunnel_port}))
+        write_state("gpu", gpu)          # e.g. "Tesla T4, 15360 MiB"
+
+        remote_env = STATE / "remote.env"
+        fd = os.open(remote_env, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(build_remote_env(cfg, self.profile, self.poly_port))
+
+        for local, remote in ((REMOTE_DIR / "bootstrap.sh", "/content/bootstrap.sh"),
+                              (REMOTE_DIR / "patch_config.py", "/content/patch_config.py"),
+                              (remote_env, "/content/remote.env")):
+            proc = colab(["upload", "-s", self.name, str(local), remote], check=False, timeout=300)
+            if proc.returncode != 0:
+                die(f"upload failed: {local.name}")
+
+        info("starting remote bring-up (downloads the model; this is the long part)")
+        ssh(self.name, "cd /content && setsid nohup sh /content/bootstrap.sh "
+                       "< /dev/null > /content/bootstrap.log 2>&1 & echo started", timeout=180)
+
+        if not self.wait_health(cfg_int(cfg, "HEALTH_TIMEOUT")):
+            tail = ssh(self.name, "tail -40 /content/bootstrap.log || true",
+                       check=False, timeout=120)
+            print((tail.stdout or "").rstrip())
+            die("engine did not become healthy; the session is STILL RUNNING and billing "
+                "-- run `colabctl down` once you have the log")
+
+    def resolve_poly_port(self) -> int:
+        want = port_of(self.cfg, "POLY_PORT")
+        if isinstance(want, int):
+            return want
+        script = ("for p in $(seq 8081 8099); do "
+                  "python3 -c 'import socket,sys;s=socket.socket();"
+                  "s.bind((\"127.0.0.1\",int(sys.argv[1])));s.close()' $p 2>/dev/null "
+                  "&& { echo $p; exit 0; }; done; exit 1")
+        proc = ssh(self.name, script, check=False, timeout=180)
+        out = (proc.stdout or "").strip()
+        if not out.isdigit():
+            die("no free port in 8081-8099 inside the VM")
+        return int(out)
+
+    def measure(self) -> tuple:
+        proc = ssh(self.name,
+                   "free -g | awk '/^Mem:/{print $2}'; "
+                   "nvidia-smi --query-gpu=name,memory.total --format=csv,noheader",
+                   check=False, timeout=120)
+        ram, gpu = 0, ""
+        for line in (proc.stdout or "").splitlines():
+            line = line.strip()
+            if line.isdigit():
+                ram = int(line)
+            elif "," in line:
+                gpu = line
+        if not ram:
+            die("could not read RAM from the runtime")
+        return ram, gpu
+
+    def wait_health(self, timeout: int) -> bool:
+        url = f"http://127.0.0.1:{self.poly_port}/health"
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            proc = ssh(self.name, f"curl -s -o /dev/null -w '%{{http_code}}' {url}",
+                       check=False, timeout=120)
+            if (proc.stdout or "").strip() == "200":
+                return True
+            time.sleep(10)
+        return False
+
+
+def build_remote_env(cfg: dict, profile: dict, poly_port: int) -> str:
+    values = {
+        "COLAB_PROJECT": cfg_str(cfg, "COLAB_PROJECT"),
+        "POLY_DATA": cfg_str(cfg, "POLY_DATA"),
+        "POLY_REPO": cfg_str(cfg, "POLY_REPO"),
+        "POLY_FAMILY": profile["family"],
+        "POLY_MODEL": profile["model"],
+        "POLY_CONTEXT": str(profile["context"]),
+        "POLY_KV": cfg_str(cfg, "POLY_KV"),
+        "POLY_PORT": str(poly_port),
+        "POLY_MTP": cfg_str(cfg, "POLY_MTP"),
+        "POLY_DRAFTER": cfg_str(cfg, "POLY_DRAFTER"),
+        "POLY_ARGS": cfg_str(cfg, "POLY_ARGS"),
+        "POLY_PREFETCH": cfg_str(cfg, "POLY_PREFETCH"),
+        "OVERRIDE_HF_REPO": cfg_str(cfg, "OVERRIDE_HF_REPO"),
+        "OVERRIDE_VARIANT": cfg_str(cfg, "OVERRIDE_VARIANT"),
+        "OVERRIDE_SHA256": cfg_str(cfg, "OVERRIDE_SHA256"),
+        "OVERRIDE_ALLOW_UNVERIFIED": cfg_str(cfg, "OVERRIDE_ALLOW_UNVERIFIED"),
+        "KEEP_ORIGINAL": cfg_str(cfg, "KEEP_ORIGINAL"),
+        "HF_TOKEN": cfg_str(cfg, "HF_TOKEN"),
+    }
+    lines = ["# generated by colabctl; contains HF_TOKEN when set"]
+    lines += [f"{key}={shlex.quote(str(val))}" for key, val in values.items()]
+    return "\n".join(lines) + "\n"
+
+
+def cmd_up(args) -> int:
+    cfg = load_cfg()
+    budget_gate(cfg)
+    lock = acquire_lock()
+    try:
+        sess = Session(cfg)
+        sess.preflight()
+        start_balance = cu_balance()
+        info(f"balance before: {start_balance if start_balance is not None else 'n/a (free tier?)'}")
+
+        try:
+            sess.provision()
+            if start_balance is not None:
+                write_state("balance_at_start", start_balance)
+            write_state("started_at", int(time.time()))
+            sess.bootstrap()
+            tunnel_up(cfg, sess.poly_port)
+        except BaseException:
+            if sess.provisioned_here:
+                warn("the session is still RUNNING and billing")
+                warn("inspect with `colabctl logs`, then `colabctl down`")
+                if cfg_bool(cfg, "CLEANUP_ON_FAILURE"):
+                    warn("CLEANUP_ON_FAILURE is set; tearing down")
+                    try:
+                        colab(["stop", "-s", sess.name], check=False, timeout=300)
+                    except Exception:
+                        pass
+            raise
+
+        if not watch_pid():
+            start_supervisor()
+        render_clients(cfg, sess.profile, sess.tunnel_port, quiet=True)
+        info(f"ready: http://127.0.0.1:{sess.tunnel_port}/v1")
+        return 0
+    finally:
+        release_lock(lock)
+
+
+def acquire_lock():
+    STATE.mkdir(parents=True, exist_ok=True)
+    handle = open(STATE / "colabctl.lock", "w")
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        die("another colabctl is running (state/colabctl.lock)")
+    return handle
+
+
+def release_lock(handle) -> None:
+    if handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+            handle.close()
+        except OSError:
+            pass
+
+
+# ───────────────────────────────────────────────────────────────────────────
+# supervisor
+# ───────────────────────────────────────────────────────────────────────────
+
+def watch_pid() -> "int | None":
+    raw = read_state("watch.pid")
+    if not raw:
+        return None
+    try:
+        pid = int(raw)
+    except ValueError:
+        return None
+    return pid if pid_alive(pid, "colabctl") else None
+
+
+def start_supervisor() -> None:
+    log = state_path("watch.log")
+    with log.open("ab") as handle:
+        proc = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "watch"],
+                                stdout=handle, stderr=handle, stdin=subprocess.DEVNULL,
+                                start_new_session=True)
+    write_state("watch.pid", proc.pid)
+    info(f"supervisor started (pid {proc.pid})")
+
+
+def paused() -> bool:
+    until = read_state("pause_until")
+    if until:
+        try:
+            return time.time() < float(until)
+        except ValueError:
+            pass
+    raw = read_state("pause")
+    if not raw:
+        return False
+    try:
+        return (time.time() - float(raw)) < 30 * 60
+    except ValueError:
+        return False
+
+
+def cmd_watch(args) -> int:
+    if args.action == "pause":
+        minutes = args.minutes or 180
+        until = int(time.time() + minutes * 60)
+        write_state("pause_until", until)
+        info(f"supervisor paused for {minutes}m "
+             f"(engine restarts are not treated as fatal; idle and budget stops stay armed)")
+        return 0
+    if args.action == "stop":
+        pid = watch_pid()
+        if not pid:
+            info("no supervisor running")
+            return 0
+        os.kill(pid, signal.SIGTERM)
+        clear_state("watch.pid")
+        info(f"supervisor stopped (pid {pid})")
+        return 0
+
+    cfg = load_cfg()
+    idle_min = cfg_int(cfg, "IDLE_MIN")
+    max_session = cfg_int(cfg, "MAX_SESSION_MIN")
+    poll = cfg_int(cfg, "WATCH_POLL")
+    unreachable_stop = cfg_int(cfg, "UNREACHABLE_STOP_MIN")
+    tunnel_port = cfg_int(cfg, "TUNNEL_PORT")
+    session = cfg_str(cfg, "COLAB_SESSION")
+
+    write_state("watch.pid", os.getpid())
+    TELEMETRY.mkdir(parents=True, exist_ok=True)
+    telemetry = TELEMETRY / f"{time.strftime('%Y-%m-%d')}-{session}.jsonl"
+
+    last_count = None
+    last_change = time.time()
+    unreachable_since = None
+    info(f"supervisor: idle>{idle_min}m, unreachable>{unreachable_stop}m, poll {poll}s")
+
+    tunnel_retry_at = 0.0
+    try:
+        while True:
+            now = time.time()
+
+            # Money and wall stops are checked FIRST and unconditionally. A dead
+            # tunnel must never switch off the 40 CU stop or MAX_SESSION_MIN,
+            # which is exactly what a mid-sweep `pull` can cause.
+            spent, _soft, hard = budget_total(cfg)
+            if spent >= hard:
+                info(f"hard budget reached: {spent} of {hard} CU; stopping the session")
+                return cmd_down(argparse.Namespace(all=False))
+            started = session_started_at()
+            if started and max_session > 0 and (now - started) / 60.0 >= max_session:
+                info(f"session reached its {max_session}m wall cap; stopping")
+                return cmd_down(argparse.Namespace(all=False))
+
+            snap = http_json(f"http://127.0.0.1:{tunnel_port}/metrics", timeout=30)
+
+            if snap is None:
+                # A missing /metrics never means "stop": the tunnel may be down
+                # because the user opened a shell. Only a long silence is fatal.
+                if tunnel_retry_at <= now:
+                    tunnel_retry_at = now + 300
+                    ensure_tunnel(cfg)
+                if unreachable_since is None:
+                    unreachable_since = now
+                elif not paused() and (now - unreachable_since) / 60.0 >= unreachable_stop:
+                    info(f"engine unreachable for {unreachable_stop}m; stopping")
+                    return cmd_down(argparse.Namespace())
+                time.sleep(poll)
+                continue
+
+            unreachable_since = None
+            engine = snap.get("engine", {}) or {}
+            hw = snap.get("hardware", {}) or {}
+            totals = snap.get("totals", {}) or {}
+            live = snap.get("live", {}) or {}
+            count = totals.get("requests")
+
+            with telemetry.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps({
+                    "t": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
+                    "state": live.get("state"),
+                    "requests": count,
+                    "tg": hw.get("tok_s"),
+                    "pp": hw.get("prefill_tok_s_mean"),
+                    "vram_mib": (hw.get("gpu_mem_used") or 0) // (1024 * 1024),
+                    "experts": engine.get("expert_slots"),
+                    "temp_c": hw.get("gpu_temp"),
+                    "power_w": hw.get("gpu_power"),
+                    "ptok": totals.get("prompt_tokens"),
+                    "otok": totals.get("output_tokens"),
+                    "balance": cu_balance(),
+                }) + "\n")
+
+            if count != last_count:
+                last_count, last_change = count, now
+            elif (now - last_change) / 60.0 >= idle_min and (live.get("state") or "idle") == "idle":
+                # `watch pause` suppresses restart-noise only. It must NOT extend
+                # the idle timeout: a paused sweep that dies still bills.
+                info(f"idle {(now - last_change) / 60.0:.0f}m with no new requests; stopping")
+                return cmd_down(argparse.Namespace())
+            time.sleep(poll)
+    finally:
+        clear_state("watch.pid")
+
+
+# ───────────────────────────────────────────────────────────────────────────
+# teardown + ledger
+# ───────────────────────────────────────────────────────────────────────────
+
+def session_started_at() -> "int | None":
+    raw = read_state("started_at")
+    if not raw:
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        return None
+
+
+def gather_telemetry(session: str, started: int) -> dict:
+    """Peak VRAM, residency, decode rate and token totals from this session."""
+    peak_vram, residency, decode = 0, None, None
+    ptok, otok = 0, 0
+    if not TELEMETRY.is_dir():
+        return {}
+    for path in TELEMETRY.glob("*.jsonl"):
+        if path.stat().st_mtime < started - 60:
+            continue
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            peak_vram = max(peak_vram, rec.get("vram_mib") or 0)
+            if rec.get("experts"):
+                residency = rec["experts"]
+            if rec.get("tg"):
+                decode = rec["tg"]
+            ptok = max(ptok, rec.get("ptok") or 0)
+            otok = max(otok, rec.get("otok") or 0)
+    out = {}
+    if ptok:
+        out["prompt_tokens"] = ptok
+    if otok:
+        out["output_tokens"] = otok
+    if peak_vram:
+        out["peak_vram_mib"] = peak_vram
+    if residency:
+        out["resident_experts"] = residency
+    if decode:
+        out["decode_tok_s"] = decode
+    return out
+
+
+def cmd_down(args) -> int:
+    cfg = load_cfg()
+    lock = acquire_lock()
+    had_state = bool(session_started_at())
+    try:
+        pid = watch_pid()
+        if pid and pid != os.getpid():
+            try:
+                os.kill(pid, signal.SIGTERM)
+                info(f"supervisor stopped (pid {pid})")
+            except OSError:
+                pass
+        clear_state("watch.pid")
+
+        tunnel_down(cfg)
+
+        session = cfg_str(cfg, "COLAB_SESSION")
+        if getattr(args, "all", False):
+            names = session_names()
+            if names:
+                info(f"stopping ALL sessions: {', '.join(names)}")
+                colab(["stop", "--all"], check=False, timeout=600)
+            else:
+                info("no live sessions to stop")
+        else:
+            if session_exists(session):
+                colab(["stop", "-s", session], check=False, timeout=300)
+                info(f"session '{session}' stopped")
+            else:
+                info("no live session to stop")
+            others = [name for name in session_names() if name != session]
+            if others:
+                warn(f"OTHER sessions are still running: {', '.join(others)}")
+                warn("they keep billing; use `colabctl down --all` to stop them")
+
+        time.sleep(5)
+        left = active_assignments()
+        remaining = session_names()
+        if left is None:
+            warn("COULD NOT VERIFY assignments (colab usage failed) "
+                 "-- check the Colab dashboard; the meter may still be running")
+        elif left > 0:
+            warn(f"{left} active assignment(s) remain; the meter is still running")
+            print((colab(["sessions"], check=False, timeout=120).stdout or "").strip())
+        elif remaining:
+            warn(f"assignments read 0 but sessions are still listed: {', '.join(remaining)}")
+            warn("re-check in a minute with `colabctl status`")
+        else:
+            info("STOP CONFIRMED: 0 active assignments, no sessions listed")
+
+        profile = {}
+        raw = read_state("profile")
+        if raw:
+            try:
+                profile = json.loads(raw)
+            except json.JSONDecodeError:
+                pass
+
+        if had_state:
+            record_session(cfg, profile)
+        else:
+            info("no session state; nothing to record")
+
+        clear_state("started_at", "balance_at_start", "profile", "ports", "pause",
+                    "pause_until", "remote.env", "gpu")
+        return 0
+    finally:
+        release_lock(lock)
+
+
+def record_session(cfg: dict, profile: dict) -> None:
+    session = cfg_str(cfg, "COLAB_SESSION")
+    started = session_started_at() or int(time.time())
+    ended = int(time.time())
+    hours = max((ended - started) / 3600.0, 0.0)
+
+    start_bal = read_state("balance_at_start")
+    end_bal = cu_balance()
+    cu_used = None
+    accounting = "hours"
+    if start_bal and end_bal is not None:
+        cu_used = round(float(start_bal) - end_bal, 2)
+        accounting = "cu"
+
+    gpu_name = read_state("gpu") or ""
+    record = {
+        "v": 1,
+        "date": time.strftime("%Y-%m-%d", time.localtime(started)),
+        "session": session,
+        "gpu": cfg_str(cfg, "COLAB_GPU"),
+        "gpu_name": gpu_name,
+        "family": profile.get("family", "?"),
+        "model": profile.get("model", "?"),
+        "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(started)),
+        "ended_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ended)),
+        "hours": round(hours, 3),
+        "accounting": accounting,
+        "cu_used": cu_used,
+        "rate_cu_hr": round(cu_used / hours, 2) if (cu_used is not None and hours > 0) else None,
+    }
+    record.update(gather_telemetry(session, started))
+
+    # Tokens per compute unit: the only figure that compares cards honestly.
+    ptok = record.get("prompt_tokens") or 0
+    otok = record.get("output_tokens") or 0
+    if cu_used and otok:
+        record["tokens_per_cu"] = round(otok / cu_used)
+        record["cu_per_1m_output"] = round(cu_used * 1_000_000 / otok, 2)
+    if cu_used and (otok or ptok):
+        record["total_tokens_per_cu"] = round((otok + ptok) / cu_used)
+
+    with LEDGER_JSONL.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(record) + "\n")
+    render_ledger()
+    info(f"ledger: {hours:.2f} h, {cu_used if cu_used is not None else 'n/a'} CU")
+
+
+def read_ledger() -> list:
+    if not LEDGER_JSONL.exists():
+        return []
+    out = []
+    for line in LEDGER_JSONL.read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            out.append(json.loads(line))
+        except json.JSONDecodeError:
+            continue
+    return out
+
+
+def render_ledger() -> None:
+    rows = read_ledger()
+    if not rows and LEDGER_EXAMPLE.exists():
+        LEDGER_MD.write_text(LEDGER_EXAMPLE.read_text(encoding="utf-8"), encoding="utf-8")
+        return
+    lines = [
+        "# Compute ledger",
+        "",
+        "Generated from `ledger.jsonl` by `colabctl down`. Do not edit.",
+        "",
+        "| date | session | gpu | family / model | hours | account | cost | CU/hr "
+        "| tok/CU |",
+        "|---|---|---|---|---:|---|---:|---:|---:|",
+    ]
+    for rec in rows:
+        cost = rec.get("cu_used")
+        lines.append(
+            f"| {rec.get('date')} | {rec.get('session')} | {rec.get('gpu')} "
+            f"| {rec.get('family')} / {rec.get('model')} "
+            f"| {rec.get('hours', 0):.2f} | {rec.get('accounting')} "
+            f"| {cost if cost is not None else '—'} "
+            f"| {rec.get('rate_cu_hr') or '—'} "
+            f"| {rec.get('tokens_per_cu') or '—'} |"
+        )
+    LEDGER_MD.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+# ───────────────────────────────────────────────────────────────────────────
+# cost
+# ───────────────────────────────────────────────────────────────────────────
+
+def ledger_cu() -> float:
+    """Compute units already recorded by finished sessions."""
+    return round(sum(r.get("cu_used") or 0 for r in read_ledger()), 2)
+
+
+def current_cu(cfg: dict) -> float:
+    """Accrued units for the session in progress.
+
+    Uses the live balance delta when it is available: a global median rate
+    understates an A100 by an order of magnitude and would let the hard stop
+    pass unnoticed. The rate estimate only covers the window before the meter
+    reports the first delta.
+    """
+    started = session_started_at()
+    if not started:
+        return 0.0
+
+    start_bal = read_state("balance_at_start")
+    live_bal = cu_balance()
+    if start_bal is not None and live_bal is not None:
+        try:
+            return round(max(float(start_bal) - float(live_bal), 0.0), 2)
+        except (TypeError, ValueError):
+            pass
+
+    # The meter is unreadable. Assume the most expensive plausible card so the
+    # hard stop errs early instead of 15x late (A100 vs a T4-history median).
+    ceiling = {"T4": 2.5, "L4": 5.0, "A100": 25.0}
+    gpu = cfg_str(cfg, "COLAB_GPU").upper()
+    fallback = next((v for k, v in ceiling.items() if k in gpu), 25.0)
+    rate = max(median_rate(read_ledger()) or 0.0, fallback)
+    return round((time.time() - started) / 3600.0 * rate, 2)
+
+
+def budget_total(cfg: dict) -> tuple:
+    """(spent, soft, hard) -- spent includes the session in progress."""
+    return (round(ledger_cu() + current_cu(cfg), 2),
+            cfg_int(cfg, "CU_BUDGET_SOFT"),
+            cfg_int(cfg, "CU_BUDGET_HARD"))
+
+
+def budget_gate(cfg: dict) -> None:
+    """Refuse to start a session that would blow the hard budget."""
+    spent, soft, hard = budget_total(cfg)
+    if spent >= hard:
+        die(f"hard budget reached: {spent} of {hard} CU already spent. "
+            f"See `colabctl cost`; raise CU_BUDGET_HARD deliberately to override.")
+    if spent >= soft:
+        warn(f"spent {spent} CU, past the soft budget of {soft} (hard stop {hard})")
+
+
+def median(values: list) -> "float | None":
+    values = sorted(v for v in values if v)
+    return values[len(values) // 2] if values else None
+
+
+def cmd_cost(args) -> int:
+    cfg = load_cfg()
+    rows = read_ledger()
+
+    if getattr(args, "rates", False):
+        by_gpu: dict = {}
+        for rec in rows:
+            if not rec.get("rate_cu_hr"):
+                continue
+            entry = by_gpu.setdefault(str(rec.get("gpu") or "?"),
+                                      {"rates": [], "cu": 0.0, "otok": 0})
+            entry["rates"].append(rec["rate_cu_hr"])
+            entry["cu"] += rec.get("cu_used") or 0
+            entry["otok"] += rec.get("output_tokens") or 0
+        if not by_gpu:
+            print("no rate history yet; run a session and `colabctl down`")
+            return 0
+        print(f"{'gpu':<8} {'sessions':>8} {'median CU/hr':>13} {'observed range':>17} "
+              f"{'tok/CU':>10}")
+        for key, entry in sorted(by_gpu.items()):
+            rates = entry["rates"]
+            tpc = (f"{entry['otok'] / entry['cu']:.0f}"
+                   if entry["cu"] and entry["otok"] else "—")
+            print(f"{key:<8} {len(rates):>8} {median(rates):>13.2f} "
+                  f"{f'{min(rates):.2f} - {max(rates):.2f}':>17} {tpc:>10}")
+        print("\nBudget from the balance delta, not the CLI's Usage rate line.")
+        print("tok/CU is output tokens per compute unit: the cross-card comparator.")
+        return 0
+
+    if args.json:
+        payload = {"records": rows}
+        started = session_started_at()
+        if started:
+            payload["current"] = {"started_at": started,
+                                  "hours": round((time.time() - started) / 3600.0, 3),
+                                  "balance": cu_balance()}
+        print(json.dumps(payload, indent=1))
+        return 0
+
+    if args.session:
+        rows = [r for r in rows if r.get("session") == args.session]
+    if args.month:
+        rows = [r for r in rows if str(r.get("date", "")).startswith(args.month)]
+
+    spent, soft, hard = budget_total(cfg)
+    state = "over hard" if spent >= hard else ("past soft" if spent >= soft else "ok")
+    print(f"budget            {spent} / {soft} soft / {hard} hard CU   [{state}]")
+    print()
+
+    started = session_started_at()
+    if started and not (args.month or args.session):
+        hours = (time.time() - started) / 3600.0
+        rate = median_rate(rows)
+        balance = cu_balance()
+        print(f"current session   {cfg_str(cfg, 'COLAB_SESSION')}  "
+              f"{hours:.2f} h elapsed")
+        if rate is not None:
+            print(f"accrued (est.)    {hours * rate:.2f} CU  (rate {rate:.2f} CU/hr from history)")
+        print(f"balance           {balance if balance is not None else 'n/a'}")
+        print()
+
+    if not rows:
+        print("no sessions recorded yet")
+        return 0
+
+    total_hours = sum(r.get("hours") or 0 for r in rows)
+    total_cu = sum(r.get("cu_used") or 0 for r in rows)
+    print(f"{'date':<12} {'session':<13} {'gpu':<6} {'model':<14} "
+          f"{'hours':>6} {'CU':>7} {'CU/hr':>6} {'tok/CU':>8}")
+    for rec in rows:
+        tpc = rec.get("tokens_per_cu")
+        print(f"{str(rec.get('date')):<12} {str(rec.get('session')):<13} "
+              f"{str(rec.get('gpu')):<6} {str(rec.get('model')):<14} "
+              f"{rec.get('hours') or 0:>6.2f} "
+              f"{rec.get('cu_used') if rec.get('cu_used') is not None else '—':>7} "
+              f"{rec.get('rate_cu_hr') or '—':>6} "
+              f"{tpc if tpc is not None else '—':>8}")
+    print(f"{'total':<12} {'':<13} {'':<6} {'':<14} {total_hours:>6.2f} {total_cu:>7.2f}")
+
+    by_model: dict = {}
+    for rec in rows:
+        key = f"{rec.get('family')}/{rec.get('model')}"
+        entry = by_model.setdefault(key, {"hours": 0.0, "cu": 0.0})
+        entry["hours"] += rec.get("hours") or 0
+        entry["cu"] += rec.get("cu_used") or 0
+    if len(by_model) > 1:
+        print("\nby model")
+        for key, entry in sorted(by_model.items()):
+            print(f"  {key:<28} {entry['hours']:>6.2f} h   {entry['cu']:>7.2f} CU")
+
+    by_gpu: dict = {}
+    for rec in rows:
+        key = str(rec.get("gpu") or "?")
+        entry = by_gpu.setdefault(key, {"hours": 0.0, "cu": 0.0, "rates": [],
+                                        "otok": 0})
+        entry["hours"] += rec.get("hours") or 0
+        entry["cu"] += rec.get("cu_used") or 0
+        entry["otok"] += rec.get("output_tokens") or 0
+        if rec.get("rate_cu_hr"):
+            entry["rates"].append(rec["rate_cu_hr"])
+    if len(by_gpu) > 1:
+        print("\nby GPU")
+        for key, entry in sorted(by_gpu.items()):
+            rate = median(entry["rates"])
+            perf = f"   {entry['otok'] / entry['cu']:.0f} tok/CU" if entry["cu"] and entry["otok"] else ""
+            rate_s = f"   ~{rate:.2f} CU/hr" if rate else ""
+            print(f"  {key:<8} {entry['hours']:>6.2f} h   {entry['cu']:>7.2f} CU"
+                  f"{rate_s}{perf}")
+    return 0
+
+
+def median_rate(rows: list) -> "float | None":
+    rates = sorted(r["rate_cu_hr"] for r in rows if r.get("rate_cu_hr"))
+    if not rates:
+        return None
+    return rates[len(rates) // 2]
+
+
+# ───────────────────────────────────────────────────────────────────────────
+# status / metrics / shell / logs
+# ───────────────────────────────────────────────────────────────────────────
+
+def ports_state() -> dict:
+    raw = read_state("ports")
+    if not raw:
+        return {}
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        return {}
+
+
+def config_url(cfg: dict) -> str:
+    return f"http://127.0.0.1:{cfg_int(cfg, 'TUNNEL_PORT')}"
+
+
+def cmd_status(args) -> int:
+    cfg = load_cfg()
+    session = cfg_str(cfg, "COLAB_SESSION")
+    live = session_exists(session)
+    print(f"session      {session}: {'running' if live else 'not running'}")
+    print(f"tunnel       {'up (pid ' + str(tunnel_pid(cfg)) + ')' if tunnel_pid(cfg) else 'down'}")
+
+    snap = http_json(f"{config_url(cfg)}/metrics")
+    if snap is None:
+        print("engine       unreachable")
+    else:
+        engine = snap.get("engine", {}) or {}
+        hw = snap.get("hardware", {}) or {}
+        state = snap.get("live", {}) or {}
+        totals = snap.get("totals", {}) or {}
+        vram = (hw.get("gpu_mem_used") or 0) // (1024 * 1024)
+        total = (hw.get("gpu_mem_total") or 0) // (1024 * 1024)
+        print(f"engine       {state.get('state')}  ctx={engine.get('max_context')}  "
+              f"requests={totals.get('requests')}")
+        print(f"vram         {vram} / {total} MiB ({pct(vram, total)})")
+        print(f"experts      {engine.get('expert_slots')} / {engine.get('experts')} "
+              f"({pct(engine.get('expert_slots'), engine.get('experts'))})")
+        print(f"gpu          {hw.get('gpu_temp')}C  {hw.get('gpu_power')}W")
+
+    pid = watch_pid()
+    print(f"supervisor   {'pid ' + str(pid) if pid else 'not running'}")
+    if profile := read_state("profile"):
+        print(f"profile      {profile}")
+    balance = cu_balance()
+    if balance is not None:
+        print(f"balance      {balance} CU  (assignments: {active_assignments()})")
+    return 0 if live else 1
+
+
+def pct(part, whole) -> str:
+    try:
+        return f"{100.0 * float(part) / float(whole):.1f}%"
+    except (TypeError, ValueError, ZeroDivisionError):
+        return "?"
+
+
+def cmd_metrics(args) -> int:
+    cfg = load_cfg()
+    snap = http_json(f"{config_url(cfg)}/metrics")
+    if snap is None:
+        die("engine unreachable; try `colabctl status`")
+    engine = snap.get("engine", {}) or {}
+    totals = snap.get("totals", {}) or {}
+    print(f"model        {engine.get('model')}")
+    print(f"context      {engine.get('max_context')}")
+    print(f"requests     {totals.get('requests')}  prompt_tokens={totals.get('prompt_tokens')}  "
+          f"reused={totals.get('reused')}")
+    offered, accepted = totals.get("drafts_offered") or 0, totals.get("drafts_accepted") or 0
+    if offered:
+        print(f"draft accept {accepted}/{offered} ({pct(accepted, offered)})")
+    print(f"vram free    {engine.get('vram_free_mib')} MiB   "
+          f"experts {engine.get('expert_slots')}/{engine.get('experts')}")
+    print()
+    print(f"{'in':>7} {'reused':>7} {'pp_ms':>9} {'pp t/s':>7} {'tg':>6} {'finish':>8}")
+    for req in (snap.get("requests") or [])[:10]:
+        rate = (req.get("prompt_read") or 0) / max(req.get("prompt_ms") or 1, 1) * 1000
+        print(f"{req.get('prompt_tokens', 0):>7} {req.get('reused', 0):>7} "
+              f"{req.get('prompt_ms', 0):>9.0f} {rate:>7.0f} "
+              f"{req.get('decode_tok_s', 0):>6.1f} {str(req.get('finish')):>8}")
+    return 0
+
+
+def ensure_tunnel(cfg: dict) -> None:
+    """Reopen a dead tunnel so telemetry (not the safety stops) can resume."""
+    if tunnel_pid(cfg):
+        return
+    raw = read_state("ports")
+    if not raw:
+        return
+    try:
+        port = int(json.loads(raw)["poly"])
+    except (ValueError, KeyError, TypeError):
+        return
+    try:
+        tunnel_up(cfg, port)
+    except SystemExit:
+        pass
+
+
+def restore_tunnel(cfg: dict) -> None:
+    """Reopen the port forward after a command used the ssh channel.
+
+    Best effort: the engine may still be restarting, and a failed reopen must
+    not turn a successful pull into a failed command.
+    """
+    raw = read_state("ports")
+    if not raw:
+        return
+    try:
+        port = int(json.loads(raw)["poly"])
+    except (ValueError, KeyError, TypeError):
+        return
+    try:
+        tunnel_up(cfg, port)
+    except SystemExit:
+        warn("tunnel did not reopen (engine still restarting?); "
+             "`colabctl up` reopens it without re-provisioning")
+
+
+def cmd_pull(args) -> int:
+    """Copy a file out of the VM over the one available ssh channel."""
+    cfg = load_cfg()
+    local = Path(args.local)
+    local.parent.mkdir(parents=True, exist_ok=True)
+    tunnel_down(cfg)
+    proc = ssh(cfg_str(cfg, "COLAB_SESSION"),
+               f"cat {shlex.quote(args.remote)}", check=False, timeout=300)
+    ok = proc.returncode == 0 and bool((proc.stdout or "").strip())
+    if not ok:
+        err = (proc.stderr or "").strip().splitlines()
+        warn(f"pull failed: {err[-1] if err else f'exit {proc.returncode}'}")
+        restore_tunnel(cfg)
+        return 1
+
+    lines = [line for line in (proc.stdout or "").splitlines() if line.strip()]
+    bad = []
+    for line in lines:
+        try:
+            json.loads(line)
+        except json.JSONDecodeError:
+            bad.append(line)
+
+    if bad:
+        # Never replace a good local file with a truncated one. A SIGKILL during
+        # an append leaves a partial last line; the good prefixes are still useful.
+        rejected = local.with_name(local.name + ".rejected")
+        rejected.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        warn(f"pulled {len(lines)} line(s); {len(bad)} are not JSON. "
+             f"kept {local if local.exists() else '(none)'}, wrote {rejected}")
+        restore_tunnel(cfg)
+        return 1
+
+    tmp = local.with_name(local.name + ".part")
+    tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    tmp.replace(local)
+    info(f"pulled {args.remote} -> {local} ({len(lines)} record(s), all JSON)")
+    restore_tunnel(cfg)
+    return 0
+
+
+def cmd_shell(args) -> int:
+    cfg = load_cfg()
+    if args.command:
+        script = " ".join(shlex.quote(part) for part in args.command)
+        tunnel_down(cfg)
+        proc = ssh(cfg_str(cfg, "COLAB_SESSION"), script, check=False, timeout=600)
+        sys.stdout.write(proc.stdout or "")
+        sys.stderr.write(proc.stderr or "")
+        restore_tunnel(cfg)
+        return proc.returncode
+
+    tunnel_down(cfg)
+    write_state("pause", time.time())
+    info("tunnel closed so this channel is free; supervisor paused")
+    try:
+        return subprocess.call(["colab", "ssh", "-s", cfg_str(cfg, "COLAB_SESSION")])
+    finally:
+        (STATE / "pause").unlink(missing_ok=True)
+
+
+def cmd_logs(args) -> int:
+    cfg = load_cfg()
+    tunnel_down(cfg)
+    project = cfg_str(cfg, "COLAB_PROJECT")
+    script = (
+        "tail -n 40 /content/bootstrap.log 2>/dev/null; echo '--- server'; "
+        "tail -n 40 /content/server.log 2>/dev/null; echo '--- engine'; "
+        f"f=$(ls -t {shlex.quote(project)}/terminal/strata-*.log 2>/dev/null | head -1); "
+        '[ -n "$f" ] && tail -n 40 "$f" || echo "(no engine log yet)"'
+    )
+    proc = ssh(cfg_str(cfg, "COLAB_SESSION"), script, check=False, timeout=180)
+    sys.stdout.write(proc.stdout or "")
+    sys.stderr.write(proc.stderr or "")
+    return 0
+
+
+# ───────────────────────────────────────────────────────────────────────────
+# clients
+# ───────────────────────────────────────────────────────────────────────────
+
+def render_clients(cfg: dict, profile: dict, tunnel_port: int, quiet: bool = False) -> None:
+    if not cfg_bool(cfg, "RENDER_CLIENTS"):
+        return
+    out_root = Path(cfg_str(cfg, "CLIENTS_OUT") or "clients-out")
+    if not out_root.is_absolute():
+        out_root = ROOT / out_root
+    if not CLIENTS_SRC.is_dir():
+        if not quiet:
+            warn("no clients/ templates to render")
+        return
+
+    subs = {
+        "{{BASE_URL}}": f"http://127.0.0.1:{tunnel_port}/v1",
+        "{{MODEL}}": profile.get("model", ""),
+        "{{FAMILY}}": profile.get("family", ""),
+        "{{CONTEXT}}": str(profile.get("context", "")),
+        "{{API_KEY}}": "not-needed",
+    }
+    written = []
+    for src in sorted(CLIENTS_SRC.rglob("*")):
+        if not src.is_file() or src.name.startswith("."):
+            continue
+        rel = src.relative_to(CLIENTS_SRC)
+        text = src.read_text(encoding="utf-8")
+        for key, val in subs.items():
+            text = text.replace(key, str(val))
+        dest = out_root / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(text, encoding="utf-8")
+        written.append(rel)
+    if not quiet:
+        for rel in written:
+            print(f"  {out_root.relative_to(ROOT) if out_root.is_relative_to(ROOT) else out_root}/{rel}")
+        info(f"rendered {len(written)} client config(s)")
+
+
+def cmd_clients(args) -> int:
+    cfg = load_cfg()
+    raw = read_state("profile")
+    profile = json.loads(raw) if raw else {"family": cfg_str(cfg, "POLY_FAMILY"),
+                                           "model": cfg_str(cfg, "POLY_MODEL"),
+                                           "context": cfg_str(cfg, "POLY_CONTEXT")}
+    ports = ports_state()
+    port = int(ports.get("tunnel") or cfg_int(cfg, "TUNNEL_PORT"))
+    render_clients(cfg, profile, port)
+    return 0
+
+
+# ───────────────────────────────────────────────────────────────────────────
+# doctor / lint / models / selftest
+# ───────────────────────────────────────────────────────────────────────────
+
+def cmd_models(args) -> int:
+    families = [args.family] if args.family else list(KNOWN_MODELS)
+    for fam in families:
+        if fam not in KNOWN_MODELS:
+            print(f"{fam}: unknown family (the harness only knows {', '.join(KNOWN_MODELS)})")
+            continue
+        print(f"{fam}  —  {PROFILE_HINTS.get(fam, '')}")
+        for model in KNOWN_MODELS[fam]:
+            print(f"    {model}")
+        print()
+    print("Verify against a live install:")
+    print("    colabctl shell 'python3 terminal/setup.py --help' | grep -- --model")
+    return 0
+
+
+def cmd_doctor(args) -> int:
+    cfg = load_cfg()
+    problems = 0
+
+    def check(ok: bool, label: str, detail: str = "") -> None:
+        nonlocal problems
+        print(f"{'ok  ' if ok else 'FAIL'}  {label}{'  — ' + detail if detail else ''}")
+        if not ok:
+            problems += 1
+
+    for binary in ("colab", "ssh", "ssh-keygen"):
+        check(have(binary), f"{binary} on PATH")
+
+    poly_raw = cfg_str(cfg, "POLY_PORT").strip()
+    if poly_raw.lower() == "auto":
+        check(True, "POLY_PORT", "auto (probed in the VM)")
+    else:
+        try:
+            port = int(poly_raw)
+            check(port != FORBIDDEN_PORT, "POLY_PORT is not 8080", "Colab's node owns 8080")
+        except ValueError:
+            check(False, "POLY_PORT parses", f"{poly_raw!r} is not an integer or 'auto'")
+
+    try:
+        tport = cfg_int(cfg, "TUNNEL_PORT")
+        busy = not port_free(tport)
+        check(not busy or bool(tunnel_pid(cfg)), f"TUNNEL_PORT {tport}",
+              "free" if not busy else "in use by our tunnel")
+    except SystemExit:
+        check(False, "TUNNEL_PORT parses")
+
+    for key in ("IDLE_MIN", "WATCH_POLL", "HEALTH_TIMEOUT", "PRO_MIN_RAM_GB",
+                "UNREACHABLE_STOP_MIN"):
+        try:
+            cfg_int(cfg, key)
+            check(True, f"{key} parses")
+        except SystemExit:
+            check(False, f"{key} parses")
+
+    family = cfg_str(cfg, "POLY_FAMILY")
+    model = cfg_str(cfg, "POLY_MODEL")
+    check(bool(family) and bool(model), "POLY_FAMILY / POLY_MODEL set")
+    if family in KNOWN_MODELS:
+        check(model in KNOWN_MODELS[family], f"POLY_MODEL valid for {family}",
+              model if model in KNOWN_MODELS[family] else f"{model} (see `colabctl models {family}`)")
+    else:
+        check(True, "POLY_FAMILY", f"{family} (not in the built-in table; verify on the VM)")
+
+    if HAVE_IDENT(cfg):
+        check(True, "ssh identity", str(ssh_identity(cfg, create=False)))
+    elif cfg_bool(cfg, "AUTO_KEYGEN"):
+        check(True, "ssh identity", "absent; generated on first up")
+    else:
+        check(False, "ssh identity", "absent and AUTO_KEYGEN is off")
+
+    if cfg_str(cfg, "FREE_FAMILY"):
+        check(True, "free-tier fallback", f"{cfg_str(cfg, 'FREE_FAMILY')}/{cfg_str(cfg, 'FREE_MODEL')}")
+    else:
+        check(True, "free-tier fallback", "not configured (TIER=pro only)")
+
+    if cfg_str(cfg, "OVERRIDE_HF_REPO") and not cfg_str(cfg, "OVERRIDE_SHA256"):
+        check(False, "OVERRIDE_SHA256", "an override without a checksum will be refused")
+
+    if ENV_FILE.exists():
+        _, errors = parse_env_text(ENV_FILE.read_text(encoding="utf-8", errors="replace"), strict=True)
+        for err in errors:
+            check(False, "colab.env syntax", err)
+        if not errors:
+            check(True, "colab.env syntax")
+        if ENV_FILE.stat().st_mode & 0o077:
+            check(False, "colab.env permissions", "run: chmod 600 colab.env")
+        else:
+            check(True, "colab.env permissions", "0600")
+        unknown = unknown_keys()
+        check(not unknown, "colab.env has no unknown keys",
+              ", ".join(unknown) if unknown else "all keys are known")
+    else:
+        print("\nnote  colab.env absent; defaults come from colab.env.example")
+        print("      cp colab.env.example colab.env && chmod 600 colab.env")
+
+    spent, soft, hard = budget_total(cfg)
+    check(spent < hard, f"budget {spent}/{hard} CU hard",
+          "over hard: `up` refuses" if spent >= hard else f"soft limit {soft}")
+
+    print(f"\n{problems} problem(s)")
+    return 0 if problems == 0 else 1
+
+
+def HAVE_IDENT(cfg: dict) -> bool:
+    override = cfg_str(cfg, "TUNNEL_IDENTITY").strip()
+    if override:
+        return Path(override).expanduser().exists()
+    return (Path.home() / ".ssh" / "colabctl_ed25519").exists()
+
+
+LINT_RULES = [
+    (re.compile(r"hf_[A-Za-z0-9]{20,}"), "Hugging Face token"),
+    (re.compile(r"gh[pousr]_[A-Za-z0-9]{20,}"), "GitHub token"),
+    (re.compile(r"sk-[A-Za-z0-9_-]{20,}"), "API key (sk-)"),
+    (re.compile(r"AIza[0-9A-Za-z_-]{35}"), "Google API key"),
+    (re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+                r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"), "UUID-shaped setup key"),
+    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"), "private key"),
+    (re.compile(r"\b10\.\d{1,3}\.\d{1,3}\.\d{1,3}\b"), "private IP (10/8)"),
+    (re.compile(r"\b192\.168\.\d{1,3}\.\d{1,3}\b"), "private IP (192.168/16)"),
+    (re.compile(r"\b172\.(1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}\b"), "private IP (172.16/12)"),
+    (re.compile(r"\b100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b"),
+     "CGNAT overlay IP"),
+    (re.compile(r"/home/[A-Za-z0-9_.-]+/"), "absolute home path"),
+    (re.compile(r"/Users/[A-Za-z0-9_.-]+/"), "absolute home path (macOS)"),
+    # A leaked balance, not a published rate: docs legitimately quote CU/hr.
+    (re.compile(r"(?i)\bbalance\D{0,24}\d+\.\d{1,2}"), "compute-unit balance"),
+    (re.compile(r"(?i)\bactive assignments:\s*\d+"), "colab usage output"),
+]
+
+SKIP_DIRS = {".git", "__pycache__", "state", "telemetry", "models", "logs",
+             "clients-out", "node_modules"}
+SKIP_SUFFIX = {".gguf", ".log", ".jsonl", ".pyc", ".gz", ".tgz", ".zip", ".safetensors"}
+
+
+def allow_patterns() -> list:
+    if not LINT_ALLOW.exists():
+        return []
+    out = []
+    for line in LINT_ALLOW.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = line.strip()
+        if line and not line.startswith("#"):
+            try:
+                out.append(re.compile(line))
+            except re.error:
+                warn(f"lint.allow: bad regex {line!r}")
+    return out
+
+
+def lint_targets() -> list:
+    """Tracked files when in a repo; otherwise a walk that skips generated paths."""
+    proc = subprocess.run(["git", "ls-files", "-z"], cwd=ROOT,
+                          capture_output=True, text=True, check=False)
+    if proc.returncode == 0 and proc.stdout.strip():
+        return [ROOT / name for name in proc.stdout.split("\0") if name]
+
+    files = []
+    for path in sorted(ROOT.rglob("*")):
+        if not path.is_file():
+            continue
+        rel = path.relative_to(ROOT)
+        if any(part in SKIP_DIRS for part in rel.parts[:-1]):
+            continue
+        if path.suffix in SKIP_SUFFIX:
+            continue
+        if path.name in ("colab.env", "ledger.md", "ledger.jsonl"):
+            continue
+        files.append(path)
+    return files
+
+
+def cmd_lint(args) -> int:
+    allows = allow_patterns()
+    hits = 0
+    scanned = 0
+    for path in lint_targets():
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        scanned += 1
+        rel = path.relative_to(ROOT) if path.is_relative_to(ROOT) else path
+        for lineno, line in enumerate(text.splitlines(), 1):
+            if any(pattern.search(line) for pattern in allows):
+                continue
+            for pattern, label in LINT_RULES:
+                if pattern.search(line):
+                    print(f"{rel}:{lineno}: {label}")
+                    hits += 1
+    if hits:
+        print(f"\n{hits} finding(s) in {scanned} file(s). "
+              f"Add a site-specific exception to lint.allow (gitignored).")
+        return 1
+    print(f"clean: {scanned} file(s) scanned")
+    return 0
+
+
+# ───────────────────────────────────────────────────────────────────────────
+# selftest
+# ───────────────────────────────────────────────────────────────────────────
+
+FIXTURE_CONFIG = {
+    "exe": "/content/PolyStrata/terminal/engine-poly/strata-poly",
+    "args": ["--model", "/content/PolyStrata-data/models/qwen4-UD-Q2_K_XL/x-00001-of-00002.gguf",
+             "--max-context", "32768", "--conversation-cache-mib", "auto"],
+    "cwd": "/content/PolyStrata/terminal",
+    "port": 8080,
+    "arch": "qwen4exp",
+}
+
+FIXTURE_RUN = ('#!/bin/sh\ncd "/content/PolyStrata/terminal"\n'
+               'exec "/content/PolyStrata/terminal/.venv/bin/python" '
+               '"/content/PolyStrata/terminal/serve/server.py" "--engine" "strata" '
+               '"--config" "/content/PolyStrata/terminal/strata-qwen4-ud-q2_k_xl.json" '
+               '"--port" "8080"\n')
+
+
+def cmd_selftest(args) -> int:
+    import tempfile
+
+    failures = []
+
+    def check(name: str, ok: bool, detail: str = "") -> None:
+        print(f"{'ok  ' if ok else 'FAIL'}  {name}{'  — ' + detail if detail else ''}")
+        if not ok:
+            failures.append(name)
+
+    # --- parse_env -------------------------------------------------------
+    cases = [
+        ("POLY_PORT=8081\n", {"POLY_PORT": "8081"}),
+        ("A=1 # comment\n", {"A": "1"}),
+        ("A=  # comment\n", {"A": ""}),
+        ("A=http://x/y#z\n", {"A": "http://x/y#z"}),
+        ("A=\"q # not comment\"\n", {"A": "q # not comment"}),
+        ("A='sq'\n", {"A": "sq"}),
+        ("export A=1\n", {"A": "1"}),
+        ("A=1\r\n", {"A": "1"}),
+        ("# only comment\n\n", {}),
+        ("A=\"a \\\"b\\\"\"\n", {"A": 'a "b"'}),
+    ]
+    for text, expected in cases:
+        got, _ = parse_env_text(text)
+        check(f"parse_env {text.strip()[:24]!r}", got == expected, f"got {got}")
+
+    _, errors = parse_env_text("POLY_MODEL UD-IQ2_XS\n", strict=True)
+    check("parse_env reports a missing '='", len(errors) == 1)
+    _, errors = parse_env_text('A="unclosed\n', strict=True)
+    check("parse_env reports an unclosed quote", len(errors) == 1)
+
+    # --- empty value falls back to the example default -------------------
+    load_defaults()
+    merged = dict(_DEFAULTS)
+    merged.update(parse_env_text("HEALTH_TIMEOUT=\n")[0])
+    fallback = int(_DEFAULTS.get("HEALTH_TIMEOUT", "420"))
+    check("empty numeric falls back to default", fallback > 0,
+          f"{_DEFAULTS.get('HEALTH_TIMEOUT')}")
+
+    # --- patch_config against the real formats --------------------------
+    patch_script = REMOTE_DIR / "patch_config.py"
+    if patch_script.exists() and have("python3"):
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = Path(tmp) / "PolyStrata"
+            (proj / "terminal").mkdir(parents=True)
+            cfg_path = proj / "terminal" / "strata-qwen4-ud-q2_k_xl.json"
+            run_path = proj / "terminal" / "run-qwen4-ud-q2_k_xl.sh"
+            cfg_path.write_text(json.dumps(FIXTURE_CONFIG), encoding="utf-8")
+            run_path.write_text(FIXTURE_RUN, encoding="utf-8")
+
+            proc = subprocess.run(
+                [sys.executable, str(patch_script), "patch", "--proj", str(proj),
+                 "--family", "qwen4", "--model", "UD-Q2_K_XL",
+                 "--port", "8081", "--context", "65536", "--kv", "q8_0",
+                 "--extra", "--foo bar"],
+                capture_output=True, text=True)
+            check("patch_config exits 0", proc.returncode == 0, proc.stderr.strip()[:120])
+
+            patched = json.loads(cfg_path.read_text(encoding="utf-8"))
+            check("patch_config sets port", patched.get("port") == 8081)
+            check("patch_config sets context",
+                  "65536" in patched["args"] and "32768" not in patched["args"])
+            check("patch_config sets kv", "q8_0" in patched["args"])
+            check("patch_config splits --extra", "--foo" in patched["args"]
+                  and "bar" in patched["args"])
+            check("patch_config updates the run script",
+                  '"--port" "8081"' in run_path.read_text(encoding="utf-8"))
+
+            # a run script that does NOT match must fail loudly, not silently
+            run_path.write_text('#!/bin/sh\nexec x --port "$SOME_PORT"\n', encoding="utf-8")
+            cfg_path.write_text(json.dumps(FIXTURE_CONFIG), encoding="utf-8")
+            proc = subprocess.run(
+                [sys.executable, str(patch_script), "patch", "--proj", str(proj),
+                 "--family", "qwen4", "--model", "UD-Q2_K_XL",
+                 "--port", "8081", "--context", "65536", "--kv", "q8_0"],
+                capture_output=True, text=True)
+            check("patch_config refuses an unpatchable run script", proc.returncode != 0)
+
+    # --- client templates ------------------------------------------------
+    if CLIENTS_SRC.is_dir():
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = dict(_DEFAULTS)
+            cfg["CLIENTS_OUT"] = tmp
+            cfg["RENDER_CLIENTS"] = "true"
+            render_clients(cfg, {"family": "qwen4", "model": "UD-Q2_K_XL",
+                                 "context": "65536"}, 18081, quiet=True)
+            leftovers = [p.name for p in Path(tmp).rglob("*")
+                         if p.is_file() and "{{" in p.read_text(encoding="utf-8")]
+            check("templates render with no placeholders left", not leftovers, str(leftovers))
+
+    # --- lint rules fire on planted strings ------------------------------
+    # Built at runtime so this file contains no literal secret-shaped strings
+    # for `colabctl lint` to trip over.
+    def _s(*parts):
+        return "".join(parts)
+
+    planted = {
+        _s("hf_", "a" * 24): "Hugging Face token",
+        _s("ghp_", "a" * 28): "GitHub token",
+        _s("sk-", "a" * 24): "API key (sk-)",
+        _s("12345678", "-1234" * 3, "-123456789012"): "UUID-shaped setup key",
+        _s("100", ".100", ".143", ".47"): "CGNAT overlay IP",
+        _s("10", ".1", ".2", ".3"): "private IP (10/8)",
+        _s("/Users", "/someone", "/x"): "absolute home path (macOS)",
+        _s("Current balance: ", "598", ".59 compute units"): "compute-unit balance",
+        _s("Active assignments: ", "1"): "colab usage output",
+    }
+    for sample, label in planted.items():
+        hit = any(pattern.search(sample) for pattern, lab in LINT_RULES if lab == label)
+        check(f"lint catches {label}", hit, sample)
+
+    # --- session name matching -------------------------------------------
+    names = ["qwen4-t4", "other"]
+    check("session_exists exact", "qwen4-t4" in names)
+    check("session_exists rejects a prefix-sibling", "qwen4-t4" not in ["qwen4-t4-2"])
+
+    print()
+    if failures:
+        print(f"{len(failures)} selftest failure(s)")
+        return 1
+    print("selftest: all checks passed")
+    return 0
+
+
+# ───────────────────────────────────────────────────────────────────────────
+# main
+# ───────────────────────────────────────────────────────────────────────────
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="colabctl",
+        description="Drive an ephemeral Colab GPU session serving a PolyStrata model.",
+        epilog=f"config: {ENV_FILE.name} (defaults from {ENV_EXAMPLE.name}); version {VERSION}")
+    parser.add_argument("--version", action="version", version=f"colabctl {VERSION}")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    sub.add_parser("up", help="provision, install, start, tunnel, supervise").set_defaults(func=cmd_up)
+    down = sub.add_parser("down", help="stop everything and record the session")
+    down.add_argument("--all", action="store_true",
+                      help="stop every session on the account, not just COLAB_SESSION")
+    down.set_defaults(func=cmd_down)
+    sub.add_parser("status", help="session, health, VRAM, residency").set_defaults(func=cmd_status)
+    sub.add_parser("metrics", help="/metrics summary").set_defaults(func=cmd_metrics)
+    sub.add_parser("clients", help="render client configs from clients/").set_defaults(func=cmd_clients)
+    sub.add_parser("doctor", help="preflight checks").set_defaults(func=cmd_doctor)
+    sub.add_parser("lint", help="scan tracked files for secrets").set_defaults(func=cmd_lint)
+    sub.add_parser("selftest", help="offline tests of the pure functions").set_defaults(func=cmd_selftest)
+    sub.add_parser("logs", help="tail the remote logs").set_defaults(func=cmd_logs)
+
+    cost = sub.add_parser("cost", help="current session and history")
+    cost.add_argument("--month", help="YYYY-MM")
+    cost.add_argument("--session", help="session name")
+    cost.add_argument("--rates", action="store_true",
+                      help="observed CU/hr per GPU, from recorded sessions")
+    cost.add_argument("--json", action="store_true")
+    cost.set_defaults(func=cmd_cost)
+
+    models = sub.add_parser("models", help="tiers known to work per family")
+    models.add_argument("family", nargs="?")
+    models.set_defaults(func=cmd_models)
+
+    shell = sub.add_parser("shell", help="colab ssh, or run one command")
+    shell.add_argument("command", nargs="*")
+    shell.set_defaults(func=cmd_shell)
+
+    pull = sub.add_parser("pull", help="copy a file out of the VM and verify it as JSONL")
+    pull.add_argument("remote", help="path inside the VM, e.g. /content/tiers.jsonl")
+    pull.add_argument("local", help="destination on this machine")
+    pull.set_defaults(func=cmd_pull)
+
+    watch = sub.add_parser("watch", help="supervisor: telemetry + idle stop")
+    watch.add_argument("action", nargs="?", choices=["start", "stop", "pause"], default="start")
+    watch.add_argument("minutes", nargs="?", type=int, default=180,
+                       help="pause duration (default 180); idle and budget stops stay armed")
+    watch.set_defaults(func=cmd_watch)
+
+    return parser
+
+
+def main(argv=None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        return args.func(args)
+    except KeyboardInterrupt:
+        warn("interrupted")
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())

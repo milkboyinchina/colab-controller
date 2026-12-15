@@ -1,0 +1,43 @@
+{
+  // Rendered by `colabctl clients`. Merge this block into your opencode
+  // config's "providers" object, then pick the model in the model picker.
+  //
+  // The base URL points at the local tunnel port, which colabctl keeps fixed
+  // across sessions -- so this file does not need editing when you re-run `up`.
+  "colab-t4": {
+    "name": "Colab T4 (PolyStrata)",
+    "package": "@opencode/ai/providers/openai-compatible",
+
+    "settings": {
+      "baseURL": "{{BASE_URL}}",
+      "apiKey": "{{API_KEY}}"
+    },
+
+    "compatibility": {
+      "reasoningField": "reasoning_content",
+      "maxTokensField": "max_tokens",
+      "streamUsage": true
+    },
+
+    "models": {
+      "{{MODEL}}": {
+        "name": "{{FAMILY}} / {{MODEL}} (Colab T4)",
+        "capabilities": {
+          "tools": true,
+          "input": ["text"],
+          "output": ["text"],
+          "reasoning": { "supported": true }
+        },
+        "variants": [
+          { "id": "default" },
+          { "id": "low", "settings": { "reasoningEffort": "low" } },
+          { "id": "high", "settings": { "reasoningEffort": "high" } },
+          { "id": "max", "settings": { "reasoningEffort": "xhigh" } },
+          { "id": "off", "settings": { "reasoningEffort": "off" } }
+        ],
+        "limit": { "context": {{CONTEXT}}, "output": 16384 },
+        "cost": { "input": 0, "output": 0, "cache": { "read": 0, "write": 0 } }
+      }
+    }
+  }
+}

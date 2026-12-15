@@ -1,0 +1,5 @@
+# Aider. Source this before running `aider`, or add the lines to ~/.aider.conf.yml.
+# Rendered by `colabctl clients`.
+export OPENAI_API_BASE="{{BASE_URL}}"
+export OPENAI_API_KEY="{{API_KEY}}"
+export AIDER_MODEL="openai/{{MODEL}}"

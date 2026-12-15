@@ -1,0 +1,328 @@
+# colab-controller/
+
+Drive an **ephemeral Google Colab GPU** as an OpenAI-compatible model endpoint:
+provision it, install a quantized MoE through [PolyStrata][ps], start it, tunnel
+to it from a laptop, supervise it, record what it cost, and stop paying when it
+goes idle.
+
+One entry point, `colabctl` — stdlib-only Python 3.9+, no `jq`, no shell
+framework. The Colab CLI is a separate install with its own Python requirement
+(see [Requirements](#requirements)).
+
+**What you get:** the model runs on the Colab VM; your laptop only orchestrates
+and holds the tunnel. Clients see `http://127.0.0.1:18081/v1` by default;
+nothing is exposed publicly, and the VM is gone once you stop it.
+
+| Term | Meaning |
+|---|---|
+| **PolyStrata / `strata-poly`** | the inference engine, cloned onto the VM at runtime |
+| **MoE** | mixture-of-experts: a large model that activates a fraction of itself per token |
+| **family / tier** | a model architecture, and a quantized weight set within it |
+| **residency** | share of the experts held in VRAM; the rest streams from RAM per token |
+| **CU** | Colab compute units — the paid meter |
+
+[ps]: https://github.com/simplexai-labs/PolyStrata
+
+## Three limits to know before you start
+
+- **Cold start is roughly five minutes** on a Pro T4 (~8 minutes on the free
+  2-vCPU shape, where the 9.7 GB Inkling download and engine install dominate).
+  The VM is ephemeral, so every `up` re-downloads the weights — at the
+  ~229 MB/s measured here that is about two minutes for 27.7 GB, plus engine
+  install and load. Caching on Drive is slower than re-downloading: Drive reads
+  run far below CDN throughput.
+- **Decode is tens of tokens/second, not hundreds.** A Colab T4 is power-capped
+  at 70 W and runs near base clock, not boost. Budget accordingly.
+- **First-token latency is prompt-bound**, not model-bound. A coding agent that
+  ships thousands of tokens of tool schemas pays seconds of prefill before the
+  first token. Warm turns, which reuse the prefix, are far faster.
+
+## Requirements
+
+The full environment matrix — host, CLI, SSH key, account tier, per-model
+footprints, network and known limits — is in **[REQUIREMENTS.md](REQUIREMENTS.md)**.
+The model/GPU/cost matrix is in **[TIERS.md](TIERS.md)**.
+
+| | |
+|---|---|
+| Host | Linux, macOS, or WSL2; `python3` **3.9+** for `colabctl`, plus `ssh`, `ssh-keygen` |
+| Colab CLI | `colab` **0.8.1**, needs **Python 3.12+**, authenticated — [install separately](REQUIREMENTS.md#2-colab-cli) |
+| Installer | `uv` recommended (it fetches Python 3.12+); `pipx`/`pip` need a 3.12+ interpreter |
+| Account | Google account with Colab access; paid tier for the default profiles, free tier works |
+| SSH key | generated automatically at `~/.ssh/colabctl_ed25519` |
+
+### Colab CLI
+
+`colabctl` does not install the Colab CLI. The CLI needs **Python 3.12+** even
+though `colabctl` runs on 3.9+. `uv` is the simplest path because it fetches a
+compatible interpreter:
+
+```sh
+curl -LsSf https://astral.sh/uv/install.sh | sh   # install uv once
+uv tool install google-colab-cli
+colab version                        # 0.8.1 is the tested version
+colab usage                          # first run authenticates in a browser; prints balance/tier
+```
+
+With `pipx` (or `pip`), the interpreter must already be 3.12+:
+
+```sh
+pipx install --python 3.12 google-colab-cli
+```
+
+If `colab usage` opens a browser, finish the OAuth flow in a real terminal —
+`colabctl up` cannot authenticate for you. `colab update` can move you past the
+tested version; re-run `doctor` and `selftest` afterwards. Full host setup,
+including Debian/Ubuntu and macOS commands, is in
+[REQUIREMENTS.md §1.1](REQUIREMENTS.md#11-install-the-host-tools).
+
+## Quick start
+
+Run these from this `colab-controller/` directory.
+
+```sh
+test -f colab.env || cp colab.env.example colab.env
+chmod 600 colab.env
+$EDITOR colab.env            # optional: GPU (T4/L4), budget, a different tier
+
+./colabctl doctor            # preflight, zero cost
+./colabctl selftest          # offline tests, zero cost
+./colabctl up                # ~5 min paid (~0.2 CU) / ~8 min free; prints the endpoint
+./colabctl status
+```
+
+The defaults are valid for a paid T4 — you do **not** need to edit `POLY_MODEL`
+just to start. On a free tier, `TIER=auto` selects the `FREE_*` profile
+(Inkling) automatically. Read [TIERS.md](TIERS.md) before changing the model.
+
+Then prove the endpoint works before configuring a client:
+
+```sh
+set -a; . clients-out/openai-generic/env; set +a
+curl -s --max-time 15 "$OPENAI_BASE_URL/models" | head
+curl -s --max-time 120 "$OPENAI_BASE_URL/chat/completions" \
+  -H 'Content-Type: application/json' \
+  -d "{\"model\":\"$OPENAI_MODEL\",\"messages\":[{\"role\":\"user\",\"content\":\"Say ok\"}],\"max_tokens\":8}"
+```
+
+`curl` is only for this check — `colabctl` itself does not need it. Point any
+OpenAI-compatible client at the rendered URL. When you are done:
+
+```sh
+./colabctl down              # stops the session, verifies the meter, records cost
+```
+
+> **If anything goes wrong — a failed or interrupted `up`, a closed terminal, a
+> client that hangs — the VM may still be billing.** Run
+> `./colabctl down --all`, then confirm with `colab usage` (0 active
+> assignments) and `colab sessions` (no sessions listed).
+
+## Commands
+
+| | |
+|---|---|
+| `up` | provision → install → start → tunnel → supervise → render clients |
+| `down` | stop `COLAB_SESSION`, verify, record. `--all` stops every session |
+| `status` | session, health, VRAM, expert residency, supervisor |
+| `metrics` | `/metrics` summary plus a per-request prefill/decode table |
+| `cost` | current accrual + history; `--month`, `--session`, `--json` |
+| `clients` | re-render `clients/` into `clients-out/` |
+| `shell [cmd]` | `colab ssh`; closes the tunnel first, reopens it after. With `cmd`, runs one command |
+| `pull <remote> <local>` | copy a file out over the ssh channel, verify each line as JSON, reopen the tunnel. It targets `COLAB_SESSION`; it has **no `--session` flag** |
+| `logs` | tail bootstrap, server and engine logs |
+| `watch` | the supervisor: telemetry sampling, idle stop, hard-budget stop |
+| `watch pause [min]` | keep the idle and budget stops armed but ignore engine restarts (default 180 min) |
+| `watch stop` | stop the supervisor — **also disables the idle and budget stops** |
+| `models [family]` | tiers known to work per family |
+| `doctor` | preflight checks, including an `.env` syntax and typo diff |
+| `lint` | scan tracked files for secrets before publishing |
+| `selftest` | offline tests of the pure functions — run before you trust `up` |
+
+## Configuration
+
+`colab.env` overrides `colab.env.example`, which supplies **all defaults** — a
+missing key is never an error. The example is also the schema: `doctor` reports
+unknown keys and syntax errors, so a typo surfaces instead of silently defaulting.
+
+Five settings are traps; the example comments each one:
+
+| Key | Trap |
+|---|---|
+| `POLY_PORT` | **Never 8080.** Colab's own `node` process owns it and answers `/health` with 404, which looks like a dead engine. `colabctl` refuses 8080. Default `auto` probes 8081–8099 inside the VM. |
+| `POLY_KV` | The engine default is `int8`, not `q8_0`. Omitting it silently changes the cache format. |
+| `POLY_MODEL` | Must be valid **for** `POLY_FAMILY`. The installer accepts a union of tokens, so a mismatch only fails after the download starts. |
+| `OVERRIDE_SHA256` | An override with no resolvable checksum is **refused**, not silently accepted. |
+| `TUNNEL_PORT` | Fixed on purpose: rendered client configs point at it. If it is busy, `up` fails rather than moving it. |
+
+### SSH key
+
+`colabctl` generates a **dedicated** key at `~/.ssh/colabctl_ed25519` on first
+use (no passphrase, so it can run unattended) and never touches your personal
+keys. Set `TUNNEL_IDENTITY` to reuse an existing one, or `AUTO_KEYGEN=false` to
+refuse generation.
+
+### Free tier
+
+Qwen4-35B-A3B needs a ~20 GB RAM floor because of its 11.52 GiB PLE n-gram table;
+a free-tier T4 has 12 GB (≈12.7 GiB), so the default profile cannot fit.
+
+`TIER=auto` measures RAM after the VM is up and selects the `FREE_*` profile.
+The shipped fallback is **Inkling 2 Mini `UD-Q2_K_XL`** (9.7 GB, no PLE table).
+**Measured on a free-tier T4 (2026-12-14):** 100 % resident at 32 K,
+**24.6 tok/s** decode on a 27,688-token prompt, **427.9 tok/s** prefill, and
+**1.14 GiB `RssAnon`** — the free path works.
+
+Which model, quant and GPU to pick, with speed and cost for each, is in
+**[TIERS.md](TIERS.md)**.
+
+## What `up` does
+
+Failures read better when the step is numbered.
+
+```
+ 1  preflight: binaries, ports, key, ints, .env syntax     (zero cost)
+ 2  read balance, provision the VM
+ 3  measure RAM, choose profile, resolve POLY_PORT
+ 4  upload bootstrap.sh, patch_config.py, remote.env
+ 5  bootstrap: python3 shim, clone engine, setup.sh --no-start
+ 6  bootstrap: optional POLY_PREFETCH tiers
+ 7  bootstrap: optional override trunk, verified before it replaces anything
+ 8  bootstrap: patch context/kv/port and PROVE the port applied
+ 9  bootstrap: start the engine detached
+10  poll /health from inside the VM
+11  open the ssh tunnel and verify 200
+12  start the supervisor, render client configs
+```
+
+Everything after step 2 runs inside a guarded block: any failure prints that the
+VM is still billing and how to stop it (`CLEANUP_ON_FAILURE=true` instead tears
+it down automatically).
+
+## Client configs
+
+`up` renders `clients/` into `clients-out/` with the live endpoint baked in:
+
+```
+clients-out/
+├── opencode/config.jsonc      merge the block into "providers"
+├── pi/models.json             merge the provider into ~/.pi/agent/models.json
+├── dsh/cordis.patch.yml       merge into the profile's cordis.patch.yml
+├── openai-generic/env         source it for any OpenAI-compatible client
+├── litellm/config.yaml        litellm --config config.yaml
+├── continue/config.json       merge into "models"
+└── aider/env                  source before running aider
+```
+
+Adding a harness is dropping one file with `{{BASE_URL}}`, `{{MODEL}}`,
+`{{FAMILY}}`, `{{CONTEXT}}` — no code change. See `clients/README.md`.
+
+## Cost
+
+`down` records the measured balance delta into `ledger.jsonl` and renders
+`ledger.md` from it. **Each record carries the GPU**, so cost is attributable per
+card and the tariff is remembered instead of re-discovered:
+
+```sh
+colabctl cost            # current accrual, balance, month-to-date, per model, per GPU
+colabctl cost --rates    # median and observed range per GPU, plus tokens per CU
+colabctl cost --month 2026-12
+colabctl cost --json
+```
+
+**Tokens per CU is the metric that compares cards.** CU per hour is not: a card
+that is 3× faster at 6× the price is worse per token. Every session records
+`output_tokens`, `tokens_per_cu` and `cu_per_1m_output`, so the answer is
+recalled rather than re-derived. See `TIERS.md` §8.1.
+
+The balance delta is authoritative. The CLI's `Usage rate` matched the later
+sessions (2.12–2.15 CU/hr effective against 2.17 advertised); the earlier
+1.41 CU / 49 min reading (1.72 CU/hr) was a settlement artifact, not a real
+discount. Always budget from the balance delta.
+
+`down` stops only `COLAB_SESSION`. If other sessions exist it warns and tells you
+to run `colabctl down --all`; the last line of a clean teardown is
+**`STOP CONFIRMED: 0 active assignments, no sessions listed`**.
+
+> **Harness caveat (2.1.0):** `colab sessions` prints `[name] …`, but
+> `session_names()` currently drops first tokens beginning with `[`. `down` can
+> therefore say “no live session to stop” and still print `STOP CONFIRMED` while
+> a session exists. Verify teardown with the raw commands: `colab usage` must
+> show 0 active assignments **and** `colab sessions` must report no sessions.
+
+**The budget is enforced, not advisory.** `CU_BUDGET_SOFT` / `CU_BUDGET_HARD` in
+`colab.env`: `up` refuses to start when the hard figure is already spent, and the
+supervisor stops a running session the moment it is crossed. `doctor` and `cost`
+both print the standing, so an unattended session cannot quietly overspend.
+
+**A session also has a wall cap** — `MAX_SESSION_MIN`, default 180. The supervisor
+stops it even if requests keep arriving, so a hung client or a stalled sweep cannot
+bill indefinitely. Per-test timeouts belong in the sweep itself.
+
+## Troubleshooting
+
+Every row is a failure that has actually happened.
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| `/health` returns **404** | Colab's `node` owns 8080 and 404s | `POLY_PORT=auto`, or any port but 8080 |
+| installer asks for Python 3.10+ *after installing it* | Colab's `python3` is 3.13 with no `ensurepip`; the apt fallback installs venv for 3.12 and `$PY` never changes | the shim in `bootstrap.sh` finds a capable interpreter by capability, not name |
+| `colab ssh` fails with **HTTP 429** | one ssh channel per runtime; the tunnel holds it | `colabctl shell` / `logs` close the tunnel first |
+| first token takes 20 s+ for a one-word question | the prompt is thousands of tokens of tool schemas | check `reused` in `colabctl metrics`; trim tools |
+| VRAM close to the total | KV growth at long context | lower `POLY_CONTEXT`, or `POLY_KV=q4_0` |
+| client cannot connect | tunnel down, or session gone | `colabctl status`, then `up` |
+| balance still dropping after `down` | a session lingered, or `down` only stopped the named one | read `down`'s output: it distinguishes 0 / sessions-still-listed / could-not-verify. Then `colabctl down --all` |
+| `pull` left an extra session running | `colabctl pull` uses `COLAB_SESSION`, and `colab ssh -s NAME` **auto-creates** the session if that name is absent | stop it with `colab stop -s <name>`; keep `COLAB_SESSION` equal to the live session, and check `colab sessions` after a pull |
+| `patch_config` refuses to start | the run script's port format is not one it can rewrite | it prints the offending line; fix the template |
+
+## File map
+
+```
+colabctl               entry point (Python, stdlib only)
+colab.env              your settings, chmod 600        not shared
+colab.env.example      defaults + schema                safe to share
+REQUIREMENTS.md        host, CLI, account tiers
+TIERS.md               model / GPU / speed / cost matrix
+clients/               client config templates
+clients-out/           rendered configs                 generated
+remote/bootstrap.sh    runs on the VM (shell)
+remote/patch_config.py runs on the VM (JSON edits)
+state/                 session id, ports, pids, pause    generated
+telemetry/             one .jsonl per session           generated
+ledger.jsonl           machine-readable history         generated
+ledger.md              rendered view                    generated
+```
+
+Everything marked *generated* is gitignored; delete it freely.
+
+This repository contains the `colabctl` harness. Historical sweep helpers,
+reports and the optional NetBird note live in the surrounding workspace and
+are not required to run or develop `colabctl`.
+
+## Access
+
+The tunnel is a local port forward over `colab ssh --proxy-mode`:
+
+```
+127.0.0.1:18081  ──ssh -N──►  VM 127.0.0.1:<POLY_PORT>  ──►  strata-poly
+```
+
+The local port is deliberately fixed so client configs never need editing.
+Nothing is exposed publicly. Only one `colab ssh` channel can be open at a time,
+which is why `shell`, `logs` and `down` close the tunnel first.
+
+## Publishing
+
+`./colabctl lint` scans **git-tracked** files (falling back to a walk outside a
+repo) for tokens, UUID-shaped setup keys, RFC1918 and CGNAT addresses,
+`/home/` and `/Users/` paths, and compute-unit balances. Site-specific
+exceptions go in `lint.allow`, which is gitignored so personal strings never
+ship.
+
+```sh
+printf './colabctl lint || exit 1\n' > .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit
+```
+
+## Licence
+
+MIT — see `LICENSE`. PolyStrata is a separate work under its own licence and is
+cloned at runtime, not vendored.

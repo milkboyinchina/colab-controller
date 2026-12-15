@@ -1,0 +1,18 @@
+{
+  // Continue.dev. Merge into ~/.continue/config.json under "models".
+  // Rendered by `colabctl clients`.
+  "models": [
+    {
+      "title": "{{FAMILY}} / {{MODEL}} (Colab T4)",
+      "provider": "openai",
+      "model": "{{MODEL}}",
+      "apiBase": "{{BASE_URL}}",
+      "apiKey": "{{API_KEY}}",
+      "contextLength": {{CONTEXT}},
+      "completionOptions": {
+        "temperature": 0.7,
+        "maxTokens": 4096
+      }
+    }
+  ]
+}
