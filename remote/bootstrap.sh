@@ -46,11 +46,26 @@ if [ -z "$POLY_PY" ]; then
   done
 fi
 [ -n "$POLY_PY" ] || { log "FATAL: no python with venv+ensurepip"; exit 1; }
-log "python: $POLY_PY"
+POLY_PY_PATH="$(command -v "$POLY_PY")"
+log "python: $POLY_PY ($POLY_PY_PATH)"
 
 mkdir -p /content/pybin
-ln -sf "$(command -v "$POLY_PY")" /content/pybin/python3
-python3 -c 'import venv, ensurepip' || { log "FATAL: shim does not satisfy setup.sh"; exit 1; }
+# Use an exec wrapper rather than a symlink: a symlink outside the target's
+# prefix can make Python resolve sys.prefix from /content/pybin and lose
+# ensurepip. The wrapper also avoids a stale cached `python3` (Colab's 3.13
+# without ensurepip) surviving the PATH shim change.
+rm -f /content/pybin/python3
+printf '#!/bin/sh\nexec "%s" "$@"\n' "$POLY_PY_PATH" > /content/pybin/python3
+chmod 0755 /content/pybin/python3
+hash -r 2>/dev/null || true
+/content/pybin/python3 -c 'import venv, ensurepip' || {
+  log "FATAL: shim does not satisfy setup.sh (python3 -> $POLY_PY_PATH)"
+  exit 1
+}
+[ "$(command -v python3)" = "/content/pybin/python3" ] || {
+  log "FATAL: python3 does not resolve to /content/pybin/python3 ($(command -v python3 || true))"
+  exit 1
+}
 
 # ── 2. the engine source ───────────────────────────────────────────────────
 if [ ! -d "$COLAB_PROJECT/.git" ]; then
