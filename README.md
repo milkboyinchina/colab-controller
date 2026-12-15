@@ -205,6 +205,7 @@ OpenAI-compatible client at the rendered URL. When you are done:
 
 | | |
 |---|---|
+| `app` | interactive terminal UI (`tui.py`, TTY only): status card, Start/Stop, Cost/time-left, auth command + Retry + foreground fallback, endpoint copy (opt-in OSC 52), minimal streaming chat; non-TTY prints CLI fallback; never holds the lifecycle lock |
 | `up` | provision → install → start → tunnel → supervise → render clients; thin client of the detached worker; paid start needs interactive confirmation or `--yes`; `--json-events` emits JSONL journal events |
 | `start` | alias for `up` (same options and safety checks) |
 | `down` | stop `COLAB_SESSION`, verify, record; thin client of the detached worker; `--all` forces stop-all when assignment lag remains; `--json` emits the versioned teardown result |
@@ -389,6 +390,74 @@ and records `TEARDOWN_UNVERIFIED` with preserved state if verification fails.
   keeps `records`/`current` and adds `schema_version`, budget, accrued/
   estimated CU, soft/hard totals, effective caps and next action. JSON/events
   never contain secrets, prompts or model output.
+
+## Terminal UI (`colabctl app`)
+
+On a prepared, authenticated machine with an interactive TTY:
+
+```sh
+./colabctl setup        # once: config, prerequisites, sign-in guidance
+./colabctl app          # terminal UI (non-TTY prints CLI fallback commands)
+```
+
+The TUI is stdlib-only (`tui.py`, no HTTP server/listening socket, no browser
+or external assets). It owns terminal rendering/input on one nonblocking UI
+thread; status/config/auth/cost subprocesses, lifecycle thin clients and chat
+streaming run in workers with bounded queues, so a hung stream cannot block
+Stop, quit confirmation or resize. `TERM=dumb` uses the plain line-menu
+fallback with `select`/timeout polling (never blocking `input()`).
+
+Screens/actions:
+
+- **Status card:** durable state/reason, session/tunnel/engine, model/profile,
+  plan, cost meter, time-left with honest `unknown` when deadlines are
+  missing/stale, and the persisted deadline semantics from Phase 2.
+- **Start:** disabled until auth verifies; requires an explicit TUI confirmation
+  (default No). Only after confirmation does the paid path pass `--yes` to
+  `colabctl start --json-events`; Free starts omit `--yes`. Start is disabled
+  while starting and progress streams from operation events/journal. Stop is a
+  global action (`3` on menus or `Ctrl-X` on every screen, including during
+  Start, Chat, auth guidance and error notices) using `colabctl stop --json`.
+- **Stop truth:** the UI says billing stopped only after a verified teardown
+  (`verified: true`, `code: OK`). `TEARDOWN_UNVERIFIED` is shown as “billing may
+  still be active” with `colabctl down --all` guidance.
+- **Auth:** shows the exact separate-terminal command (`colab usage`), a
+  **Retry** action that only re-runs the read-only `colabctl auth --json` probe,
+  and an explicit **Foreground verify auth** action (`colabctl auth --verify`)
+  when the probe keeps returning `AUTH_UNKNOWN`. The TUI never starts OAuth or
+  a browser flow, and Start stays blocked until verified.
+- **Endpoint/copy:** a validated literal loopback endpoint
+  (`http://127.0.0.1:<TUNNEL_PORT>/v1`) is shown as selectable text with
+  manual-selection instructions. The explicit copy action emits OSC 52 only
+  when `COLABCTL_OSC52=1`/true and `TERM` is known (not `dumb`/empty), and only
+  ever copies that validated endpoint—never model/log/status text.
+- **Chat:** direct loopback streaming (`127.0.0.1:<TUNNEL_PORT>/v1/chat/completions`)
+  with proxies ignored, redirects rejected, no credentials, bounded request
+  input/history, bounded sanitized scrollback, cancellation-aware timeouts,
+  partial-chunk/disconnect handling, first-token time and decode speed. Leaving
+  chat or pressing Esc cancels the active response and closes the upstream
+  connection.
+- **Sanitization:** model output, status/errors and journal fields are stripped
+  of 7/8-bit ANSI/OSC/DCS/APC/PM/SOS sequences (including unterminated ones),
+  C0/C1 controls, CR rewrites, invalid UTF-8 and Unicode bidi/format controls
+  before rendering. Only trusted UI code emits screen/OSC 52 controls.
+
+Lifetime and recovery:
+
+- The TUI uses fixed-argv thin CLI clients (`config/auth/status/cost --json`,
+  `start --json-events [--yes]`, `stop --json`) and reads the lifecycle journal
+  read-only for reconnect/replay; it never acquires `state/colabctl.lock` or
+  writes the request queue. Its own lock is `state/app-instance.lock`.
+- A persistent on-screen warning states that closing the terminal or quitting
+  does not stop the Colab session/billing. Deliberate quit (`q` or Ctrl-C)
+  asks for confirmation: **keep running and exit** is the default; **Stop**
+  runs verified teardown before exit. `SIGHUP`/`SIGTERM`/EOF exit the UI only
+  and print the billing warning; the detached worker/watchdog/supervisor remain
+  responsible and the next launch reconnects the journal/reconciles.
+- Honest limit: no host-side component can guarantee immediate cleanup after
+  host power loss or SIGKILL of every local component (worker + watchdog +
+  supervisor). The journal records active state and the next launch reconciles;
+  never assume billing stopped without a verified teardown result.
 
 ## Client configs
 

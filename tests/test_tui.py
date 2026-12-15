@@ -1,0 +1,1341 @@
+#!/usr/bin/env python3
+"""Offline Phase 3 tests: TUI sanitizer, terminal, auth, lifecycle, chat, safety.
+
+No live Colab CLI, OAuth, network or GPU call is made. Chat tests use an
+in-process loopback server and lifecycle tests use scripted/fake doubles.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ast
+import base64
+import builtins
+import contextlib
+import fcntl
+import io
+import json
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+REPO = Path(__file__).resolve().parents[1]
+TESTS = Path(__file__).resolve().parent
+NON_LOOPBACK = "http://" + ".".join(["192", "168", "1", "5"]) + ":18081/v1"
+for _p in (str(REPO), str(TESTS)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import fakes  # noqa: E402
+import tui  # noqa: E402
+
+
+def wait_until(predicate, timeout=3.0, interval=0.01):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if predicate():
+            return True
+        time.sleep(interval)
+    return bool(predicate())
+
+
+def status_doc(state="READY", live=True, free=False, gpu="T4", **updates):
+    doc = {
+        "schema_version": 1,
+        "command": "status",
+        "state": state,
+        "reason": "SUPERVISED" if state == "READY" else state,
+        "operation_id": "op-status-0001",
+        "session": {"name": "qwen4-t4", "live": bool(live)},
+        "tunnel": {"up": bool(live), "pid": 4321 if live else None},
+        "engine": {"reachable": True, "state": "idle", "context": 65536,
+                   "requests": 2, "vram_used_mib": 100,
+                   "vram_total_mib": 200, "experts_resident": 1,
+                   "experts_total": 2, "gpu_temp_c": 50, "gpu_power_w": 55}
+        if live else None,
+        "supervisor": {"active": bool(live), "pid": 4321 if live else None},
+        "profile": {"family": "qwen4", "model": "UD-Q2_K_XL",
+                    "context": "65536", "tier": "pro"},
+        "plan": {"key": "free" if free else f"paid-{gpu.lower()}",
+                 "gpu": gpu, "free": bool(free),
+                 "metering": "none" if free else "compute_units"},
+        "assignments": 1 if live else 0,
+        "started_at": int(time.time()) - 100,
+        "last_activity_at": int(time.time()) - 20,
+        "idle_deadline": int(time.time()) + 1800,
+        "wall_deadline": int(time.time()) + 10800,
+        "estimate_source": "supervisor",
+        "time_left": {"seconds": 1800, "source": "idle_deadline",
+                      "deadline": int(time.time()) + 1800, "known": True},
+        "unknown_fields": [],
+        "errors": [],
+        "poll": {"coalesced": False, "source": "live"},
+    }
+    doc.update(updates)
+    return doc
+
+
+def config_doc(port=18081, tier="pro", gpu="T4", **settings):
+    base = {
+        "TUNNEL_PORT": port,
+        "TIER": tier,
+        "COLAB_GPU": gpu,
+        "POLY_FAMILY": "qwen4",
+        "POLY_MODEL": "UD-Q2_K_XL",
+        "COLAB_SESSION": "qwen4-t4",
+    }
+    base.update(settings)
+    return {"schema_version": 1, "command": "config",
+            "settings": base, "secret_fields": {}, "unknown_keys": []}
+
+
+def auth_doc(status="authenticated", code="AUTH_OK",
+             foreground=True, message="ok"):
+    return {
+        "schema_version": 1,
+        "status": status,
+        "code": code,
+        "authenticated": status == "authenticated",
+        "checked": True,
+        "message": message,
+        "auth_command": "colab usage",
+        "retry_command": "colabctl auth",
+        "foreground_verify_command": "colabctl auth --verify",
+        "foreground_verify_available": bool(foreground),
+        "probe": {"argv": ["colab", "usage"], "non_interactive": True},
+    }
+
+
+def cost_doc(free=False, spent=1.0, soft=5, hard=10):
+    return {
+        "schema_version": 1,
+        "command": "cost",
+        "records": [],
+        "budget": {"soft": soft, "hard": hard, "spent": spent,
+                   "remaining_soft": max(soft - spent, 0),
+                   "remaining_hard": max(hard - spent, 0),
+                   "state": "ok"},
+        "soft_total": soft,
+        "hard_total": hard,
+        "accrued_cu": spent,
+        "plan": {"key": "free" if free else "paid-t4",
+                 "free": bool(free),
+                 "metering": "none" if free else "compute_units"},
+        "next_action": {"code": "none", "text": "Within budget."},
+    }
+
+
+def done_event(seq, opid="op-start-0001", phase="completed", exit_code=0,
+               message="ready", terminal=True, data=None):
+    return {
+        "schema_version": 1,
+        "seq": seq,
+        "operation_id": opid,
+        "phase": phase,
+        "at": int(time.time()),
+        "terminal": bool(terminal),
+        "exit_code": exit_code if terminal else None,
+        "message": message,
+        "error": None,
+        "data": data or {},
+    }
+
+
+class TuiBase(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.state = self.root / "state"
+        self.terminal = fakes.FakeTerminal()
+        self.default_responses = {
+            ("config", "--json"): config_doc(),
+            ("auth", "--json"): auth_doc(),
+            ("status", "--json"): status_doc(),
+            ("cost", "--json"): cost_doc(),
+            ("stop", "--json"): {
+                "schema_version": 1, "command": "down",
+                "operation_id": "op-stop-0001", "stop_requested": True,
+                "assignment_count": 0, "remaining_sessions": [],
+                "verified": True, "error": None, "code": "OK",
+                "message": "STOP CONFIRMED: 0 active assignments, no sessions listed",
+                "error_info": None,
+            },
+        }
+        self.runner = fakes.ScriptedRunner(dict(self.default_responses))
+        self.app = self.make_app()
+
+    def tearDown(self):
+        try:
+            self.app._shutdown_workers()
+        except Exception:
+            pass
+        self._tmp.cleanup()
+
+    def make_app(self, *, runner=None, terminal=None, env=None, **kwargs):
+        terminal = terminal if terminal is not None else self.terminal
+        runner = runner if runner is not None else self.runner
+        env = env if env is not None else {
+            "TERM": "xterm-256color", "PATH": os.environ.get("PATH", "")}
+        kwargs.setdefault("auto_refresh", False)
+        kwargs.setdefault("poll_interval", 0.0)
+        kwargs.setdefault("install_signals", False)
+        return tui.TuiApp(root=self.root, state_dir=self.state,
+                          cli_path=REPO / "colabctl", env=env,
+                          terminal=terminal, runner=runner, **kwargs)
+
+    def refresh(self, app=None):
+        app = app or self.app
+        app.refresh_all()
+        self.assertTrue(app.pump_until(
+            lambda: app.auth_doc is not None and app.config_doc is not None
+            and app.status_doc is not None and app.cost_doc is not None,
+            timeout=2.0))
+
+
+class SanitizerAndTerminalTests(TuiBase):
+    def test_sanitizer_strips_control_sequences_and_bidi(self):
+        raw = (
+            b"safe\x1b[31mRED\x1b[0m "
+            b"\x1b]0;TITLE\x07 "
+            b"\x1b]52;c;BAD\x1b\\ "
+            b"\x1bPignored\x1b\\ "
+            b"\x1b_apc\x1b\\ "
+            b"\x9b31mC1CSI "
+            b"\x9d0;c1\x9c "
+            b"a\rb\x00\x07\x08\nline2"
+            b"\xff\xfe"
+            b"\xe2\x80\xae\xe2\x81\xa6\xe2\x80\x8f\xd8\x9c"
+            b"\xe2\x80\xa8next"
+        )
+        out = tui.sanitize_untrusted(raw)
+        for bad in ("\x1b", "\r", "\x00", "\x07", "\x08", "\x9b", "\x9d",
+                    "\u202e", "\u2066", "\u200f", "\u061c"):
+            self.assertNotIn(bad, out)
+        self.assertIn("safeRED", out)
+        self.assertIn("a\nb", out)
+        self.assertIn("line2", out)
+        self.assertIn("\ufffd", out)  # invalid UTF-8 replaced safely
+        self.assertIn("next", out)
+        self.assertNotIn("TITLE", out)
+        self.assertNotIn("BAD", out)
+        self.assertNotIn("ignored", out)
+
+    def test_sanitizer_unterminated_and_split_sequences(self):
+        self.assertEqual(
+            tui.sanitize_untrusted("keep\x1b]0;unterminated title"),
+            "keep")
+        self.assertEqual(tui.sanitize_untrusted("x\x1bPpayload"), "x")
+        self.assertEqual(tui.sanitize_untrusted("y\x1b_payload"), "y")
+        self.assertEqual(tui.sanitize_untrusted("z\x9dabc"), "z")
+        san = tui.TextSanitizer()
+        parts = [
+            san.feed("a\x1b"),
+            san.feed("[31mb\x1b]0;t"),
+            san.feed("\x07c\x1b]52;c;X\x1b"),
+            san.feed("\\d"),
+        ]
+        out = "".join(parts) + san.finish()
+        self.assertEqual(out, "abcd")
+        self.assertNotIn("\x1b", out)
+
+    def test_sanitizer_bounds_line_and_total_length(self):
+        out = tui.sanitize_untrusted("x" * 5000 + "\n" + "y" * 5000,
+                                     max_chars=120, max_line_chars=40)
+        self.assertLessEqual(len(out), 120)
+        for line in out.splitlines():
+            self.assertLessEqual(len(line), 40)
+        # A stream split inside an invalid UTF-8 sequence is safe.
+        san = tui.TextSanitizer()
+        self.assertIn("\ufffd", san.feed(b"ok\xff") + san.finish())
+
+    def test_endpoint_validation_and_osc52_rules(self):
+        good = "http://127.0.0.1:18081/v1"
+        self.assertEqual(tui.validate_loopback_endpoint(good), good)
+        self.assertEqual(tui.validate_loopback_endpoint(good, 18081), good)
+        for bad in (
+            "http://localhost:18081/v1",
+            "https://127.0.0.1:18081/v1",
+            "http://127.0.0.1:0/v1",
+            "http://127.0.0.1:70000/v1",
+            "http://127.0.0.1:18081/v1/evil",
+            "http://127.0.0.1:18081/",
+            "http://user@127.0.0.1:18081/v1",
+            NON_LOOPBACK,
+            "http://127.0.0.1:18081/v1\nX",
+            "",
+            None,
+        ):
+            self.assertIsNone(tui.validate_loopback_endpoint(bad), bad)
+        self.assertIsNone(tui.validate_loopback_endpoint(good, 18082))
+        self.assertIsNone(tui.osc52_sequence(good, {"TERM": "xterm"}))
+        self.assertIsNone(tui.osc52_sequence(
+            good, {"TERM": "dumb", "COLABCTL_OSC52": "1"}))
+        self.assertIsNone(tui.osc52_sequence(
+            good, {"TERM": "", "COLABCTL_OSC52": "1"}))
+        seq = tui.osc52_sequence(
+            good, {"TERM": "xterm-256color", "COLABCTL_OSC52": "1"})
+        self.assertIsNotNone(seq)
+        encoded = seq.split(";", 2)[2].rstrip("\x07")
+        self.assertEqual(base64.b64decode(encoded).decode(), good)
+        self.assertIsNone(tui.osc52_sequence(
+            NON_LOOPBACK, {"TERM": "xterm", "COLABCTL_OSC52": "1"}))
+
+    def test_fixed_argv_allowlist_and_no_listener_or_browser_imports(self):
+        for allowed in tui.CLI_ARGS_ALLOWLIST:
+            self.assertEqual(tui.validate_cli_args(allowed), allowed)
+        for bad in (
+            ("start", "--yes"),
+            ("start", "--json-events", "--yes;rm"),
+            ("status", "--json", "--evil"),
+            ("stop", "--all"),
+            ("shell", "id"),
+            ("auth", "--verify", "extra"),
+            ("config", "set", "TIER=free"),
+            "status --json",
+        ):
+            with self.assertRaises(ValueError):
+                tui.validate_cli_args(bad)
+        runner = tui.SubprocessRunner(REPO / "colabctl", env={})
+        argv = runner._argv(("status", "--json"))
+        self.assertEqual(argv[:2], [sys.executable, "-B"])
+        self.assertEqual(argv[2:], [str(REPO / "colabctl"), "status", "--json"])
+        with self.assertRaises(ValueError):
+            runner._argv(("status", "--json; touch /tmp/x"))
+        source = (REPO / "tui.py").read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        allowed_imports = {
+            "__future__", "base64", "codecs", "errno", "fcntl",
+            "http.client", "json", "os", "queue", "re", "select", "selectors",
+            "signal", "socket", "subprocess", "sys", "termios", "threading",
+            "time", "tty", "unicodedata", "collections", "pathlib",
+        }
+        imports = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    imports.add(alias.name)
+            elif isinstance(node, ast.ImportFrom):
+                imports.add(node.module or "")
+        self.assertTrue(imports.issubset(allowed_imports),
+                        f"unexpected imports: {imports - allowed_imports}")
+        self.assertNotIn("http.server", source)
+        self.assertNotIn("socketserver", source)
+        self.assertNotIn("webbrowser", source)
+        self.assertNotIn("urllib.request", source)
+        self.assertNotIn(".listen(", source)
+        self.assertNotIn("HTTPServer", source)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+                self.assertNotEqual(node.func.id, "input")
+                self.assertNotEqual(node.func.id, "eval")
+                self.assertNotEqual(node.func.id, "exec")
+
+    def test_non_tty_refusal_and_fallback(self):
+        env = dict(os.environ)
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        for argv in (
+            [sys.executable, "-B", str(REPO / "tui.py")],
+            [sys.executable, "-B", str(REPO / "colabctl"), "app"],
+        ):
+            proc = subprocess.run(argv, cwd=str(REPO), env=env,
+                                  stdin=subprocess.DEVNULL,
+                                  capture_output=True, text=True, timeout=15)
+            self.assertEqual(proc.returncode, 2, proc.stderr)
+            out = proc.stdout + proc.stderr
+            self.assertIn("interactive terminal", out)
+            self.assertIn("colabctl start", out)
+            self.assertIn("colabctl stop", out)
+            self.assertNotIn("\x1b[", out)
+        self.assertFalse((REPO / "__pycache__").exists())
+
+    def test_term_dumb_select_polling_never_blocks_input(self):
+        r_fd, w_fd = os.pipe()
+        try:
+            class PipeIn:
+                def isatty(self):
+                    return True
+
+                def fileno(self):
+                    return r_fd
+
+            class PipeOut:
+                def isatty(self):
+                    return True
+
+                def write(self, text):
+                    return len(text)
+
+                def flush(self):
+                    pass
+
+            term = tui.Terminal(stdin=PipeIn(), stdout=PipeOut(),
+                                env={"TERM": "dumb"})
+            self.assertTrue(term.is_tty)
+            self.assertFalse(term.ansi)
+            self.assertEqual(term.read_chunk(0.01), "")
+            os.write(w_fd, b"1\n")
+            self.assertEqual(term.read_chunk(0.5), "1\n")
+        finally:
+            os.close(r_fd)
+            os.close(w_fd)
+        app = self.make_app(terminal=fakes.FakeTerminal(ansi=False))
+        with mock.patch.object(builtins, "input",
+                               side_effect=AssertionError("blocking input()")):
+            app.handle_input_chunk("q\n")
+            self.assertEqual(app.screen, "confirm_quit")
+            app.handle_input_chunk("k\n")
+            self.assertEqual(app.exit_reason, "quit_keep_running")
+            app2 = self.make_app(terminal=fakes.FakeTerminal(ansi=False))
+            app2.handle_input_chunk("1\n")
+            # Unauthenticated Start is blocked; input() was never called.
+            self.assertEqual(app2.screen, "home")
+            self.assertIn("Start disabled", app2.notice)
+
+    def test_one_instance_lock_is_separate_from_lifecycle_lock(self):
+        first = self.make_app()
+        second = self.make_app()
+        self.assertIsNotNone(first.acquire_app_lock())
+        try:
+            self.assertTrue((self.state / "app-instance.lock").exists())
+            self.assertFalse((self.state / "colabctl.lock").exists())
+            self.assertIsNone(second.acquire_app_lock())
+            code = second.run()
+            self.assertEqual(code, 1)
+            self.assertIn("Another", self.terminal.text())
+        finally:
+            first.release_app_lock()
+        self.assertIsNotNone(second.acquire_app_lock())
+        second.release_app_lock()
+
+    def test_resize_eof_and_small_terminal_fallback(self):
+        app = self.app
+        self.refresh(app)
+        term = app.terminal
+        term.set_size(20, 5)
+        text = app.render()
+        self.assertIn("too small", text)
+        term.set_size(100, 40)
+        text = app.render()
+        self.assertIn("Colab Controller", text)
+        self.assertIn(tui.BILLING_WARNING, text)
+        self.assertIn("Actions:", text)
+        # Resize signal marks dirty and renders normally.
+        app.handle_signal(signal.SIGWINCH)
+        self.assertTrue(app._resize_flag)
+        # EOF exits the UI only; it never requests Stop or claims billing stopped.
+        term.set_eof()
+        app.auto_refresh = False
+        app.poll_interval = 0.0
+        code = app.run()
+        self.assertEqual(app.exit_reason, "eof")
+        self.assertEqual(code, 0)
+        out = term.text()
+        self.assertIn(tui.BILLING_WARNING, out)
+        self.assertNotIn(("stop", "--json"), [c[1] for c in self.runner.calls])
+        self.assertNotIn("Billing stopped.", out)
+
+
+class AuthAndOsc52Tests(TuiBase):
+    def test_osc52_requires_explicit_action_and_opt_in_and_never_auto_emits(self):
+        app = self.app
+        self.refresh(app)
+        lines = app.render_lines()
+        rendered = app.render()
+        self.assertTrue(any(tui.ENDPOINT_SELECT_HINT[:30] in ln for ln in lines))
+        self.assertIn("http://127.0.0.1:18081/v1", rendered)
+        self.assertNotIn("\x1b]52", self.terminal.text())
+        app.copy_endpoint()
+        self.assertIn("opt-in", app.notice)
+        self.assertNotIn("\x1b]52", self.terminal.text())
+
+        # Untrusted endpoint-ish/control text in status/profile is sanitized.
+        app.status_doc = status_doc(profile={
+            "family": "qwen4\x1b]52;c;BAD\x07",
+            "model": "UD-Q2_K_XL\r\u202e",
+            "context": "65536"})
+        app.render()
+        self.assertNotIn("\x1b]52", self.terminal.text())
+        self.assertNotIn("\u202e", self.terminal.text())
+
+        env = dict(app.env)
+        env["COLABCTL_OSC52"] = "1"
+        env["TERM"] = "xterm-256color"
+        opt_in = self.make_app(env=env)
+        self.refresh(opt_in)
+        opt_in.render()
+        self.assertNotIn("\x1b]52", self.terminal.text())
+        opt_in.copy_endpoint()
+        written = self.terminal.text()
+        self.assertIn("\x1b]52;c;", written)
+        seq = [part for part in self.terminal.output if "\x1b]52" in part][-1]
+        encoded = seq.split(";", 2)[2].rstrip("\x07")
+        self.assertEqual(base64.b64decode(encoded).decode(),
+                         "http://127.0.0.1:18081/v1")
+        self.assertNotIn("qwen4", base64.b64decode(encoded).decode())
+
+    def test_auth_gating_retry_and_foreground_fallback_never_provision(self):
+        calls = {"auth": 0}
+
+        def auth_sequence(args, timeout, cancel_event):
+            calls["auth"] += 1
+            if calls["auth"] == 1:
+                return auth_doc("AUTH_UNKNOWN", "AUTH_UNKNOWN",
+                                message="probe could not verify")
+            if calls["auth"] == 2:
+                return auth_doc("AUTH_UNKNOWN", "AUTH_UNKNOWN",
+                                message="still unknown after retry")
+            return auth_doc("authenticated", "AUTH_OK", message="verified")
+
+        runner = fakes.ScriptedRunner(
+            dict(self.default_responses), foreground=0)
+        runner.responses[("auth", "--json")] = auth_sequence
+        app = self.make_app(runner=runner)
+        self.refresh(app)
+        self.assertEqual(app.auth_doc["status"], "AUTH_UNKNOWN")
+        self.assertIn("colab usage", app.render())
+        self.assertIn("Retry auth", app.render())
+        app.request_start()
+        self.assertEqual(app.screen, "home")
+        self.assertIn("Start disabled", app.notice)
+        self.assertEqual([c for c in runner.calls if c[1][0] == "start"], [])
+
+        app.retry_auth()
+        self.assertTrue(app.pump_until(
+            lambda: calls["auth"] >= 2 and not app.tasks.get("auth", {}).get("running")))
+        self.assertEqual(app.auth_doc["status"], "AUTH_UNKNOWN")
+        self.assertIn("AUTH_UNKNOWN", app.render())
+        self.assertIn("Foreground verify auth", app.render())
+        self.assertEqual([c for c in runner.calls if c[1][0] == "start"], [])
+
+        app.foreground_verify()
+        self.assertEqual(runner.foreground_calls, [("auth", "--verify")])
+        self.assertGreaterEqual(app.terminal.leaves, 1)
+        self.assertGreaterEqual(app.terminal.enters, 1)
+        self.assertTrue(app.pump_until(
+            lambda: app.auth_doc is not None and
+            app.auth_doc.get("status") == "authenticated"))
+        self.assertEqual([c for c in runner.calls if c[1][0] == "start"], [])
+        # Auth probe calls are fixed to `auth --json`; no OAuth/browser flags.
+        self.assertTrue(all(c[1] in (("auth", "--json"), ("auth", "--verify"))
+                            for c in runner.calls if c[1][0] == "auth"))
+        app.request_start()
+        self.assertEqual(app.screen, "confirm_start")
+        app.cancel_confirm_start()
+        self.assertEqual([c for c in runner.calls if c[1][0] == "start"], [])
+
+    def test_unauthenticated_start_blocked_even_after_retry(self):
+        runner = fakes.ScriptedRunner(dict(self.default_responses))
+        runner.responses[("auth", "--json")] = auth_doc(
+            "unauthenticated", "NO_AUTH", message="sign in required")
+        app = self.make_app(runner=runner)
+        self.refresh(app)
+        app.retry_auth()
+        self.assertTrue(app.pump_until(
+            lambda: not app.tasks.get("auth", {}).get("running")))
+        app.handle_input_chunk("1")
+        self.assertEqual(app.screen, "home")
+        self.assertIn("Start disabled", app.notice)
+        self.assertFalse(app.start_in_progress)
+        self.assertEqual([c for c in runner.calls if c[1][0] == "start"], [])
+        # Foreground verification is not offered for plain unauthenticated.
+        app.foreground_verify()
+        self.assertEqual(runner.foreground_calls, [])
+
+
+class LifecycleTuiTests(TuiBase):
+    def test_paid_start_confirmation_passes_yes_and_progress_events(self):
+        stream = fakes.StreamScript(events=[
+            done_event(1, phase="started", message="start operation started",
+                       terminal=False),
+            done_event(2, phase="provisioning", message="fake provisioning",
+                       terminal=False),
+            done_event(3, phase="completed", message="ready", exit_code=0),
+        ])
+        runner = fakes.ScriptedRunner(dict(self.default_responses),
+                                      stream_script=stream)
+        app = self.make_app(runner=runner)
+        self.refresh(app)
+        app.request_start()
+        self.assertEqual(app.screen, "confirm_start")
+        text = app.render()
+        self.assertIn("Paid start", text)
+        self.assertIn("default No", text)
+        app.handle_input_chunk("\r")  # default No / cancel
+        self.assertEqual(app.screen, "home")
+        self.assertEqual([c for c in runner.calls if c[1][0] == "start"], [])
+
+        app.request_start()
+        app.handle_input_chunk("y")
+        self.assertTrue(app.pump_until(lambda: not app.start_in_progress))
+        starts = [c for c in runner.calls if c[1][0] == "start"]
+        self.assertEqual(starts, [("stream", ("start", "--json-events", "--yes"))])
+        self.assertIn("provisioning", "\n".join(app.operation_progress))
+        self.assertIn("Start completed", app.notice)
+        self.assertFalse(app.start_in_progress)
+
+    def test_free_start_does_not_pass_yes(self):
+        runner = fakes.ScriptedRunner(dict(self.default_responses))
+        runner.responses[("status", "--json")] = status_doc(free=True)
+        runner.responses[("cost", "--json")] = cost_doc(free=True)
+        runner.stream_script = fakes.StreamScript(events=[
+            done_event(1, phase="completed", exit_code=0, message="ready")])
+        app = self.make_app(runner=runner)
+        self.refresh(app)
+        self.assertIn("no CU metering", app.format_cost())
+        app.request_start()
+        self.assertIn("Free plan", app.render())
+        app.handle_input_chunk("y")
+        self.assertTrue(app.pump_until(lambda: not app.start_in_progress))
+        starts = [c for c in runner.calls if c[1][0] == "start"]
+        self.assertEqual(starts, [("stream", ("start", "--json-events"))])
+
+    def test_start_disabled_while_starting_and_global_stop_priority_hung_stream(self):
+        release = threading.Event()
+        stream = fakes.StreamScript(
+            events=[done_event(1, phase="started", terminal=False,
+                               message="start operation started")],
+            hang=True, release_event=release)
+        stop_release = threading.Event()
+        runner = fakes.ScriptedRunner(dict(self.default_responses),
+                                      stream_script=stream)
+        stop_doc = dict(self.default_responses[("stop", "--json")])
+        stop_doc.update({"__hang__": True, "release_event": stop_release})
+        runner.responses[("stop", "--json")] = stop_doc
+        app = self.make_app(runner=runner)
+        self.refresh(app)
+        app.request_start()
+        app.confirm_start_yes()
+        self.assertTrue(app.start_in_progress)
+        app.request_start()
+        self.assertIn("Start disabled", app.notice)
+        self.assertEqual(len([c for c in runner.calls if c[1][0] == "start"]), 1)
+
+        # Global Ctrl-X reaches Stop even while the Start stream is hung.
+        app.handle_input_chunk("\x18")
+        self.assertTrue(app.stop_in_progress)
+        self.assertIn("verifying teardown", app.notice.lower())
+        self.assertNotIn("Billing stopped", app.notice)
+        app.handle_input_chunk("\x18")  # duplicate Stop is idempotent
+        self.assertTrue(app.pump_until(
+            lambda: len([c for c in runner.calls if c[1][0] == "stop"]) == 1))
+        self.assertIn("duplicate", app.notice.lower())
+        # UI remains responsive (render/resize) while both workers are pending.
+        app.terminal.set_size(30, 8)
+        self.assertIn("too small", app.render())
+        app.terminal.set_size(100, 40)
+        self.assertIn("Colab Controller", app.render())
+        stop_release.set()
+        self.assertTrue(app.pump_until(lambda: not app.stop_in_progress))
+        self.assertTrue(app.stop_verified)
+        self.assertIn("STOP CONFIRMED", app.notice)
+        self.assertIn("Billing stopped.", app.notice)
+        # Start waiter still hung does not block Stop result or quit.
+        release.set()
+        self.assertTrue(app.pump_until(lambda: not app.start_in_progress))
+
+    def test_stop_unverified_never_claims_billing_stopped(self):
+        runner = fakes.ScriptedRunner(dict(self.default_responses))
+        runner.responses[("stop", "--json")] = {
+            "schema_version": 1, "command": "down",
+            "operation_id": "op-stop-0002", "stop_requested": True,
+            "assignment_count": 1, "remaining_sessions": ["qwen4-t4"],
+            "verified": False, "error": "1 active assignment(s) remain",
+            "code": "TEARDOWN_UNVERIFIED",
+            "message": "TEARDOWN_UNVERIFIED", "error_info": None,
+            "_exit_code": 1,
+        }
+        app = self.make_app(runner=runner)
+        self.refresh(app)
+        app.trigger_stop()
+        self.assertIn("verifying teardown", app.notice.lower())
+        self.assertTrue(app.pump_until(lambda: not app.stop_in_progress))
+        self.assertFalse(app.stop_verified)
+        self.assertIn("TEARDOWN_UNVERIFIED", app.notice)
+        self.assertIn("billing may still be active", app.notice.lower())
+        self.assertNotIn("Billing stopped", app.notice)
+        self.assertNotIn("STOP CONFIRMED", app.notice)
+        app.render()
+        self.assertIn("TEARDOWN_UNVERIFIED", app.terminal.text())
+        self.assertNotIn("Billing stopped.", app.terminal.text())
+
+    def test_stop_exception_is_unverified_and_stop_idempotent(self):
+        runner = fakes.ScriptedRunner(dict(self.default_responses))
+        runner.responses[("stop", "--json")] = tui.CommandError("network down")
+        app = self.make_app(runner=runner)
+        self.refresh(app)
+        app.trigger_stop()
+        self.assertTrue(app.pump_until(lambda: not app.stop_in_progress))
+        self.assertFalse(app.stop_verified)
+        self.assertIn("Stop failed", app.notice)
+        self.assertIn("Billing may still be active", app.notice)
+
+    def test_quit_confirmation_keep_running_default_and_explicit_stop(self):
+        app = self.app
+        self.refresh(app)
+        self.assertIn(tui.BILLING_WARNING, app.render())
+        app.handle_input_chunk("q")
+        self.assertEqual(app.screen, "confirm_quit")
+        text = app.render()
+        self.assertIn("Keep running and exit (default)", text)
+        self.assertIn("Stop session, verify teardown", text)
+        app.handle_input_chunk("c")
+        self.assertEqual(app.screen, "home")
+        app.handle_input_chunk("q")
+        app.handle_input_chunk("\r")  # default keep running
+        self.assertEqual(app.exit_reason, "quit_keep_running")
+        self.assertEqual([c for c in self.runner.calls if c[1][0] == "stop"], [])
+
+        explicit = self.make_app()
+        self.refresh(explicit)
+        explicit.handle_input_chunk("q")
+        explicit.handle_input_chunk("s")
+        self.assertTrue(explicit.stop_in_progress)
+        self.assertTrue(explicit.pump_until(lambda: not explicit._running))
+        self.assertEqual(explicit.exit_reason, "stopped_verified")
+        self.assertIn("Verified teardown complete", explicit.exit_message())
+        self.assertEqual(
+            len([c for c in self.runner.calls if c[1][0] == "stop"]), 1)
+
+    def test_signal_exit_policy_never_stops_worker(self):
+        app = self.app
+        self.refresh(app)
+        app.handle_signal(signal.SIGHUP)
+        self.assertEqual(app._exit_signal, signal.SIGHUP)
+        self.assertIsNone(app.exit_reason)  # loop exits and reports warning
+        app._exit_signal = None
+        app.handle_signal(signal.SIGINT)
+        self.assertTrue(app._quit_confirm_requested)
+        self.assertEqual([c for c in self.runner.calls if c[1][0] == "stop"], [])
+        # Actual loop exits on EOF without invoking Stop.
+        term = fakes.FakeTerminal()
+        runner = fakes.ScriptedRunner(dict(self.default_responses))
+        app2 = self.make_app(runner=runner, terminal=term)
+        term.set_eof()
+        code = app2.run()
+        self.assertEqual(code, 0)
+        self.assertEqual(app2.exit_reason, "eof")
+        self.assertIn(tui.BILLING_WARNING, term.text())
+        self.assertNotIn("Billing stopped.", term.text())
+        self.assertEqual([c for c in runner.calls if c[1][0] == "stop"], [])
+
+
+class ChatTests(TuiBase):
+    def _chat_app(self, server, env=None, profile_model="UD-Q2_K_XL"):
+        status = status_doc()
+        status["profile"] = {"family": "qwen4", "model": profile_model,
+                             "context": "65536", "tier": "pro"}
+        runner = fakes.ScriptedRunner(dict(self.default_responses))
+        runner.responses[("status", "--json")] = status
+        runner.responses[("config", "--json")] = config_doc(port=server.port)
+        app = self.make_app(runner=runner, env=env)
+        self.refresh(app)
+        return app
+
+    def test_chat_stream_timing_proxy_ignored_no_credentials_and_bounds(self):
+        server = fakes.FakeChatServer(mode="ok", chunks=["hello ", "world"])
+        try:
+            env = {"TERM": "xterm-256color",
+                   "HTTP_PROXY": "http://127.0.0.1:1",
+                   "HTTPS_PROXY": "http://127.0.0.1:1",
+                   "ALL_PROXY": "http://127.0.0.1:1",
+                   "PATH": os.environ.get("PATH", "")}
+            app = self._chat_app(server, env=env)
+            app.open_chat()
+            self.assertEqual(app.screen, "chat")
+            self.assertIn("Chat input", app.render())
+            app.submit_chat("hi there")
+            self.assertTrue(app.pump_until(lambda: not app.chat_in_progress))
+            self.assertIn("hello world", "".join(app.chat_scrollback))
+            self.assertIn("first token", app.chat_stats)
+            self.assertIn("decode", app.chat_stats)
+            self.assertIn("tok/s", app.chat_stats)
+            self.assertIn("2 tokens", app.chat_stats)
+            req = server.requests[0]
+            self.assertEqual(req["line"], "POST /v1/chat/completions HTTP/1.1")
+            self.assertNotIn("authorization", req["headers"])
+            self.assertNotIn("cookie", req["headers"])
+            body = json.loads(req["body"].decode("utf-8"))
+            self.assertTrue(body["stream"])
+            self.assertEqual(body["model"], "UD-Q2_K_XL")
+            self.assertEqual(body["messages"][-1]["content"], "hi there")
+            self.assertNotIn("proxy", req["headers"])
+            self.assertLess(len(req["body"]), tui.MAX_CHAT_REQUEST_BYTES)
+            self.assertEqual([c for c in app.runner.calls if c[1][0] == "start"], [])
+        finally:
+            server.stop()
+
+    def test_chat_control_sequence_payload_sanitized(self):
+        server = fakes.FakeChatServer(
+            mode="ok", chunks=["\x1b[31mred\x1b]52;c;BAD\x07\rnext\u202e"])
+        try:
+            app = self._chat_app(server)
+            app.open_chat()
+            app.submit_chat("payload")
+            self.assertTrue(app.pump_until(lambda: not app.chat_in_progress))
+            text = app.render()
+            self.assertIn("red", text)
+            self.assertIn("next", text)
+            self.assertNotIn("\x1b]52", text)
+            self.assertNotIn("\x1b[31m", text)
+            self.assertNotIn("\u202e", text)
+            self.assertNotIn("\r", "".join(app.chat_scrollback))
+        finally:
+            server.stop()
+
+    def test_chat_redirect_and_engine_500_rejected(self):
+        for mode, needle in (("redirect", "redirect rejected"),
+                             ("engine500", "HTTP 500")):
+            server = fakes.FakeChatServer(mode=mode)
+            try:
+                app = self._chat_app(server)
+                app.open_chat()
+                app.submit_chat("hi")
+                self.assertTrue(app.pump_until(lambda: not app.chat_in_progress))
+                self.assertIn(needle, app.notice)
+                self.assertEqual(server.connection_count, 1)
+            finally:
+                server.stop()
+
+    def test_chat_malformed_oversized_split_and_disconnect(self):
+        server = fakes.FakeChatServer(mode="malformed")
+        try:
+            app = self._chat_app(server)
+            app.open_chat()
+            app.submit_chat("hi")
+            self.assertTrue(app.pump_until(lambda: not app.chat_in_progress))
+            self.assertIn("valid after malformed", "".join(app.chat_scrollback))
+            self.assertIn("malformed SSE chunk", "".join(app.chat_scrollback))
+        finally:
+            server.stop()
+
+        server = fakes.FakeChatServer(mode="oversized")
+        try:
+            app = self._chat_app(server)
+            app.open_chat()
+            app.submit_chat("hi")
+            self.assertTrue(app.pump_until(lambda: not app.chat_in_progress))
+            self.assertIn("after", "".join(app.chat_scrollback))
+            self.assertIn("oversized", "".join(app.chat_scrollback))
+            self.assertLess(sum(len(x) for x in app.chat_scrollback),
+                            tui.MAX_SCROLLBACK_CHARS + 2000)
+        finally:
+            server.stop()
+
+        server = fakes.FakeChatServer(mode="chunk_split", delay=0.02)
+        try:
+            app = self._chat_app(server)
+            app.open_chat()
+            app.submit_chat("hi")
+            self.assertTrue(app.pump_until(lambda: not app.chat_in_progress))
+            self.assertIn("split stream", "".join(app.chat_scrollback))
+        finally:
+            server.stop()
+
+        server = fakes.FakeChatServer(mode="disconnect", chunks=["partial"])
+        try:
+            app = self._chat_app(server)
+            app.open_chat()
+            app.submit_chat("hi")
+            self.assertTrue(app.pump_until(lambda: not app.chat_in_progress))
+            text = "".join(app.chat_scrollback)
+            self.assertIn("partial", text)
+            self.assertIn("upstream disconnected", text)
+        finally:
+            server.stop()
+
+    def test_hung_chat_cancel_closes_upstream_and_does_not_block_stop_or_resize(self):
+        server = fakes.FakeChatServer(mode="hang", chunks=["partial"])
+        try:
+            app = self._chat_app(server)
+            app.open_chat()
+            app.submit_chat("hang please")
+            self.assertTrue(wait_until(lambda: server.connection_count >= 1, 2.0))
+            self.assertTrue(app.chat_in_progress)
+            # Resize/render remains responsive while chat stream hangs.
+            app.terminal.set_size(20, 5)
+            self.assertIn("too small", app.render())
+            app.terminal.set_size(100, 40)
+            self.assertIn("Colab Controller", app.render())
+            app.handle_input_chunk("\x18")  # global Stop during chat
+            self.assertTrue(app.stop_in_progress)
+            self.assertTrue(server.client_closed.wait(timeout=2.0))
+            self.assertTrue(app.pump_until(lambda: not app.stop_in_progress))
+            self.assertTrue(app.stop_verified)
+            self.assertTrue(app.pump_until(lambda: not app.chat_in_progress))
+        finally:
+            server.stop()
+
+    def test_chat_cancel_on_escape_and_input_request_scrollback_bounds(self):
+        server = fakes.FakeChatServer(mode="hang", chunks=["partial"])
+        try:
+            app = self._chat_app(server)
+            app.open_chat()
+            # Input length is bounded while editing.
+            app.handle_input_chunk("x" * (tui.MAX_INPUT_CHARS + 500))
+            self.assertEqual(len(app.input_buffer), tui.MAX_INPUT_CHARS)
+            app.input_buffer = ""
+            app.submit_chat("hi")
+            self.assertTrue(wait_until(lambda: server.connection_count >= 1, 2.0))
+            app.handle_input_chunk("\x1b")  # Esc cancels active stream
+            self.assertTrue(server.client_closed.wait(timeout=2.0))
+            self.assertTrue(app.pump_until(lambda: not app.chat_in_progress))
+            app.handle_input_chunk("\x1b")  # Esc again leaves chat
+            self.assertEqual(app.screen, "home")
+            # Scrollback line and char bounds.
+            for i in range(1000):
+                app.append_chat("line-%d" % i)
+            self.assertLessEqual(len(app.chat_scrollback),
+                                 tui.MAX_SCROLLBACK_LINES)
+            self.assertLessEqual(app.chat_scrollback_chars,
+                                 tui.MAX_SCROLLBACK_CHARS)
+            # Request limits: overlong input is truncated per line, and an
+            # overlong multi-message history is rejected.
+            body = tui.build_chat_request(
+                "m", [{"role": "user", "content": "x" * (tui.MAX_INPUT_CHARS + 1)}])
+            sent = json.loads(body)["messages"][0]["content"]
+            self.assertEqual(len(sent), tui.MAX_INPUT_CHARS)
+            with self.assertRaises(tui.ChatError):
+                tui.build_chat_request("m", [
+                    {"role": "user", "content": "x" * tui.MAX_INPUT_CHARS}
+                    for _ in range(8)
+                ])
+            with self.assertRaises(tui.ChatError):
+                tui.ChatClient(NON_LOOPBACK)
+            q = tui.EventQueue(2)
+            for i in range(100):
+                q.put({"type": "chat_chunk", "text": str(i)})
+            self.assertLessEqual(q.qsize(), 2)
+        finally:
+            server.stop()
+
+    def test_chat_open_requires_ready_live_session(self):
+        app = self.app
+        self.refresh(app)
+        app.status_doc = status_doc(state="STOPPED", live=False)
+        app.open_chat()
+        self.assertEqual(app.screen, "home")
+        self.assertIn("Chat unavailable", app.notice)
+        app.status_doc = status_doc(state="STARTING", live=False)
+        app.open_chat()
+        self.assertEqual(app.screen, "home")
+
+
+class JournalAndIntegrationTests(TuiBase):
+    def _write_journal(self, records, malformed_tail=True):
+        ldir = self.state / "lifecycle"
+        ldir.mkdir(parents=True, exist_ok=True)
+        path = ldir / "journal.jsonl"
+        with path.open("a", encoding="utf-8") as handle:
+            for rec in records:
+                handle.write(json.dumps(rec) + "\n")
+            if malformed_tail:
+                handle.write("{truncated-json\n")
+                handle.write("x" * 70000 + "\n")
+        os.chmod(path, 0o600)
+        return path
+
+    def test_journal_reconnect_replay_malformed_tail_and_read_only(self):
+        self._write_journal([
+            done_event(1, "op-old-0001", "started", terminal=False,
+                       message="old start started"),
+            done_event(2, "op-old-0001", "provisioning", terminal=False,
+                       message="old provisioning"),
+            done_event(3, "op-old-0001", "completed", exit_code=0,
+                       terminal=True, message="old ready"),
+        ])
+        ldir = self.state / "lifecycle"
+        before = sorted(p.name for p in ldir.iterdir())
+        app = self.make_app()
+        app.load_resume_journal()
+        self.assertEqual(app.resume_seq, 3)
+        self.assertEqual(app.journal_seq, 3)
+        self.assertEqual(app.active_operation_id, "op-old-0001")
+        self.assertIn("completed: old ready", app.operation_progress)
+        self.assertIn("old ready", app.render())
+        # TUI never writes request/cancel queue or journal.
+        after = sorted(p.name for p in ldir.iterdir())
+        self.assertEqual(before, after)
+        self.assertFalse((ldir / "requests").exists())
+        self.assertFalse((ldir / "cancels").exists())
+        # New events after reconnect sequence are picked up read-only.
+        with (ldir / "journal.jsonl").open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(done_event(
+                4, "op-new-0002", "provisioning", terminal=False,
+                message="new progress")) + "\n")
+        self.assertTrue(app.poll_journal())
+        self.assertEqual(app.journal_seq, 4)
+        self.assertIn("provisioning: new progress", app.operation_progress)
+        self.assertEqual(sorted(p.name for p in ldir.iterdir()), before)
+
+    def test_tui_death_does_not_stop_worker_and_restart_reconnects(self):
+        # TUI app exits keep-running; no stop command was sent; next launch
+        # reconnects from the existing journal without interrupting worker.
+        self._write_journal([
+            done_event(1, "op-live-0001", "started", terminal=False,
+                       message="worker still active"),
+        ])
+        app = self.make_app()
+        self.refresh(app)
+        app.handle_input_chunk("q")
+        app.handle_input_chunk("\r")
+        self.assertEqual(app.exit_reason, "quit_keep_running")
+        self.assertEqual([c for c in self.runner.calls if c[1][0] == "stop"], [])
+        restarted = self.make_app()
+        restarted.load_resume_journal()
+        self.assertEqual(restarted.resume_seq, 1)
+        self.assertIn("worker still active", restarted.render())
+
+    def test_integration_start_chat_stop_with_zero_colab_cost(self):
+        server = fakes.FakeChatServer(mode="ok", chunks=["integrated ", "reply"])
+        try:
+            runner = fakes.ScriptedRunner(dict(self.default_responses))
+            runner.responses[("config", "--json")] = config_doc(port=server.port)
+            stream = fakes.StreamScript(events=[
+                done_event(1, phase="started", terminal=False,
+                           message="start operation started"),
+                done_event(2, phase="bootstrap", terminal=False,
+                           message="fake bootstrap"),
+                done_event(3, phase="completed", exit_code=0,
+                           message="ready: endpoint"),
+            ])
+            runner.stream_script = stream
+            app = self.make_app(runner=runner)
+            self.refresh(app)
+            app.request_start()
+            app.confirm_start_yes()
+            self.assertTrue(app.pump_until(lambda: not app.start_in_progress))
+            app.open_chat()
+            app.submit_chat("hello")
+            self.assertTrue(app.pump_until(lambda: not app.chat_in_progress))
+            self.assertIn("integrated reply", "".join(app.chat_scrollback))
+            app.trigger_stop()
+            self.assertTrue(app.pump_until(lambda: not app.stop_in_progress))
+            self.assertTrue(app.stop_verified)
+            kinds = [c[1][0] for c in runner.calls]
+            self.assertIn("start", kinds)
+            self.assertIn("stop", kinds)
+            self.assertNotIn("ssh", kinds)
+            # Only fixed allowlisted thin-client argv was used.
+            for _kind, args in runner.calls:
+                self.assertEqual(args, tui.validate_cli_args(args))
+            # Guarded fake colab log exists (the ScriptedRunner did not touch it).
+            self.assertFalse((self.root / "colab-invocations.log").exists())
+        finally:
+            server.stop()
+
+    def test_subprocess_runner_real_auth_with_fake_colab_bin(self):
+        bindir = self.root / "fakebin"
+        log = self.root / "colab-invocations.log"
+        fakes.write_fake_colab_bin(bindir, log, usage_mode="authenticated")
+        env = fakes.guarded_env(bindir)
+        runner = tui.SubprocessRunner(REPO / "colabctl", env=env)
+        doc = runner.run_json(("auth", "--json"), timeout=20.0)
+        self.assertEqual(doc["schema_version"], 1)
+        self.assertEqual(doc["status"], "authenticated")
+        logged = log.read_text(encoding="utf-8")
+        self.assertIn("colab usage", logged)
+        self.assertNotIn("ssh ", logged)
+        # Remote/GPU commands were never reached by the fake CLI guard.
+        self.assertNotIn("colab ssh", logged)
+
+        bindir2 = self.root / "fakebin-unauth"
+        log2 = self.root / "colab-invocations-2.log"
+        fakes.write_fake_colab_bin(bindir2, log2, usage_mode="unauthenticated")
+        runner2 = tui.SubprocessRunner(
+            REPO / "colabctl", env=fakes.guarded_env(bindir2))
+        doc2 = runner2.run_json(("auth", "--json"), timeout=20.0)
+        self.assertEqual(doc2["status"], "unauthenticated")
+        self.assertEqual(doc2.get("_exit_code"), 1)
+        self.assertIn("colab usage", log2.read_text(encoding="utf-8"))
+
+    def test_fixed_argv_subprocess_stream_rejects_malformed_events_and_hang(self):
+        # A tiny fake colabctl cannot be reached via arbitrary argv; validate
+        # stream parser directly by spawning a controlled Python process is not
+        # possible through the allowlist, so exercise real status JSON path.
+        bindir = self.root / "fakebin-status"
+        log = self.root / "status.log"
+        fakes.write_fake_colab_bin(bindir, log, usage_mode="authenticated")
+        env = fakes.guarded_env(bindir)
+        copy = self.root / "copy"
+        copy.mkdir()
+        for name in ("colabctl", "setup_wizard.py", "tui.py"):
+            (copy / name).write_bytes((REPO / name).read_bytes())
+        (copy / "colab.env.example").write_bytes(
+            (REPO / "colab.env.example").read_bytes())
+        runner = tui.SubprocessRunner(copy / "colabctl", env=env)
+        doc = runner.run_json(("status", "--json"), timeout=25.0)
+        self.assertEqual(doc["schema_version"], 1)
+        self.assertEqual(doc["command"], "status")
+        self.assertIn(doc["state"], ("STOPPED", "DEGRADED", "ERROR", "STARTING"))
+        logged = log.read_text(encoding="utf-8") if log.exists() else ""
+        self.assertNotIn("ssh ", logged)
+        self.assertNotIn("http://127.0.0.1:1", logged)
+
+    def test_stream_parser_ignores_malformed_oversized_and_cancels_hung(self):
+        fake_cli = self.root / "fake_colabctl.py"
+        fake_cli.write_text(
+            "import json, os, sys, time\n"
+            "args = sys.argv[1:]\n"
+            "mode = os.environ.get('FAKE_STREAM_MODE', 'normal')\n"
+            "if args[:2] == ['start', '--json-events']:\n"
+            "    if mode == 'hang':\n"
+            "        print(json.dumps({'schema_version': 1, 'seq': 1,\n"
+            "            'operation_id': 'op-hang-0001', 'phase': 'started',\n"
+            "            'terminal': False, 'message': 'started'}), flush=True)\n"
+            "        time.sleep(30)\n"
+            "    print('not json', flush=True)\n"
+            "    print('x' * 70000, flush=True)\n"
+            "    print(json.dumps({'schema_version': 1, 'seq': 2,\n"
+            "        'operation_id': 'op-stream-0001', 'phase': 'provisioning',\n"
+            "        'terminal': False, 'message': '\\x1b[31mred\\x1b]0;t\\x07'}), flush=True)\n"
+            "    print(json.dumps({'schema_version': 1, 'seq': 3,\n"
+            "        'operation_id': 'op-stream-0001', 'phase': 'completed',\n"
+            "        'terminal': True, 'exit_code': 0, 'message': 'done'}), flush=True)\n"
+            "else:\n"
+            "    print(json.dumps({'ok': True}))\n",
+            encoding="utf-8")
+        env = dict(os.environ)
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        env.pop("FAKE_STREAM_MODE", None)
+        runner = tui.SubprocessRunner(fake_cli, env=env)
+        events = []
+        result = runner.stream_json_events(
+            ("start", "--json-events"), events.append,
+            threading.Event(), timeout=10.0)
+        self.assertTrue(result["success"])
+        self.assertEqual(result["exit_code"], 0)
+        self.assertGreaterEqual(result["malformed"], 2)
+        self.assertEqual([e["seq"] for e in events], [2, 3])
+        self.assertIn("terminal", result["terminal"])
+
+        env["FAKE_STREAM_MODE"] = "hang"
+        runner_hang = tui.SubprocessRunner(fake_cli, env=env)
+        cancel = threading.Event()
+        result_box = {}
+        started = time.time()
+
+        def run_stream():
+            result_box["result"] = runner_hang.stream_json_events(
+                ("start", "--json-events"),
+                lambda rec: events.append(rec), cancel, timeout=30.0)
+
+        thread = threading.Thread(target=run_stream, daemon=True)
+        thread.start()
+        time.sleep(0.15)
+        cancel.set()
+        thread.join(timeout=2.0)
+        self.assertFalse(thread.is_alive())
+        self.assertTrue(result_box["result"]["cancelled"])
+        self.assertLess(time.time() - started, 2.0)
+
+    def test_failure_injections_missing_cli_busy_port_degraded_tunnel(self):
+        # Missing CLI: auth probe returns NO_CLI; Start remains disabled.
+        runner = fakes.ScriptedRunner(dict(self.default_responses))
+        runner.responses[("auth", "--json")] = auth_doc(
+            "AUTH_UNKNOWN", "NO_CLI", foreground=False,
+            message="Colab CLI not found on PATH")
+        app = self.make_app(runner=runner)
+        self.refresh(app)
+        self.assertIn("NO_CLI", app.render())
+        self.assertEqual("auth not verified", app.start_disabled_reason())
+        app.request_start()
+        self.assertEqual(app.screen, "home")
+
+        # Busy port from a failed Start terminal event is shown plainly.
+        failed = done_event(
+            1, phase="failed", exit_code=1, message="port busy",
+            data={"code": "PORT_BUSY"})
+        failed["error"] = {"code": "PORT_BUSY", "what_happened":
+                           "local port 18081 is already in use",
+                           "what_it_means": "another process owns the port",
+                           "what_to_do": "stop the old process or change the port"}
+        runner2 = fakes.ScriptedRunner(dict(self.default_responses))
+        runner2.stream_script = fakes.StreamScript(events=[failed])
+        app2 = self.make_app(runner=runner2)
+        self.refresh(app2)
+        app2.request_start()
+        app2.confirm_start_yes()
+        self.assertTrue(app2.pump_until(lambda: not app2.start_in_progress))
+        self.assertIn("PORT_BUSY", app2.notice + app2.render())
+        self.assertIn("already in use", app2.render())
+
+        # Killed tunnel / degraded engine is shown honestly, not READY.
+        runner3 = fakes.ScriptedRunner(dict(self.default_responses))
+        degraded = status_doc(state="DEGRADED", live=True)
+        degraded["engine"] = None
+        degraded["reason"] = "ENGINE_UNREACHABLE,SUPERVISOR_INACTIVE"
+        runner3.responses[("status", "--json")] = degraded
+        app3 = self.make_app(runner=runner3)
+        self.refresh(app3)
+        self.assertIn("DEGRADED", app3.render())
+        self.assertIn("unreachable/unknown", app3.render())
+        app3.open_chat()
+        self.assertEqual(app3.screen, "home")
+        self.assertIn("Chat unavailable", app3.notice)
+
+    def test_secrets_never_rendered_or_logged(self):
+        runner = fakes.ScriptedRunner(dict(self.default_responses))
+        cfg = config_doc()
+        cfg["secret_fields"] = {"HF_TOKEN": {"configured": True}}
+        cfg["settings"]["HF_TOKEN"] = "should-not-be-in-config-json"
+        runner.responses[("config", "--json")] = cfg
+        app = self.make_app(runner=runner)
+        self.refresh(app)
+        text = app.render()
+        self.assertNotIn("should-not-be-in-config-json", text)
+        self.assertNotIn("HF_TOKEN", text)
+        # No TUI logs/state files are written except the app-instance lock
+        # (acquired only by run(), not by this direct TUI test).
+        files = sorted(p.name for p in self.state.iterdir()) if self.state.exists() else []
+        self.assertNotIn("tui.log", files)
+        self.assertFalse((self.state / "lifecycle").exists())
+
+
+class SignalProcessTests(TuiBase):
+    def _spawn_harness(self):
+        spawn_root = Path(tempfile.mkdtemp(prefix="signal-", dir=str(self.root)))
+        script = spawn_root / "harness.py"
+        ready = spawn_root / "ready"
+        summary = spawn_root / "summary.json"
+        calls_log = spawn_root / "calls.log"
+        script.write_text(f"""
+import json, os, select, sys, time
+from pathlib import Path
+sys.path.insert(0, {str(REPO)!r})
+sys.path.insert(0, {str(TESTS)!r})
+import fakes, tui
+ready = Path({str(ready)!r})
+summary = Path({str(summary)!r})
+calls_log = Path({str(calls_log)!r})
+class StdinTerminal(fakes.FakeTerminal):
+    def __init__(self):
+        super().__init__(ansi=True)
+        self._done = False
+    def read_chunk(self, timeout):
+        if not ready.exists():
+            ready.write_text("ready")
+        if self._done:
+            return None
+        try:
+            r, _, _ = select.select([sys.stdin], [], [], min(float(timeout), 0.02))
+        except Exception:
+            return ""
+        if not r:
+            return ""
+        data = os.read(sys.stdin.fileno(), 4096)
+        if not data:
+            self._done = True
+            return None
+        return data.decode("utf-8", errors="replace")
+def on_call(kind, args):
+    with calls_log.open("a", encoding="utf-8") as fh:
+        fh.write(kind + " " + " ".join(args) + "\\n")
+responses = {{
+    ("config", "--json"): {config_doc()!r},
+    ("auth", "--json"): {auth_doc()!r},
+    ("status", "--json"): {status_doc()!r},
+    ("cost", "--json"): {cost_doc()!r},
+    ("stop", "--json"): {{"schema_version": 1, "command": "down",
+        "operation_id": "op-stop-signal", "stop_requested": True,
+        "assignment_count": 0, "remaining_sessions": [],
+        "verified": True, "error": None, "code": "OK",
+        "message": "STOP CONFIRMED", "error_info": None}},
+}}
+runner = fakes.ScriptedRunner(responses, on_call=on_call)
+terminal = StdinTerminal()
+app = tui.TuiApp(root=Path({str(self.root)!r}),
+                 state_dir=Path({str(self.state)!r}),
+                 cli_path=Path({str(REPO / 'colabctl')!r}),
+                 env={{"TERM": "xterm-256color", "PATH": os.environ.get("PATH", "")}},
+                 terminal=terminal, runner=runner, auto_refresh=False,
+                 poll_interval=0.0, install_signals=True)
+code = app.run()
+summary.write_text(json.dumps({{
+    "code": code, "exit_reason": app.exit_reason,
+    "screen": app.screen, "output": terminal.text(),
+    "enters": terminal.enters, "leaves": terminal.leaves,
+}}), encoding="utf-8")
+""", encoding="utf-8")
+        env = dict(os.environ)
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        proc = subprocess.Popen(
+            [sys.executable, "-B", str(script)], cwd=str(self.root),
+            env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=False)
+        self.addCleanup(self._cleanup_proc, proc)
+        self.assertTrue(wait_until(lambda: ready.exists(), 3.0))
+        return proc, summary, calls_log
+
+    @staticmethod
+    def _cleanup_proc(proc):
+        if proc.poll() is None:
+            proc.kill()
+            try:
+                proc.wait(timeout=2)
+            except Exception:
+                pass
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            try:
+                if stream is not None:
+                    stream.close()
+            except Exception:
+                pass
+
+    def test_sighup_and_sigterm_exit_ui_only_with_warning(self):
+        for signum, reason in ((signal.SIGHUP, "signal_1"),
+                               (signal.SIGTERM, "signal_15")):
+            proc, summary, calls_log = self._spawn_harness()
+            os.kill(proc.pid, signum)
+            self.assertEqual(proc.wait(timeout=4), 0)
+            data = json.loads(summary.read_text(encoding="utf-8"))
+            self.assertEqual(data["exit_reason"], reason)
+            self.assertIn(tui.BILLING_WARNING, data["output"])
+            self.assertNotIn("Billing stopped.", data["output"])
+            self.assertGreaterEqual(data["leaves"], 1)
+            calls = calls_log.read_text(encoding="utf-8") if calls_log.exists() else ""
+            self.assertNotIn("stop --json", calls)
+
+    def test_sigint_requests_quit_confirmation_default_keep_running(self):
+        proc, summary, calls_log = self._spawn_harness()
+        os.kill(proc.pid, signal.SIGINT)
+        time.sleep(0.15)
+        self.assertIsNone(proc.poll())  # still alive awaiting confirmation
+        rc = None
+        for _ in range(20):
+            try:
+                proc.stdin.write(b"k")
+                proc.stdin.flush()
+            except (BrokenPipeError, OSError):
+                pass
+            try:
+                rc = proc.wait(timeout=0.2)
+                break
+            except subprocess.TimeoutExpired:
+                continue
+        self.assertEqual(rc, 0)
+        data = json.loads(summary.read_text(encoding="utf-8"))
+        self.assertEqual(data["exit_reason"], "quit_keep_running")
+        self.assertIn(tui.BILLING_WARNING, data["output"])
+        calls = calls_log.read_text(encoding="utf-8") if calls_log.exists() else ""
+        self.assertNotIn("stop --json", calls)
+
+    def test_sigkill_tui_leaves_worker_untouched_and_lock_released(self):
+        proc, summary, calls_log = self._spawn_harness()
+        os.kill(proc.pid, signal.SIGKILL)
+        self.assertEqual(proc.wait(timeout=4), -signal.SIGKILL)
+        self.assertFalse(summary.exists())
+        calls = calls_log.read_text(encoding="utf-8") if calls_log.exists() else ""
+        self.assertNotIn("stop --json", calls)
+        # The OS releases the app-instance flock; next launch can reconnect.
+        lock_path = self.state / tui.APP_LOCK_NAME
+        with lock_path.open("a+") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(handle, fcntl.LOCK_UN)
+        self.assertFalse((self.state / "lifecycle" / "requests").exists())

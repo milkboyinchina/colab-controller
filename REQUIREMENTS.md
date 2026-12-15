@@ -259,7 +259,8 @@ are not mistaken for bugs:
 These contracts are locked in the onboarding plan (§4.6/§4.9). P0.2 recorded
 them; **Phase 2 (P2.1–P2.9) implements the status/error/diagnostics contracts
 and the single-owner lifecycle worker, queue, journal and startup watchdog**
-(see §9.6). TUI runtime/UI behavior remains Phase 3.
+(see §9.6) and **Phase 3 (P3.1–P3.7) implements the stdlib terminal UI
+`tui.py` / `colabctl app`** (see §9.7).
 
 ### 9.1 H1 — Single-owner lifecycle worker and thin clients
 
@@ -456,6 +457,68 @@ and the single-owner lifecycle worker, queue, journal and startup watchdog**
   worker session/SIGHUP/SIGTERM, watchdog activation/death before/after
   activation, uncertain teardown, reconciliation and cleanup gating. No live
   Colab/GPU calls are made by the Phase 2 tests.
+
+### 9.7 Phase 3 implementation notes (P3.1–P3.7)
+
+- **Terminal UI module (P3.1):** `colab-controller/tui.py` is stdlib-only and
+  `colabctl app` launches it. Non-TTY invocation exits 2 with clear equivalent
+  CLI commands instead of garbled output. One UI thread owns rendering/input
+  with `select`/timeout polling (never blocking `input()`), including a plain
+  line-menu fallback for `TERM=dumb`/limited terminals. Worker threads only
+  exchange bounded-queue events; no worker renders. The app-instance lock is
+  `state/app-instance.lock`, separate from `state/colabctl.lock`.
+- **Sanitizer/rendering:** untrusted model/log/status/journal text passes
+  through a streaming sanitizer that removes 7-bit/8-bit ANSI/OSC/DCS/APC/PM/
+  SOS sequences (including unterminated ones), C0/C1 controls, CR rewrites,
+  invalid UTF-8 and Unicode bidi/format controls, with bounded line/total
+  output and bounded scrollback/input. Only trusted UI code emits screen or
+  OSC 52 controls. Terminal resize/SIGWINCH and EOF are handled; tiny terminals
+  show a readable fallback.
+- **Screens/actions (P3.2):** status card with durable state/reason, session/
+  tunnel/engine, model/profile/plan, cost meter and persisted time-left with
+  honest unknown semantics; Start/Stop; auth status with exact `colab usage`
+  command, Retry action (`colabctl auth --json` only) and explicit foreground
+  fallback (`colabctl auth --verify`) while `AUTH_UNKNOWN` persists; endpoint
+  shown as selectable text with manual-copy instructions. OSC 52 copy is
+  explicit-only, requires `COLABCTL_OSC52=1/true/yes/on`, a known non-dumb
+  `TERM`, and a validated `http://127.0.0.1:<port>/v1` endpoint; it never
+  copies model/log/status text. MVP has no Settings, remote log tail or
+  in-app diagnostics.
+- **Lifecycle progress (P3.3):** Start uses fixed-argv
+  `start --json-events [--yes]` (paid `--yes` only after explicit TUI
+  confirmation; Free omits it), Stop uses `stop --json`, and status/config/
+  auth/cost use their versioned `--json` contracts. Start is disabled while
+  starting; Stop is global via `3`/Ctrl-X and duplicate Stops are idempotent.
+  The TUI reads `state/lifecycle/journal.jsonl*` read-only for replay/reconnect
+  from the last sequence, tolerates malformed/oversized tails, and handles
+  hung/disconnected streams without blocking Stop/quit/resize.
+- **Streaming chat (P3.4):** direct `http.client` connection to the literal
+  `127.0.0.1` endpoint port and `/v1/chat/completions` path; proxy environment
+  variables are ignored, redirects rejected, no credentials sent, request
+  input/history and SSE lines/output bounded, malformed/oversized chunks
+  ignored with warnings, partial chunks/disconnects reported honestly and
+  cancellation closes the upstream response. First-token time and decode speed
+  are displayed; streamed model text is sanitized incrementally.
+- **Safety tests/test doubles (P3.5/P3.6):** in-repo `tests/fakes.py` provides
+  scripted thin-client/fake chat/loopback and guarded fake `colab`/`ssh` test
+  doubles; `tests/test_tui.py` covers non-TTY refusal, import/allowlist/no
+  listener checks, sanitizer/OSC 52/endpoint rules, `TERM=dumb` polling,
+  auth/Retry/foreground flow, paid/free Start confirmation, hung event/chat
+  cancellation, Stop truth, `TEARDOWN_UNVERIFIED`, bounded input/scrollback,
+  proxy/redirect/credentials/engine errors, missing CLI/port-busy/degraded
+  state, one-instance lock, journal reconnect and read-only behavior. Phase 2
+  tests continue to cover thin-client attach/watch auto-stop/SIGINT and
+  worker/watchdog death matrices; all tests are zero live Colab cost.
+- **Shutdown/recovery (P3.7):** a persistent warning and exit message state
+  that closing the terminal or quitting does not stop billing. Deliberate quit
+  (`q`/Ctrl-C) requires confirmation with keep-running default; Stop option
+  runs verified teardown before exit. SIGHUP/SIGTERM/EOF exit the UI only and
+  never claim billing stopped or that a supervisor exists before bring-up;
+  next launch reconnects the journal. Process tests cover SIGHUP/SIGTERM/SIGINT
+  confirmation/SIGKILL of the TUI; Phase 2 covers worker/both death before and
+  after supervisor activation. Honest limit remains: host power loss or
+  SIGKILL of all local components cannot be cleaned up immediately by
+  host-side code; the journal records state and next launch reconciles.
 
 ## 10. Distribution and installation (P0.6)
 

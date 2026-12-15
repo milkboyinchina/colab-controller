@@ -740,6 +740,14 @@ def load_setup_wizard():
     return setup_wizard
 
 
+def load_tui():
+    """Import the local TUI lazily; never creates bytecode or app state."""
+    if "tui" not in sys.modules:
+        sys.dont_write_bytecode = True
+    import tui
+    return tui
+
+
 def auth_probe() -> dict:
     """Hook for the pre-Start read-only auth probe; tests may replace it."""
     return load_setup_wizard().probe_auth()
@@ -4479,6 +4487,11 @@ def cmd_auth(args) -> int:
     return sw.run_auth_cli(args)
 
 
+def cmd_app(args) -> int:
+    """Launch the stdlib-only interactive terminal UI (TTY required)."""
+    return load_tui().run_app()
+
+
 def cmd_models(args) -> int:
     families = [args.family] if args.family else list(KNOWN_MODELS)
     for fam in families:
@@ -5246,6 +5259,57 @@ def cmd_selftest(args) -> int:
             finally:
                 sw.detect_environment = orig_detect
 
+    # --- Phase 3 pure TUI safety checks ---------------------------------
+    try:
+        tu = load_tui()
+    except Exception as exc:  # pragma: no cover - defensive selftest path
+        tu = None
+        check("tui imports", False, type(exc).__name__)
+    if tu is not None:
+        cleaned = tu.sanitize_untrusted(
+            "a\x1b[31mRED\x1b]0;t\x07\rb\x9b31m\u202e".encode("utf-8")
+            + b"\xff")
+        check("tui sanitizer strips escapes/CR/bidi/invalid",
+              "RED" in cleaned and "b" in cleaned and
+              all(ch not in cleaned for ch in
+                  ("\x1b", "\r", "\u202e", "\x9b")))
+        ep = "http://127.0.0.1:18081/v1"
+        non_loopback = "http://" + _s("192", ".168", ".1", ".5") + ":18081/v1"
+        check("tui endpoint validator loopback only",
+              tu.validate_loopback_endpoint(ep) == ep and
+              tu.validate_loopback_endpoint("http://localhost:18081/v1") is None and
+              tu.validate_loopback_endpoint(non_loopback) is None)
+        check("tui OSC 52 explicit opt-in and loopback only",
+              tu.osc52_sequence(ep, {"TERM": "xterm"}) is None and
+              tu.osc52_sequence(ep, {"TERM": "dumb",
+                                     "COLABCTL_OSC52": "1"}) is None and
+              tu.osc52_sequence(ep, {"TERM": "xterm",
+                                     "COLABCTL_OSC52": "1"}) is not None and
+              tu.osc52_sequence(non_loopback,
+                                {"TERM": "xterm",
+                                 "COLABCTL_OSC52": "1"}) is None)
+        try:
+            tu.validate_cli_args(("start", "--json-events", "--yes"))
+            allowed_ok = True
+        except ValueError:
+            allowed_ok = False
+        try:
+            tu.validate_cli_args(("stop", "--json", "--evil"))
+            rejected_ok = False
+        except ValueError:
+            rejected_ok = True
+        check("tui fixed argv allowlist",
+              allowed_ok and rejected_ok and
+              tu.validate_loopback_endpoint(
+                  "http://127.0.0.1:18081/v1/extra") is None)
+        tui_src = (ROOT / "tui.py").read_text(encoding="utf-8")
+        check("tui has no HTTP server/listener/browser surface",
+              "http.server" not in tui_src and
+              "HTTPServer" not in tui_src and
+              ".listen(" not in tui_src and
+              "webbrowser" not in tui_src and
+              "urllib.request" not in tui_src)
+
     print()
     if failures:
         print(f"{len(failures)} selftest failure(s)")
@@ -5370,6 +5434,10 @@ def build_parser() -> argparse.ArgumentParser:
     auth_p.add_argument("--verify", action="store_true",
                         help="explicit user-triggered foreground `colab usage` with inherited TTY")
     auth_p.set_defaults(func=cmd_auth)
+
+    app_p = sub.add_parser(
+        "app", help="interactive terminal UI (TTY only; start/chat/cost/stop)")
+    app_p.set_defaults(func=cmd_app)
 
     status_p = sub.add_parser("status", help="session, health, VRAM, residency")
     status_group = status_p.add_mutually_exclusive_group()

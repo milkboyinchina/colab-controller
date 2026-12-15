@@ -1,0 +1,2600 @@
+#!/usr/bin/env python3
+"""Terminal UI for colab-controller (Phase 3 / `colabctl app`).
+
+Stdlib only (Python 3.9+). No HTTP server, listening socket, browser
+dependency, external assets or third-party imports.
+
+Architecture (H1 / D13):
+- One UI thread owns terminal rendering and input, using nonblocking/timeout
+  polling (never blocking ``input()``).
+- Lifecycle Start/Stop go through fixed-argv thin CLI clients; this module
+  never acquires ``state/colabctl.lock`` and never writes the request queue.
+- Status/config/auth/cost JSON and Start event streams are collected in worker
+  threads and delivered through a bounded queue.
+- Chat streams directly to the literal loopback endpoint with proxies and
+  redirects disabled, no credentials, bounded input/scrollback and
+  cancellation-aware timeouts.
+- Untrusted text (model output, status/errors, journal fields) is sanitized
+  before rendering. Only trusted UI code emits ANSI screen/OSC 52 controls.
+"""
+
+from __future__ import annotations
+
+import base64
+import codecs
+import errno
+import fcntl
+import http.client
+import json
+import os
+import queue
+import re
+import select
+import selectors
+import signal
+import socket
+import subprocess
+import sys
+import termios
+import threading
+import time
+import tty
+import unicodedata
+from collections import deque
+from pathlib import Path
+
+APP_LOCK_NAME = "app-instance.lock"
+MAX_INPUT_CHARS = 2000
+MAX_SCROLLBACK_LINES = 200
+MAX_SCROLLBACK_CHARS = 80000
+MAX_CHAT_RESPONSE_CHARS = 24000
+MAX_CHAT_REQUEST_BYTES = 64 * 1024
+MAX_CHAT_LINE_BYTES = 64 * 1024
+MAX_EVENT_LINE_BYTES = 64 * 1024
+MAX_JSON_STDOUT_BYTES = 1024 * 1024
+MAX_JSON_STDERR_BYTES = 256 * 1024
+MAX_JSON_EVENTS = 1000
+DEFAULT_POLL_INTERVAL = 15.0
+JOURNAL_POLL_INTERVAL = 0.2
+UI_TICK = 0.05
+CHAT_CONNECT_TIMEOUT = 5.0
+CHAT_READ_TIMEOUT = 120.0
+CHAT_SOCKET_POLL = 0.25
+EVENT_QUEUE_SIZE = 256
+MAX_PROGRESS_LINES = 6
+MAX_CHAT_HISTORY_MESSAGES = 12
+MAX_CHAT_HISTORY_CHARS = 12000
+
+MAX_UNTRUSTED_CHARS = 4096
+MAX_UNTRUSTED_LINE = 1000
+
+BILLING_WARNING = (
+    "Closing this terminal or quitting does not stop the Colab session; "
+    "the detached lifecycle worker, watchdog and/or supervisor may continue "
+    "and billing may continue."
+)
+ENDPOINT_SELECT_HINT = (
+    "Endpoint is plain selectable text. To copy, select it with your terminal's "
+    "mouse/keyboard, or use the explicit copy action (OSC 52 is opt-in and "
+    "disabled when terminal support is unknown)."
+)
+
+# Fixed-argv thin-client allowlist. No arbitrary args, shell, URLs or paths.
+CLI_ARGS_ALLOWLIST = (
+    ("config", "--json"),
+    ("auth", "--json"),
+    ("auth", "--verify"),
+    ("status", "--json"),
+    ("cost", "--json"),
+    ("start", "--json-events"),
+    ("start", "--json-events", "--yes"),
+    ("stop", "--json"),
+    ("down", "--all", "--json"),
+)
+
+_LOOPBACK_ENDPOINT_RE = re.compile(r"^http://127\.0\.0\.1:(\d{1,5})/v1$")
+
+
+def validate_cli_args(args) -> tuple:
+    """Validate a fixed-argv thin-client command; raise ValueError otherwise."""
+    if not isinstance(args, (list, tuple)):
+        raise ValueError("CLI args must be a list")
+    values = tuple(str(a) for a in args)
+    if values not in CLI_ARGS_ALLOWLIST:
+        raise ValueError("CLI command is not in the fixed allowlist")
+    return values
+
+
+# ───────────────────────────────────────────────────────────────────────────
+# untrusted text sanitizer
+# ───────────────────────────────────────────────────────────────────────────
+
+def _is_c1(ch: str) -> bool:
+    return len(ch) == 1 and 0x80 <= ord(ch) <= 0x9F
+
+
+def _is_unsafe_unicode(ch: str) -> bool:
+    cp = ord(ch)
+    if cp in (0x2028, 0x2029):
+        return False  # handled as newline by caller
+    if cp == 0x061C or 0x200E <= cp <= 0x200F or 0x202A <= cp <= 0x202E \
+            or 0x2066 <= cp <= 0x2069:
+        return True
+    if 0xE0001 <= cp <= 0xE007F:  # Unicode tag characters
+        return True
+    try:
+        cat = unicodedata.category(ch)
+    except (TypeError, ValueError):
+        return True
+    return cat in ("Cf", "Cs", "Co", "Cc")
+
+
+class TextSanitizer:
+    """Streaming sanitizer for untrusted model/log/status text.
+
+    Strips 7-bit and 8-bit ANSI/OSC/DCS/APC/PM/SOS sequences (including
+    unterminated ones), C0/C1 controls, CR rewrites and Unicode bidi/format
+    controls; replaces invalid UTF-8 safely. Output is bounded per line and
+    overall. Escape state is retained across chunks and dropped on flush.
+    """
+
+    def __init__(self, max_chars: int = MAX_UNTRUSTED_CHARS,
+                 max_line_chars: int = MAX_UNTRUSTED_LINE,
+                 decode_bytes: bool = True):
+        self.max_chars = int(max_chars)
+        self.max_line_chars = int(max_line_chars)
+        self.state = "normal"
+        self.out_chars = 0
+        self.line_chars = 0
+        self._decoder = (codecs.getincrementaldecoder("utf-8")(errors="replace")
+                         if decode_bytes else None)
+        self._line_truncated = False
+
+    def _append(self, out: list, ch: str) -> bool:
+        if self.out_chars >= self.max_chars:
+            return False
+        if ch == "\n":
+            out.append(ch)
+            self.out_chars += 1
+            self.line_chars = 0
+            self._line_truncated = False
+            return True
+        if self.line_chars >= self.max_line_chars:
+            if not self._line_truncated and self.line_chars < self.max_line_chars:
+                out.append("\u2026")
+                self.line_chars += 1
+                self.out_chars += 1
+                self._line_truncated = True
+            return False
+        out.append(ch)
+        self.out_chars += 1
+        self.line_chars += 1
+        return True
+
+    def _emit_normal(self, out: list, ch: str) -> None:
+        if ch == "\r":
+            self._append(out, "\n")
+            return
+        if ch == "\n":
+            self._append(out, "\n")
+            return
+        if ch == "\t":
+            self._append(out, " ")
+            return
+        if ch == "\x1b":
+            self.state = "esc"
+            return
+        if _is_c1(ch):
+            cp = ord(ch)
+            if cp == 0x9B:
+                self.state = "csi"
+            elif cp == 0x9D:
+                self.state = "osc"
+            elif cp in (0x90, 0x98, 0x9E, 0x9F):
+                self.state = "string"
+            return
+        cp = ord(ch)
+        if cp < 0x20 or cp == 0x7F:
+            return
+        if cp in (0x2028, 0x2029):
+            self._append(out, "\n")
+            return
+        if _is_unsafe_unicode(ch):
+            return
+        self._append(out, ch)
+
+    def feed(self, data) -> str:
+        if isinstance(data, bytes):
+            if self._decoder is not None:
+                text = self._decoder.decode(data, final=False)
+            else:
+                text = data.decode("utf-8", errors="replace")
+        else:
+            text = data if isinstance(data, str) else str(data)
+        out: list = []
+        for ch in text:
+            state = self.state
+            if state == "normal":
+                self._emit_normal(out, ch)
+            elif state == "esc":
+                if ch == "[":
+                    self.state = "csi"
+                elif ch == "]":
+                    self.state = "osc"
+                elif ch in ("P", "X", "^", "_"):
+                    self.state = "string"
+                elif ch in "()*+-./#":
+                    self.state = "charset"
+                elif ch == "\x1b":
+                    self.state = "esc"
+                else:
+                    self.state = "normal"
+            elif state == "csi":
+                if ch == "\x1b":
+                    self.state = "esc"
+                elif ch == "\n":
+                    self.state = "normal"
+                    self._append(out, "\n")
+                elif 0x40 <= ord(ch) <= 0x7E or ch == "\x9c":
+                    self.state = "normal"
+            elif state == "osc":
+                if ch in ("\x07", "\x9c"):
+                    self.state = "normal"
+                elif ch == "\x1b":
+                    self.state = "osc_esc"
+            elif state == "osc_esc":
+                if ch == "\\":
+                    self.state = "normal"
+                elif ch == "\x1b":
+                    self.state = "osc_esc"
+                else:
+                    self.state = "osc"
+            elif state == "string":
+                if ch == "\x9c":
+                    self.state = "normal"
+                elif ch == "\x1b":
+                    self.state = "string_esc"
+            elif state == "string_esc":
+                if ch == "\\":
+                    self.state = "normal"
+                elif ch == "\x1b":
+                    self.state = "string_esc"
+                else:
+                    self.state = "string"
+            elif state == "charset":
+                self.state = "normal"
+            else:
+                self.state = "normal"
+        return "".join(out)
+
+    def finish(self) -> str:
+        tail = self._decoder.decode(b"", final=True) if self._decoder is not None else ""
+        self.state = "normal"
+        if not tail:
+            return ""
+        remaining = self.max_chars - self.out_chars
+        if remaining <= 0:
+            return ""
+        return TextSanitizer(remaining, self.max_line_chars,
+                             decode_bytes=False).feed(tail)
+
+
+def sanitize_untrusted(value, max_chars: int = MAX_UNTRUSTED_CHARS,
+                       max_line_chars: int = MAX_UNTRUSTED_LINE) -> str:
+    if isinstance(value, bytes):
+        text = value.decode("utf-8", errors="replace")
+    elif isinstance(value, str):
+        text = value
+    else:
+        text = str(value)
+    san = TextSanitizer(max_chars=max_chars, max_line_chars=max_line_chars)
+    return san.feed(text) + san.finish()
+
+
+# ───────────────────────────────────────────────────────────────────────────
+# endpoint / OSC 52 helpers
+# ───────────────────────────────────────────────────────────────────────────
+
+def validate_loopback_endpoint(url, expected_port=None):
+    """Accept only http://127.0.0.1:<port>/v1 (literal loopback, /v1)."""
+    if not isinstance(url, str):
+        return None
+    m = _LOOPBACK_ENDPOINT_RE.fullmatch(url.strip())
+    if not m:
+        return None
+    try:
+        port = int(m.group(1))
+    except (TypeError, ValueError):
+        return None
+    if port < 1 or port > 65535:
+        return None
+    if expected_port is not None:
+        try:
+            if int(expected_port) != port:
+                return None
+        except (TypeError, ValueError):
+            return None
+    return f"http://127.0.0.1:{port}/v1"
+
+
+def endpoint_from_config(config_doc) -> "str | None":
+    if not isinstance(config_doc, dict):
+        return None
+    settings = config_doc.get("settings")
+    if not isinstance(settings, dict):
+        return None
+    raw_port = settings.get("TUNNEL_PORT")
+    try:
+        port = int(str(raw_port).strip())
+    except (TypeError, ValueError):
+        return None
+    return validate_loopback_endpoint(f"http://127.0.0.1:{port}/v1", port)
+
+
+def terminal_supports_osc52(env=None) -> bool:
+    """Capability gate: opt-in env plus a known, non-dumb TERM."""
+    env = os.environ if env is None else env
+    opt_in = str(env.get("COLABCTL_OSC52", "")).strip().lower()
+    if opt_in not in ("1", "true", "yes", "on"):
+        return False
+    term = str(env.get("TERM", "")).strip().lower()
+    if not term or term in ("dumb", "unknown"):
+        return False
+    return True
+
+
+def osc52_sequence(endpoint, env=None):
+    """Return an OSC 52 sequence ONLY for an explicit validated loopback URL."""
+    validated = validate_loopback_endpoint(endpoint)
+    if validated is None or not terminal_supports_osc52(env):
+        return None
+    encoded = base64.b64encode(validated.encode("utf-8")).decode("ascii")
+    return f"\x1b]52;c;{encoded}\x07"
+
+
+# ───────────────────────────────────────────────────────────────────────────
+# terminal abstraction
+# ───────────────────────────────────────────────────────────────────────────
+
+class Terminal:
+    """Thin, testable terminal wrapper. All blocking avoided in the UI loop."""
+
+    def __init__(self, stdin=None, stdout=None, env=None):
+        self.stdin = sys.stdin if stdin is None else stdin
+        self.stdout = sys.stdout if stdout is None else stdout
+        self.env = dict(os.environ if env is None else env)
+        self._in_fd = None
+        try:
+            self._in_fd = self.stdin.fileno()
+        except Exception:
+            self._in_fd = None
+        self.is_tty = bool(
+            hasattr(self.stdin, "isatty") and self.stdin.isatty() and
+            hasattr(self.stdout, "isatty") and self.stdout.isatty())
+        term = str(self.env.get("TERM", "")).strip().lower()
+        self.ansi = bool(self.is_tty and term not in ("", "dumb", "unknown"))
+        self._saved_attrs = None
+        self._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+
+    def enter(self) -> None:
+        if not (self.is_tty and self.ansi and self._in_fd is not None):
+            return
+        try:
+            self._saved_attrs = termios.tcgetattr(self._in_fd)
+            tty.setraw(self._in_fd)
+        except (OSError, termios.error, ValueError):
+            self._saved_attrs = None
+
+    def leave(self) -> None:
+        if self._saved_attrs is not None and self._in_fd is not None:
+            try:
+                termios.tcsetattr(self._in_fd, termios.TCSADRAIN, self._saved_attrs)
+            except (OSError, termios.error, ValueError):
+                pass
+            self._saved_attrs = None
+            self.write("\x1b[0m")
+
+    def size(self) -> tuple:
+        cols, rows = 80, 24
+        try:
+            sz = os.get_terminal_size()
+            cols, rows = int(sz.columns), int(sz.lines)
+        except OSError:
+            try:
+                cols = int(str(self.env.get("COLUMNS", "")).strip() or 80)
+                rows = int(str(self.env.get("LINES", "")).strip() or 24)
+            except (TypeError, ValueError):
+                pass
+        return max(20, cols), max(5, rows)
+
+    def read_chunk(self, timeout: float):
+        """Return decoded text, '' on timeout, or None on EOF."""
+        if self._in_fd is None:
+            return None
+        try:
+            ready, _, _ = select.select([self._in_fd], [], [], max(0.0, float(timeout)))
+        except (OSError, ValueError, select.error):
+            return ""
+        if not ready:
+            return ""
+        try:
+            data = os.read(self._in_fd, 4096)
+        except BlockingIOError:
+            return ""
+        except OSError:
+            return None
+        if not data:
+            tail = self._decoder.decode(b"", final=True)
+            return None if not tail else tail
+        return self._decoder.decode(data, final=False)
+
+    def write(self, text: str) -> None:
+        try:
+            self.stdout.write(text)
+            self.stdout.flush()
+        except (BrokenPipeError, OSError, ValueError):
+            pass
+
+
+# ───────────────────────────────────────────────────────────────────────────
+# bounded event queue / command runner
+# ───────────────────────────────────────────────────────────────────────────
+
+class EventQueue:
+    """Bounded queue from workers to the single UI thread; never blocks."""
+
+    def __init__(self, maxsize: int = EVENT_QUEUE_SIZE):
+        self._q: queue.Queue = queue.Queue(maxsize=max(1, int(maxsize)))
+
+    def put(self, event: dict) -> None:
+        try:
+            self._q.put_nowait(event)
+            return
+        except queue.Full:
+            pass
+        try:
+            self._q.get_nowait()
+        except queue.Empty:
+            return
+        try:
+            self._q.put_nowait(event)
+        except queue.Full:
+            pass
+
+    def drain(self, limit: "int | None" = None) -> list:
+        items = []
+        while limit is None or len(items) < limit:
+            try:
+                items.append(self._q.get_nowait())
+            except queue.Empty:
+                break
+        return items
+
+    def qsize(self) -> int:
+        return self._q.qsize()
+
+
+class CommandError(Exception):
+    def __init__(self, message: str, code: str = "COMMAND_FAILED"):
+        super().__init__(message)
+        self.code = code
+
+
+def _kill_process_group(proc) -> None:
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except (OSError, ProcessLookupError):
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=0.5)
+        return
+    except Exception:
+        pass
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (OSError, ProcessLookupError):
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=0.5)
+    except Exception:
+        pass
+
+
+class SubprocessRunner:
+    """Fixed-argv thin CLI runner: captured stdout/stderr, bounded, cancellable."""
+
+    def __init__(self, cli_path, env=None, python_executable=None):
+        self.cli_path = Path(cli_path)
+        self.env = dict(os.environ if env is None else env)
+        self.python = python_executable or sys.executable
+
+    def _argv(self, args) -> list:
+        values = validate_cli_args(args)
+        return [self.python, "-B", str(self.cli_path), *values]
+
+    def _spawn(self, args) -> subprocess.Popen:
+        argv = self._argv(args)
+        env = dict(self.env)
+        env.setdefault("PYTHONDONTWRITEBYTECODE", "1")
+        return subprocess.Popen(
+            argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, env=env, cwd=str(self.cli_path.parent),
+            start_new_session=True, close_fds=True, bufsize=0)
+
+    def _capture(self, args, timeout: float, cancel_event=None,
+                 max_stdout: int = MAX_JSON_STDOUT_BYTES,
+                 max_stderr: int = MAX_JSON_STDERR_BYTES) -> tuple:
+        try:
+            proc = self._spawn(args)
+        except FileNotFoundError:
+            raise CommandError("colabctl executable not found", "NO_CLI")
+        except OSError as exc:
+            raise CommandError(f"could not start colabctl ({type(exc).__name__})")
+        selector = selectors.DefaultSelector()
+        out_parts: list = []
+        err_parts: list = []
+        out_len = err_len = 0
+        out_eof = err_eof = False
+        deadline = time.monotonic() + float(timeout)
+        cancelled = False
+        timed_out = False
+        try:
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    os.set_blocking(stream.fileno(), False)
+                    selector.register(stream, selectors.EVENT_READ)
+            while not (out_eof and err_eof):
+                if cancel_event is not None and cancel_event.is_set():
+                    cancelled = True
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    timed_out = True
+                    break
+                for key, _mask in selector.select(min(0.1, remaining)):
+                    stream = key.fileobj
+                    try:
+                        chunk = os.read(stream.fileno(), 8192)
+                    except BlockingIOError:
+                        continue
+                    except OSError:
+                        chunk = b""
+                    if not chunk:
+                        try:
+                            selector.unregister(stream)
+                        except Exception:
+                            pass
+                        if stream is proc.stdout:
+                            out_eof = True
+                        else:
+                            err_eof = True
+                        continue
+                    if stream is proc.stdout:
+                        if out_len < max_stdout:
+                            keep = chunk[:max_stdout - out_len]
+                            out_parts.append(keep)
+                            out_len += len(keep)
+                    elif err_len < max_stderr:
+                        keep = chunk[:max_stderr - err_len]
+                        err_parts.append(keep)
+                        err_len += len(keep)
+                if proc.poll() is not None:
+                    for stream in (proc.stdout, proc.stderr):
+                        if stream is None:
+                            continue
+                        try:
+                            while True:
+                                chunk = os.read(stream.fileno(), 8192)
+                                if not chunk:
+                                    break
+                                if stream is proc.stdout and out_len < max_stdout:
+                                    keep = chunk[:max_stdout - out_len]
+                                    out_parts.append(keep)
+                                    out_len += len(keep)
+                                elif stream is proc.stderr and err_len < max_stderr:
+                                    keep = chunk[:max_stderr - err_len]
+                                    err_parts.append(keep)
+                                    err_len += len(keep)
+                        except (BlockingIOError, OSError):
+                            pass
+                    out_eof = err_eof = True
+        finally:
+            try:
+                selector.close()
+            except Exception:
+                pass
+            if cancelled or timed_out:
+                _kill_process_group(proc)
+            else:
+                try:
+                    proc.wait(timeout=max(0.1, deadline - time.monotonic()))
+                except Exception:
+                    timed_out = True
+                    _kill_process_group(proc)
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
+        stdout = b"".join(out_parts).decode("utf-8", errors="replace")
+        stderr = b"".join(err_parts).decode("utf-8", errors="replace")
+        return proc.returncode, stdout, stderr, timed_out, cancelled
+
+    def run_json(self, args, timeout: float = 30.0, cancel_event=None) -> dict:
+        rc, stdout, stderr, timed_out, cancelled = self._capture(
+            args, timeout, cancel_event=cancel_event)
+        if cancelled:
+            raise CommandError("command cancelled", "CANCELLED")
+        if timed_out:
+            raise CommandError(f"command timed out after {int(timeout)}s", "TIMEOUT")
+        # Several versioned contracts intentionally exit nonzero while still
+        # emitting valid JSON (auth unauthenticated/unknown, down unverified).
+        doc = None
+        try:
+            parsed = json.loads(stdout)
+            if isinstance(parsed, dict):
+                doc = parsed
+        except (json.JSONDecodeError, TypeError):
+            doc = None
+        if doc is not None:
+            if rc != 0:
+                # Preserve command exit metadata without changing the schema.
+                doc.setdefault("_exit_code", rc)
+            return doc
+        if rc != 0:
+            text = (stderr or stdout or "").strip()
+            last = text.splitlines()[-1] if text else "no output"
+            detail = sanitize_untrusted(last, 300, 300)
+            raise CommandError(
+                f"{' '.join(validate_cli_args(args))} exited {rc}"
+                + (f": {detail}" if detail else ""), "COMMAND_FAILED")
+        raise CommandError("invalid JSON from colabctl", "INVALID_JSON")
+
+    @staticmethod
+    def _parse_event_line(line: bytes):
+        try:
+            rec = json.loads(line.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError, TypeError):
+            return None
+        if not isinstance(rec, dict) or not isinstance(rec.get("phase"), str):
+            return None
+        try:
+            seq = int(rec.get("seq"))
+        except (TypeError, ValueError):
+            return None
+        if seq < 1:
+            return None
+        rec["seq"] = seq
+        return rec
+
+    def stream_json_events(self, args, on_event, cancel_event,
+                           timeout: float = 45 * 60.0) -> dict:
+        validate_cli_args(args)
+        try:
+            proc = self._spawn(args)
+        except FileNotFoundError:
+            raise CommandError("colabctl executable not found", "NO_CLI")
+        except OSError as exc:
+            raise CommandError(f"could not start colabctl ({type(exc).__name__})")
+        selector = selectors.DefaultSelector()
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                os.set_blocking(stream.fileno(), False)
+                selector.register(stream, selectors.EVENT_READ)
+        out_buf = b""
+        err_parts: list = []
+        err_len = 0
+        malformed = 0
+        events_seen = 0
+        terminal = None
+        timed_out = False
+        cancelled = False
+        deadline = time.monotonic() + float(timeout)
+        try:
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    cancelled = True
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    timed_out = True
+                    break
+                map_size = len(selector.get_map())
+                if map_size == 0:
+                    break
+                fired = selector.select(min(0.2, remaining))
+                if not fired and proc.poll() is not None:
+                    # Drain pipes quickly after process exit.
+                    fired = list(selector.get_map().values())
+                for key, _mask in fired:
+                    stream = key.fileobj
+                    try:
+                        chunk = os.read(stream.fileno(), 8192)
+                    except BlockingIOError:
+                        if proc.poll() is not None:
+                            try:
+                                selector.unregister(stream)
+                            except Exception:
+                                pass
+                        continue
+                    except OSError:
+                        chunk = b""
+                    if not chunk:
+                        try:
+                            selector.unregister(stream)
+                        except Exception:
+                            pass
+                        if stream is proc.stdout and out_buf:
+                            line, out_buf = out_buf, b""
+                            if len(line) > MAX_EVENT_LINE_BYTES:
+                                malformed += 1
+                            else:
+                                rec = self._parse_event_line(line)
+                                if rec is None:
+                                    malformed += 1
+                                else:
+                                    events_seen += 1
+                                    if rec.get("terminal"):
+                                        terminal = rec
+                                    try:
+                                        on_event(rec)
+                                    except Exception:
+                                        pass
+                        continue
+                    if stream is proc.stderr:
+                        if err_len < MAX_JSON_STDERR_BYTES:
+                            keep = chunk[:MAX_JSON_STDERR_BYTES - err_len]
+                            err_parts.append(keep)
+                            err_len += len(keep)
+                        continue
+                    out_buf += chunk
+                    while b"\n" in out_buf:
+                        line, out_buf = out_buf.split(b"\n", 1)
+                        if not line.strip():
+                            continue
+                        if len(line) > MAX_EVENT_LINE_BYTES:
+                            malformed += 1
+                            continue
+                        rec = self._parse_event_line(line)
+                        if rec is None:
+                            malformed += 1
+                            continue
+                        events_seen += 1
+                        if rec.get("terminal"):
+                            terminal = rec
+                        try:
+                            on_event(rec)
+                        except Exception:
+                            pass
+                if proc.poll() is not None and not fired and len(selector.get_map()) == 0:
+                    break
+            if out_buf.strip() and len(out_buf) <= MAX_EVENT_LINE_BYTES:
+                rec = self._parse_event_line(out_buf)
+                if rec is not None and rec.get("terminal"):
+                    terminal = rec
+        finally:
+            try:
+                selector.close()
+            except Exception:
+                pass
+            if cancelled or timed_out:
+                _kill_process_group(proc)
+            else:
+                try:
+                    proc.wait(timeout=max(0.2, deadline - time.monotonic()))
+                except Exception:
+                    timed_out = True
+                    _kill_process_group(proc)
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
+        return {
+            "exit_code": proc.returncode,
+            "terminal": terminal,
+            "success": bool(not cancelled and not timed_out and terminal is not None
+                            and int(terminal.get("exit_code", 1)) == 0),
+            "malformed": malformed,
+            "cancelled": cancelled,
+            "timed_out": timed_out,
+            "stderr": b"".join(err_parts).decode("utf-8", errors="replace"),
+        }
+
+    def run_foreground(self, args, timeout=None) -> int:
+        values = validate_cli_args(args)
+        if values != ("auth", "--verify"):
+            raise CommandError("foreground execution only allows auth --verify",
+                               "NOT_ALLOWED")
+        argv = [self.python, "-B", str(self.cli_path), *values]
+        env = dict(self.env)
+        env.setdefault("PYTHONDONTWRITEBYTECODE", "1")
+        try:
+            proc = subprocess.run(argv, env=env, cwd=str(self.cli_path.parent),
+                                  check=False, timeout=timeout)
+            return int(proc.returncode)
+        except FileNotFoundError:
+            raise CommandError("colabctl executable not found", "NO_CLI")
+        except subprocess.TimeoutExpired:
+            raise CommandError("foreground verification timed out", "TIMEOUT")
+
+
+# ───────────────────────────────────────────────────────────────────────────
+# journal reader / chat client
+# ───────────────────────────────────────────────────────────────────────────
+
+def read_journal_events(state_dir, after_seq: int = 0,
+                        max_events: int = 100) -> list:
+    """Read bounded lifecycle journal records read-only (malformed tails safe)."""
+    ldir = Path(state_dir) / "lifecycle"
+    paths = [ldir / f"journal.jsonl.{i}" for i in (2, 1)] + [ldir / "journal.jsonl"]
+    events = []
+    seen = set()
+    after_seq = int(after_seq)
+    for path in paths:
+        if not path.exists():
+            continue
+        try:
+            with path.open("r", encoding="utf-8", errors="replace") as handle:
+                for raw in handle:
+                    if len(raw) > MAX_EVENT_LINE_BYTES:
+                        continue
+                    try:
+                        rec = json.loads(raw)
+                    except (json.JSONDecodeError, TypeError):
+                        continue
+                    if not isinstance(rec, dict):
+                        continue
+                    try:
+                        seq = int(rec.get("seq"))
+                    except (TypeError, ValueError):
+                        continue
+                    if seq <= after_seq or seq in seen:
+                        continue
+                    if not isinstance(rec.get("phase"), str):
+                        continue
+                    seen.add(seq)
+                    events.append(rec)
+        except OSError:
+            continue
+    events.sort(key=lambda r: int(r.get("seq", 0)))
+    if max_events is not None:
+        events = events[-int(max_events):]
+    return events
+
+
+class ChatCancelled(Exception):
+    pass
+
+
+class ChatError(Exception):
+    def __init__(self, message: str, code: str = "CHAT_ERROR"):
+        super().__init__(message)
+        self.code = code
+
+
+def build_chat_request(model, messages, max_tokens: int = 256) -> bytes:
+    """Build bounded OpenAI-compatible request bytes (no credentials)."""
+    if not isinstance(messages, list) or not messages:
+        raise ChatError("chat message list is empty", "INVALID_REQUEST")
+    safe_messages = []
+    total = 0
+    for item in messages[-MAX_CHAT_HISTORY_MESSAGES:]:
+        if not isinstance(item, dict):
+            continue
+        role = item.get("role")
+        content = item.get("content")
+        if role not in ("user", "assistant") or not isinstance(content, str):
+            continue
+        content = sanitize_untrusted(content, MAX_INPUT_CHARS * 2, MAX_INPUT_CHARS)
+        total += len(content)
+        if total > MAX_CHAT_HISTORY_CHARS:
+            raise ChatError("chat history is too large", "REQUEST_TOO_LARGE")
+        safe_messages.append({"role": role, "content": content})
+    if not safe_messages:
+        raise ChatError("no valid chat messages", "INVALID_REQUEST")
+    model_name = sanitize_untrusted(model or "default", 120, 120).strip() or "default"
+    payload = {
+        "model": model_name,
+        "messages": safe_messages,
+        "stream": True,
+        "max_tokens": int(max_tokens),
+    }
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    if len(data) > MAX_CHAT_REQUEST_BYTES:
+        raise ChatError("chat request exceeds size limit", "REQUEST_TOO_LARGE")
+    return data
+
+
+class ChatClient:
+    """Direct loopback chat stream: no proxy env, no redirects, no credentials."""
+
+    def __init__(self, endpoint, timeout: float = CHAT_READ_TIMEOUT,
+                 max_response_chars: int = MAX_CHAT_RESPONSE_CHARS,
+                 clock=None):
+        validated = validate_loopback_endpoint(endpoint)
+        if validated is None:
+            raise ChatError("invalid loopback endpoint", "INVALID_ENDPOINT")
+        m = _LOOPBACK_ENDPOINT_RE.fullmatch(validated)
+        self.endpoint = validated
+        self.host = "127.0.0.1"
+        self.port = int(m.group(1))
+        self.timeout = float(timeout)
+        self.max_response_chars = int(max_response_chars)
+        self.clock = clock or time.monotonic
+        self._conn = None
+        self._closed = False
+        self._lock = threading.Lock()
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            conn = self._conn
+            self._conn = None
+        if conn is not None:
+            for target in (conn, getattr(conn, "sock", None)):
+                if target is None:
+                    continue
+                try:
+                    target.close()
+                except Exception:
+                    pass
+
+    def stream_chat(self, body: bytes, cancel_event, on_delta,
+                    on_warning=None) -> dict:
+        if len(body) > MAX_CHAT_REQUEST_BYTES:
+            raise ChatError("chat request exceeds size limit", "REQUEST_TOO_LARGE")
+        warnings: list = []
+        emitted_chars = 0
+        completion_tokens = None
+        saw_done = False
+        disconnected = False
+        truncated = False
+        sse_seen = False
+
+        def warn(msg: str) -> None:
+            text = sanitize_untrusted(msg, 300, 300)
+            warnings.append(text)
+            if on_warning is not None:
+                try:
+                    on_warning(text)
+                except Exception:
+                    pass
+
+        def emit(text: str) -> bool:
+            nonlocal emitted_chars, truncated
+            if not text:
+                return True
+            remaining = self.max_response_chars - emitted_chars
+            if remaining <= 0:
+                truncated = True
+                return False
+            if len(text) > remaining:
+                text = text[:remaining]
+                truncated = True
+            emitted_chars += len(text)
+            try:
+                on_delta(text)
+            except Exception:
+                return False
+            return not truncated
+
+        conn = http.client.HTTPConnection(self.host, self.port,
+                                          timeout=CHAT_CONNECT_TIMEOUT)
+        with self._lock:
+            if self._closed:
+                raise ChatCancelled("chat cancelled")
+            self._conn = conn
+        resp = None
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        line_buf = ""
+        deadline = self.clock() + self.timeout
+
+        def handle_line(line: str) -> bool:
+            nonlocal completion_tokens, saw_done, sse_seen
+            line = line.rstrip("\r")
+            if not line or line.startswith(":"):
+                return True
+            if line.startswith("data:"):
+                sse_seen = True
+                payload = line[5:].strip()
+                if payload == "[DONE]":
+                    saw_done = True
+                    return False
+                if not payload:
+                    return True
+                if len(payload) > MAX_CHAT_LINE_BYTES:
+                    warn("oversized SSE line ignored")
+                    return True
+                try:
+                    obj = json.loads(payload)
+                except (json.JSONDecodeError, TypeError):
+                    warn("malformed SSE chunk ignored")
+                    return True
+                if not isinstance(obj, dict):
+                    warn("malformed SSE chunk ignored")
+                    return True
+                if isinstance(obj.get("error"), (dict, str)):
+                    err = obj.get("error")
+                    if isinstance(err, dict):
+                        msg = str(err.get("message") or err.get("code") or "upstream error")
+                    else:
+                        msg = str(err)
+                    raise ChatError(sanitize_untrusted(msg, 300, 300), "UPSTREAM_ERROR")
+                usage = obj.get("usage")
+                if isinstance(usage, dict):
+                    ct = usage.get("completion_tokens")
+                    if isinstance(ct, int) and ct >= 0:
+                        completion_tokens = ct
+                choices = obj.get("choices")
+                if isinstance(choices, list):
+                    for choice in choices:
+                        if not isinstance(choice, dict):
+                            continue
+                        delta = choice.get("delta")
+                        if not isinstance(delta, dict):
+                            delta = choice.get("message")
+                        if not isinstance(delta, dict):
+                            continue
+                        content = delta.get("content")
+                        if isinstance(content, str) and content:
+                            if not emit(content):
+                                return False
+                return True
+            stripped = line.strip()
+            if stripped.startswith("{"):
+                # Accept a complete non-streaming JSON response too.
+                if len(stripped) > MAX_CHAT_LINE_BYTES:
+                    warn("oversized response line ignored")
+                    return True
+                try:
+                    obj = json.loads(stripped)
+                except (json.JSONDecodeError, TypeError):
+                    warn("malformed response line ignored")
+                    return True
+                if isinstance(obj, dict):
+                    choices = obj.get("choices")
+                    if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+                        msg = choices[0].get("message")
+                        if isinstance(msg, dict) and isinstance(msg.get("content"), str):
+                            emit(msg.get("content"))
+                    usage = obj.get("usage")
+                    if isinstance(usage, dict) and isinstance(usage.get("completion_tokens"), int):
+                        completion_tokens = usage.get("completion_tokens")
+                return True
+            return True
+
+        try:
+            try:
+                conn.connect()
+                if conn.sock is not None:
+                    conn.sock.settimeout(CHAT_SOCKET_POLL)
+            except (OSError, socket.timeout) as exc:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise ChatCancelled("chat cancelled")
+                raise ChatError(f"could not connect to endpoint ({type(exc).__name__})",
+                                "CONNECT_FAILED")
+            headers = {
+                "Content-Type": "application/json",
+                "Accept": "text/event-stream",
+                "Connection": "close",
+            }
+            try:
+                conn.request("POST", "/v1/chat/completions", body=body,
+                             headers=headers)
+                resp = conn.getresponse()
+            except socket.timeout:
+                raise ChatError("chat request timed out", "CHAT_TIMEOUT")
+            except (OSError, http.client.HTTPException) as exc:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise ChatCancelled("chat cancelled")
+                raise ChatError(f"upstream request failed ({type(exc).__name__})",
+                                "UPSTREAM_ERROR")
+            status = int(resp.status)
+            if 300 <= status < 400:
+                try:
+                    resp.read(512)
+                except Exception:
+                    pass
+                raise ChatError("upstream redirect rejected", "REDIRECT_REJECTED")
+            if status != 200:
+                detail = ""
+                try:
+                    raw = resp.read(2048)
+                    detail = sanitize_untrusted(raw, 300, 300).strip()
+                except Exception:
+                    pass
+                msg = f"engine returned HTTP {status}"
+                if detail:
+                    msg += f": {detail}"
+                raise ChatError(msg, "ENGINE_ERROR")
+            content_type = str(resp.getheader("Content-Type") or "").lower()
+            stream_done = False
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise ChatCancelled("chat cancelled")
+                if self._closed:
+                    raise ChatCancelled("chat closed")
+                if self.clock() > deadline:
+                    warn("chat stream timed out; response may be incomplete")
+                    disconnected = True
+                    break
+                try:
+                    chunk = resp.read(1024)
+                except socket.timeout:
+                    continue
+                except getattr(http.client, "IncompleteRead", Exception) as exc:
+                    partial = getattr(exc, "partial", b"") or b""
+                    if partial:
+                        line_buf += decoder.decode(partial, final=False)
+                    disconnected = True
+                    warn("upstream disconnected; response may be incomplete")
+                    break
+                except (OSError, http.client.HTTPException) as exc:
+                    if (cancel_event is not None and cancel_event.is_set()) or self._closed:
+                        raise ChatCancelled("chat cancelled")
+                    disconnected = True
+                    warn(f"upstream disconnected ({type(exc).__name__}); "
+                         "response may be incomplete")
+                    break
+                if not chunk:
+                    break
+                line_buf += decoder.decode(chunk, final=False)
+                if len(line_buf) > MAX_CHAT_LINE_BYTES and "\n" not in line_buf:
+                    line_buf = ""
+                    warn("oversized response line ignored")
+                    continue
+                while "\n" in line_buf:
+                    line, line_buf = line_buf.split("\n", 1)
+                    if len(line) > MAX_CHAT_LINE_BYTES:
+                        warn("oversized response line ignored")
+                        continue
+                    if not handle_line(line):
+                        stream_done = True
+                        break
+                if stream_done:
+                    break
+            if not stream_done:
+                line_buf += decoder.decode(b"", final=True)
+                if line_buf.strip() and len(line_buf) <= MAX_CHAT_LINE_BYTES:
+                    handle_line(line_buf)
+            if not saw_done and sse_seen and emitted_chars > 0 and not disconnected:
+                disconnected = True
+                warn("upstream disconnected before [DONE]; response may be incomplete")
+            if not sse_seen and not saw_done and emitted_chars == 0 and not disconnected:
+                warn("upstream returned no content")
+            if truncated:
+                warn("response truncated at the UI output limit")
+            return {
+                "completion_tokens": completion_tokens,
+                "saw_done": saw_done,
+                "disconnected": disconnected,
+                "truncated": truncated,
+                "warnings": warnings,
+                "output_chars": emitted_chars,
+                "content_type": content_type,
+            }
+        finally:
+            if resp is not None:
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+            try:
+                conn.close()
+            except Exception:
+                pass
+            with self._lock:
+                if self._conn is conn:
+                    self._conn = None
+
+
+# ───────────────────────────────────────────────────────────────────────────
+# UI helpers
+# ───────────────────────────────────────────────────────────────────────────
+
+def format_duration(seconds) -> str:
+    try:
+        total = int(max(0, float(seconds)))
+    except (TypeError, ValueError):
+        return "unknown"
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours:
+        return f"{hours}h {minutes}m"
+    if minutes:
+        return f"{minutes}m {secs}s"
+    return f"{secs}s"
+
+
+def _truncate_plain(text: str, limit: int) -> str:
+    safe = sanitize_untrusted(text, max_chars=max(limit * 2, 64),
+                              max_line_chars=max(limit, 16)).replace("\n", " ")
+    if len(safe) <= limit:
+        return safe
+    if limit <= 1:
+        return "\u2026"
+    return safe[:limit - 1] + "\u2026"
+
+
+def _safe(value, limit: int = 300) -> str:
+    return _truncate_plain(str(value), limit)
+
+
+class TuiApp:
+    """Single-UI-thread terminal app with background workers and bounded queues."""
+
+    def __init__(self, *, root=None, state_dir=None, cli_path=None, env=None,
+                 terminal=None, runner=None, clock=None,
+                 poll_interval: float = DEFAULT_POLL_INTERVAL,
+                 auto_refresh: bool = True,
+                 event_queue_size: int = EVENT_QUEUE_SIZE,
+                 install_signals: bool = True, chat_client_factory=None):
+        self.root = Path(root) if root is not None else Path(__file__).resolve().parent
+        self.state_dir = Path(state_dir) if state_dir is not None else self.root / "state"
+        self.cli_path = Path(cli_path) if cli_path is not None else self.root / "colabctl"
+        self.env = dict(os.environ if env is None else env)
+        self.terminal = terminal if terminal is not None else Terminal(env=self.env)
+        self.runner = runner if runner is not None else SubprocessRunner(
+            self.cli_path, env=self.env)
+        self.clock = clock or time.monotonic
+        self.poll_interval = float(poll_interval) if poll_interval else 0.0
+        self.auto_refresh = bool(auto_refresh)
+        self.install_signals = bool(install_signals)
+        self.chat_client_factory = chat_client_factory or (
+            lambda endpoint: ChatClient(endpoint, clock=self.clock))
+        self.events = EventQueue(event_queue_size)
+
+        self.auth_doc = None
+        self.config_doc = None
+        self.status_doc = None
+        self.cost_doc = None
+        self.data_errors: dict = {}
+        self.notice = ""
+        self.notice_kind = "info"
+        self.screen = "home"
+        self.previous_screen = "home"
+        self.input_buffer = ""
+        self.line_buffer = ""
+        self.auth_retry_count = 0
+
+        self.start_in_progress = False
+        self.stop_in_progress = False
+        self.quit_after_stop = False
+        self.active_operation_id = None
+        self.operation_progress = deque(maxlen=MAX_PROGRESS_LINES)
+        self.seen_event_seqs = set()
+        self.journal_seq = 0
+        self.resume_seq = 0
+        self.last_event_at = None
+
+        self.chat_messages: list = []
+        self.chat_scrollback = deque()
+        self.chat_scrollback_chars = 0
+        self.chat_in_progress = False
+        self.chat_cancel_event = threading.Event()
+        self.chat_client = None
+        self.chat_stats = ""
+        self.chat_worker = None
+
+        self.tasks: dict = {}
+        self.worker_threads: list = []
+        self._shutdown_event = threading.Event()
+        self._start_cancel_event = threading.Event()
+        self._running = False
+        self._lock_handle = None
+        self._old_handlers = {}
+        self._exit_signal = None
+        self._quit_confirm_requested = False
+        self._resize_flag = False
+        self.exit_reason = None
+        self.stop_verified = None
+        self._dirty = True
+
+    # ── locking / lifecycle ──────────────────────────────────────────────
+
+    def acquire_app_lock(self):
+        try:
+            self.state_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                os.chmod(self.state_dir, 0o700)
+            except OSError:
+                pass
+            path = self.state_dir / APP_LOCK_NAME
+            fd = os.open(str(path), os.O_RDWR | os.O_CREAT, 0o600)
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+            handle = os.fdopen(fd, "a+")
+        except OSError as exc:
+            raise CommandError(f"could not open app instance lock ({type(exc).__name__})")
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            handle.close()
+            return None
+        self._lock_handle = handle
+        return handle
+
+    def release_app_lock(self) -> None:
+        handle = self._lock_handle
+        self._lock_handle = None
+        if handle is None:
+            return
+        try:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        try:
+            handle.close()
+        except OSError:
+            pass
+
+    # ── signals ──────────────────────────────────────────────────────────
+
+    def handle_signal(self, signum: int) -> None:
+        if signum == signal.SIGWINCH:
+            self._resize_flag = True
+        elif signum == signal.SIGINT:
+            self._quit_confirm_requested = True
+        elif signum in (signal.SIGHUP, signal.SIGTERM):
+            self._exit_signal = int(signum)
+        self._dirty = True
+
+    def _install_signal_handlers(self) -> None:
+        if not self.install_signals:
+            return
+        if threading.current_thread() is not threading.main_thread():
+            return
+        for name in ("SIGWINCH", "SIGINT", "SIGHUP", "SIGTERM"):
+            signum = getattr(signal, name, None)
+            if signum is None:
+                continue
+            try:
+                self._old_handlers[signum] = signal.getsignal(signum)
+
+                def _handler(sig, _frame):
+                    self.handle_signal(sig)
+
+                signal.signal(signum, _handler)
+            except (ValueError, OSError):
+                pass
+
+    def _restore_signal_handlers(self) -> None:
+        if not self.install_signals:
+            return
+        if threading.current_thread() is not threading.main_thread():
+            return
+        for signum, old in list(self._old_handlers.items()):
+            try:
+                signal.signal(signum, old)
+            except (ValueError, OSError):
+                pass
+        self._old_handlers.clear()
+
+    # ── background task scheduling ───────────────────────────────────────
+
+    def _task_spec(self, name: str):
+        return {
+            "config": (("config", "--json"), 15.0),
+            "auth": (("auth", "--json"), 45.0),
+            "status": (("status", "--json"), 60.0),
+            "cost": (("cost", "--json"), 60.0),
+        }[name]
+
+    def _schedule_task(self, name: str) -> None:
+        if name not in ("config", "auth", "status", "cost"):
+            return
+        entry = self.tasks.get(name)
+        if entry and entry.get("running"):
+            entry["pending"] = True
+            return
+        self.tasks[name] = {"running": True, "pending": False}
+        args, timeout = self._task_spec(name)
+
+        def worker():
+            try:
+                doc = self.runner.run_json(
+                    args, timeout=timeout,
+                    cancel_event=self._shutdown_event)
+                self.events.put({"type": "task_done", "name": name,
+                                 "ok": True, "doc": doc})
+            except Exception as exc:
+                detail = sanitize_untrusted(str(exc), 400, 400)
+                self.events.put({"type": "task_done", "name": name,
+                                 "ok": False, "error": detail})
+
+        thread = threading.Thread(target=worker, daemon=True,
+                                  name=f"tui-refresh-{name}")
+        self.worker_threads.append(thread)
+        thread.start()
+
+    def refresh_all(self) -> None:
+        for name in ("config", "status", "cost", "auth"):
+            self._schedule_task(name)
+
+    def refresh_status_cost(self) -> None:
+        for name in ("status", "cost"):
+            self._schedule_task(name)
+
+    # ── journal reconnect / polling ──────────────────────────────────────
+
+    def load_resume_journal(self) -> None:
+        events = read_journal_events(self.state_dir, after_seq=0, max_events=200)
+        for rec in events:
+            self._record_operation_event(rec, from_journal=True)
+        if events:
+            self.resume_seq = max(int(r.get("seq", 0)) for r in events)
+            self.journal_seq = self.resume_seq
+            self._dirty = True
+
+    def poll_journal(self) -> bool:
+        events = read_journal_events(self.state_dir, after_seq=self.journal_seq,
+                                     max_events=100)
+        changed = False
+        for rec in events:
+            self.journal_seq = max(self.journal_seq, int(rec.get("seq", 0)))
+            self.resume_seq = max(self.resume_seq, int(rec.get("seq", 0)))
+            if self._record_operation_event(rec, from_journal=True):
+                changed = True
+        if changed:
+            self._dirty = True
+        return changed
+
+    def _record_operation_event(self, rec: dict, from_journal: bool = False) -> bool:
+        try:
+            seq = int(rec.get("seq"))
+        except (TypeError, ValueError):
+            return False
+        if seq in self.seen_event_seqs:
+            return False
+        self.seen_event_seqs.add(seq)
+        if len(self.seen_event_seqs) > 2000:
+            self.seen_event_seqs = set(sorted(self.seen_event_seqs)[-1000:])
+        opid = rec.get("operation_id")
+        if isinstance(opid, str) and opid:
+            self.active_operation_id = opid
+        phase = _safe(rec.get("phase"), 40)
+        message = _safe(rec.get("message") or "", 200)
+        line = phase + (f": {message}" if message else "")
+        if not self.operation_progress or self.operation_progress[-1] != line:
+            self.operation_progress.append(line)
+        self.last_event_at = rec.get("at")
+        if from_journal:
+            self.resume_seq = max(self.resume_seq, seq)
+        if rec.get("terminal"):
+            self._schedule_task("status")
+            self._schedule_task("cost")
+        self._dirty = True
+        return True
+
+    # ── event pump ───────────────────────────────────────────────────────
+
+    def pump_events(self, limit: "int | None" = None) -> bool:
+        events = self.events.drain(limit=limit)
+        if not events:
+            return False
+        for event in events:
+            self._handle_event(event)
+        self._dirty = True
+        return True
+
+    def _resolve_task(self, name: str) -> None:
+        entry = self.tasks.get(name)
+        if not entry:
+            return
+        entry["running"] = False
+        if entry.get("pending"):
+            entry["pending"] = False
+            self._schedule_task(name)
+
+    def _handle_event(self, event: dict) -> None:
+        if not isinstance(event, dict):
+            return
+        kind = event.get("type")
+        if kind == "task_done":
+            name = event.get("name")
+            if name not in ("config", "auth", "status", "cost"):
+                return
+            if event.get("ok") and isinstance(event.get("doc"), dict):
+                doc = event["doc"]
+                self.data_errors.pop(name, None)
+                if name == "config":
+                    self.config_doc = doc
+                elif name == "auth":
+                    self.auth_doc = doc
+                    if doc.get("status") == "authenticated":
+                        self.notice = "Google sign-in verified."
+                        self.notice_kind = "info"
+                elif name == "status":
+                    self.status_doc = doc
+                elif name == "cost":
+                    self.cost_doc = doc
+            else:
+                err = sanitize_untrusted(event.get("error") or "failed", 400, 400)
+                self.data_errors[name] = err
+                self.notice = f"Could not refresh {name}: {err}"
+                self.notice_kind = "error"
+            self._resolve_task(name)
+            return
+        if kind == "op_event":
+            rec = event.get("event")
+            if isinstance(rec, dict):
+                self._record_operation_event(rec, from_journal=False)
+            return
+        if kind == "start_done":
+            self.start_in_progress = False
+            result = event.get("result") if isinstance(event.get("result"), dict) else {}
+            exit_code = result.get("exit_code")
+            terminal = result.get("terminal")
+            if result.get("cancelled"):
+                self._set_notice("Start request was cancelled in the UI; the detached "
+                                 "worker continues safe cancellation and verified teardown.",
+                                 "warning")
+            elif result.get("timed_out"):
+                self._set_notice("Timed out waiting for Start events; check status and "
+                                 "use Stop if needed.", "error")
+            elif isinstance(terminal, dict):
+                term_code = int(terminal.get("exit_code", 1))
+                if term_code == 0:
+                    self._set_notice("Start completed. Refreshing status...", "info")
+                else:
+                    err = terminal.get("error") if isinstance(terminal.get("error"), dict) else {}
+                    data = terminal.get("data") if isinstance(terminal.get("data"), dict) else {}
+                    code = str(err.get("code") or data.get("code") or "").strip()
+                    msg = err.get("what_happened") or terminal.get("message") or "Start failed"
+                    prefix = f"{code}: " if code and code not in str(msg) else ""
+                    self._set_notice(f"Start failed: {prefix}{msg}", "error")
+            elif exit_code not in (0, None):
+                self._set_notice(f"Start client exited {exit_code}; check the operation log.",
+                                 "error")
+            else:
+                stderr = result.get("stderr")
+                if isinstance(stderr, str) and stderr.strip():
+                    self._set_notice(
+                        f"Start client ended: {stderr.strip().splitlines()[-1]}", "error")
+                else:
+                    self._set_notice("Start client ended. Refreshing status...", "info")
+            self._schedule_task("status")
+            self._schedule_task("cost")
+            return
+        if kind == "stop_done":
+            self.stop_in_progress = False
+            result = event.get("result") if isinstance(event.get("result"), dict) else {}
+            doc = result.get("doc") if isinstance(result.get("doc"), dict) else result
+            if not isinstance(doc, dict):
+                doc = {}
+            verified = bool(doc.get("verified") is True and
+                            (doc.get("code") in (None, "OK")))
+            if result.get("error"):
+                verified = False
+                self._set_notice(
+                    f"Stop failed: {sanitize_untrusted(result.get('error'), 300, 300)}. "
+                    "Billing may still be active.", "error")
+            elif verified:
+                self._set_notice(
+                    "STOP CONFIRMED: 0 active assignments, no sessions listed. Billing stopped.",
+                    "info")
+            else:
+                err = doc.get("error") or doc.get("message") or "teardown could not be verified"
+                self._set_notice(
+                    f"TEARDOWN_UNVERIFIED: {sanitize_untrusted(err, 300, 300)}. "
+                    "Billing may still be active; check the Colab dashboard or run "
+                    "`colabctl down --all`.", "error")
+            self.stop_verified = verified
+            self._schedule_task("status")
+            self._schedule_task("cost")
+            if self.quit_after_stop:
+                self.quit_after_stop = False
+                self.exit_reason = "stopped_verified" if verified else "teardown_unverified"
+                self._running = False
+            return
+        if kind == "chat_chunk":
+            self.append_chat(event.get("text") or "")
+            return
+        if kind == "chat_done":
+            self.chat_in_progress = False
+            meta = event.get("meta") if isinstance(event.get("meta"), dict) else {}
+            self.chat_stats = self.format_chat_stats(meta)
+            if meta.get("cancelled"):
+                self.append_chat("\n[chat cancelled]\n")
+            elif meta.get("error"):
+                self._set_notice(
+                    f"Chat error: {sanitize_untrusted(meta.get('error'), 300, 300)}",
+                    "error")
+            return
+        if kind == "chat_error":
+            self.chat_in_progress = False
+            self._set_notice(
+                f"Chat error: {sanitize_untrusted(event.get('error') or 'failed', 300, 300)}",
+                "error")
+            return
+
+    def _set_notice(self, text: str, kind: str = "info") -> None:
+        self.notice = sanitize_untrusted(text, 600, 600)
+        self.notice_kind = kind
+        self._dirty = True
+
+    # ── data formatting ──────────────────────────────────────────────────
+
+    def endpoint(self) -> "str | None":
+        return endpoint_from_config(self.config_doc)
+
+    def current_plan(self) -> dict:
+        status_plan = (self.status_doc or {}).get("plan")
+        if isinstance(status_plan, dict) and status_plan:
+            return status_plan
+        cost_plan = (self.cost_doc or {}).get("plan")
+        if isinstance(cost_plan, dict) and cost_plan:
+            return cost_plan
+        settings = (self.config_doc or {}).get("settings")
+        settings = settings if isinstance(settings, dict) else {}
+        tier = str(settings.get("TIER") or "auto").strip().lower()
+        gpu = str(settings.get("COLAB_GPU") or "T4").strip().upper()
+        free = tier == "free"
+        return {"key": "free" if free else f"paid-{gpu.lower()}",
+                "gpu": gpu, "free": free,
+                "metering": "none" if free else "compute_units"}
+
+    def profile_text(self) -> str:
+        profile = (self.status_doc or {}).get("profile")
+        if isinstance(profile, dict) and profile:
+            return (f"{_safe(profile.get('family') or '?', 60)} / "
+                    f"{_safe(profile.get('model') or '?', 100)} "
+                    f"(ctx {_safe(profile.get('context') or '?', 40)})")
+        settings = (self.config_doc or {}).get("settings")
+        if isinstance(settings, dict):
+            return (f"{_safe(settings.get('POLY_FAMILY') or '?', 60)} / "
+                    f"{_safe(settings.get('POLY_MODEL') or '?', 100)} (configured)")
+        return "unknown"
+
+    def status_summary(self) -> tuple:
+        doc = self.status_doc
+        if not isinstance(doc, dict):
+            return "UNKNOWN", "status not loaded yet"
+        return (_safe(doc.get("state") or "UNKNOWN", 30),
+                _safe(doc.get("reason") or "none", 120))
+
+    def auth_summary(self) -> tuple:
+        auth = self.auth_doc
+        if not isinstance(auth, dict):
+            return "AUTH_UNKNOWN", "auth check not loaded yet", "colab usage"
+        status = _safe(auth.get("status") or "AUTH_UNKNOWN", 30)
+        code = _safe(auth.get("code") or "", 40)
+        message = _safe(auth.get("message") or "", 300)
+        cmd = _safe(auth.get("auth_command") or "colab usage", 120)
+        return status, f"{code}: {message}" if code else message, cmd
+
+    def auth_authenticated(self) -> bool:
+        auth = self.auth_doc
+        return isinstance(auth, dict) and auth.get("status") == "authenticated"
+
+    def start_disabled_reason(self) -> "str | None":
+        if self.start_in_progress:
+            return "Start already in progress"
+        if self.stop_in_progress:
+            return "Stop is in progress"
+        state, _reason = self.status_summary()
+        if state in ("STARTING", "STOPPING"):
+            return f"session is {state}"
+        if not self.auth_authenticated():
+            return "auth not verified"
+        return None
+
+    def format_cost(self) -> str:
+        doc = self.cost_doc
+        if self.current_plan().get("free"):
+            return "no CU metering (Free plan)"
+        if not isinstance(doc, dict):
+            err = self.data_errors.get("cost")
+            return "unknown" + (f" ({err})" if err else " (check pending)")
+        budget = doc.get("budget") if isinstance(doc.get("budget"), dict) else {}
+        spent = budget.get("spent", doc.get("accrued_cu"))
+        soft = budget.get("soft", doc.get("soft_total"))
+        hard = budget.get("hard", doc.get("hard_total"))
+        remaining = budget.get("remaining_hard")
+        state = budget.get("state")
+        parts = []
+        if spent is not None:
+            parts.append(f"spent {_safe(spent, 30)} CU")
+        if soft is not None or hard is not None:
+            parts.append(f"budget {_safe(soft, 30) if soft is not None else '?'} soft / "
+                         f"{_safe(hard, 30) if hard is not None else '?'} hard")
+        if remaining is not None:
+            parts.append(f"{_safe(remaining, 30)} CU remaining on local threshold")
+        if state:
+            parts.append(f"state {_safe(state, 30)}")
+        text = "; ".join(parts) if parts else "unknown"
+        return text + " (local cumulative stop threshold, not a guaranteed account cap)"
+
+    def format_time_left(self) -> str:
+        doc = self.status_doc
+        if not isinstance(doc, dict):
+            return "unknown"
+        tl = doc.get("time_left")
+        if not isinstance(tl, dict) or not tl.get("known") or tl.get("seconds") is None:
+            unknown = doc.get("unknown_fields")
+            suffix = (" (" + ", ".join(_safe(x, 40) for x in unknown) + ")"
+                      if isinstance(unknown, list) and unknown else "")
+            return f"unknown{suffix}"
+        return f"~{format_duration(tl.get('seconds'))} ({_safe(tl.get('source') or 'unknown', 40)})"
+
+    def format_engine(self) -> str:
+        doc = self.status_doc
+        if not isinstance(doc, dict):
+            return "unknown"
+        eng = doc.get("engine")
+        if not isinstance(eng, dict):
+            return "unreachable/unknown"
+        return (f"{_safe(eng.get('state') or 'unknown', 30)} "
+                f"requests={_safe(eng.get('requests'), 20)} "
+                f"ctx={_safe(eng.get('context'), 20)}")
+
+    def format_chat_stats(self, meta: dict) -> str:
+        first = meta.get("first_token_seconds")
+        speed = meta.get("decode_tokens_per_second")
+        tokens = meta.get("completion_tokens")
+        parts = []
+        if first is not None:
+            try:
+                parts.append(f"first token {float(first):.2f}s")
+            except (TypeError, ValueError):
+                parts.append("first token unknown")
+        else:
+            parts.append("first token n/a")
+        if speed is not None:
+            try:
+                parts.append(f"decode {float(speed):.1f} tok/s")
+            except (TypeError, ValueError):
+                pass
+        if tokens is not None:
+            parts.append(f"{_safe(tokens, 20)} tokens")
+        if meta.get("truncated"):
+            parts.append("truncated")
+        if meta.get("disconnected"):
+            parts.append("incomplete stream")
+        return " | ".join(parts)
+
+    # ── actions ──────────────────────────────────────────────────────────
+
+    def request_start(self) -> None:
+        reason = self.start_disabled_reason()
+        if reason:
+            if reason == "auth not verified":
+                self._set_notice(
+                    "Start disabled: Google sign-in is not verified. In a separate "
+                    "terminal run `colab usage`, complete sign-in, then select Retry "
+                    "auth. If AUTH_UNKNOWN persists, use Foreground verify auth.",
+                    "error")
+            else:
+                self._set_notice(f"Start disabled: {reason}.", "warning")
+            return
+        self.previous_screen = self.screen if self.screen != "confirm_start" else "home"
+        self.screen = "confirm_start"
+        self.input_buffer = ""
+        self._set_notice("", "info")
+
+    def cancel_confirm_start(self) -> None:
+        self.screen = "home"
+        self.input_buffer = ""
+        self._set_notice("Start cancelled; nothing was provisioned.", "info")
+
+    def confirm_start_yes(self) -> None:
+        if self.screen != "confirm_start":
+            return
+        reason = self.start_disabled_reason()
+        if reason:
+            self._set_notice(f"Start is no longer allowed: {reason}", "error")
+            self.screen = "home"
+            return
+        plan = self.current_plan()
+        is_free = bool(plan.get("free"))
+        args = ["start", "--json-events"]
+        if not is_free:
+            # The explicit TUI confirmation is the paid-start confirmation.
+            args.append("--yes")
+        self.start_in_progress = True
+        self.screen = "home"
+        self.input_buffer = ""
+        self._start_cancel_event = threading.Event()
+        self._set_notice("Start requested; provisioning progress will appear below.",
+                         "info")
+        cancel_event = self._start_cancel_event
+
+        def worker():
+            try:
+                result = self.runner.stream_json_events(
+                    args,
+                    lambda rec: self.events.put({"type": "op_event", "event": rec}),
+                    cancel_event, timeout=45 * 60.0)
+                self.events.put({"type": "start_done", "result": result})
+            except Exception as exc:
+                self.events.put({
+                    "type": "start_done",
+                    "result": {"exit_code": 1,
+                               "error": sanitize_untrusted(str(exc), 400, 400)},
+                })
+
+        thread = threading.Thread(target=worker, daemon=True,
+                                  name="tui-start-client")
+        self.worker_threads.append(thread)
+        thread.start()
+
+    def trigger_stop(self, *, quit_after: bool = False) -> None:
+        if quit_after:
+            self.quit_after_stop = True
+        self.cancel_chat()
+        if self.stop_in_progress:
+            self._set_notice("Stop already in progress (duplicate request ignored).",
+                             "info")
+            return
+        self.stop_in_progress = True
+        self.stop_verified = None
+        self._set_notice("Stop requested; verifying teardown. Billing may continue "
+                         "until verification completes.", "warning")
+        if self.screen in ("confirm_quit", "confirm_start"):
+            self.screen = "home"
+
+        def worker():
+            try:
+                doc = self.runner.run_json(
+                    ("stop", "--json"), timeout=45 * 60.0,
+                    cancel_event=self._shutdown_event)
+                self.events.put({"type": "stop_done",
+                                 "result": {"doc": doc, "exit_code": 0}})
+            except Exception as exc:
+                self.events.put({
+                    "type": "stop_done",
+                    "result": {"error": sanitize_untrusted(str(exc), 400, 400),
+                               "exit_code": 1},
+                })
+
+        thread = threading.Thread(target=worker, daemon=True,
+                                  name="tui-stop-client")
+        self.worker_threads.append(thread)
+        thread.start()
+
+    def retry_auth(self) -> None:
+        if self.tasks.get("auth", {}).get("running"):
+            self._set_notice("Auth check is already running; retrying after it completes.",
+                             "info")
+            self._schedule_task("auth")
+            return
+        self.auth_retry_count += 1
+        self._set_notice("Retrying read-only auth check (never launches OAuth)...",
+                         "info")
+        self._schedule_task("auth")
+
+    def foreground_verify(self) -> None:
+        if self.auth_authenticated():
+            self._set_notice("Google sign-in is already verified.", "info")
+            return
+        auth = self.auth_doc if isinstance(self.auth_doc, dict) else {}
+        available = auth.get("foreground_verify_available", True)
+        status = auth.get("status") or "AUTH_UNKNOWN"
+        if not available or status != "AUTH_UNKNOWN":
+            self._set_notice(
+                "Foreground verification is offered when the non-interactive probe "
+                "reports AUTH_UNKNOWN. Run `colab usage` in a separate terminal, "
+                "then select Retry.", "info")
+            return
+        self.terminal.leave()
+        try:
+            self.terminal.write(
+                "\nRunning explicit foreground verification: colabctl auth --verify\n"
+                "If `colab usage` asks for authorization, complete it here, then "
+                "return to the TUI.\n\n")
+            try:
+                rc = self.runner.run_foreground(("auth", "--verify"))
+                self._set_notice(
+                    f"Foreground verification finished (exit {rc}); re-checking auth.",
+                    "info" if rc == 0 else "warning")
+            except Exception as exc:
+                self._set_notice(
+                    f"Foreground verification failed: "
+                    f"{sanitize_untrusted(str(exc), 300, 300)}", "error")
+        finally:
+            self.terminal.enter()
+        self.auth_retry_count += 1
+        self._schedule_task("auth")
+        self._dirty = True
+
+    def copy_endpoint(self) -> None:
+        endpoint = self.endpoint()
+        if endpoint is None:
+            self._set_notice("No valid loopback endpoint to copy (TUNNEL_PORT invalid "
+                             "or unavailable).", "error")
+            return
+        seq = osc52_sequence(endpoint, self.env)
+        if seq is None:
+            reason = ("terminal OSC 52 support is unknown/disabled"
+                      if terminal_supports_osc52(self.env) else
+                      "OSC 52 clipboard is opt-in and currently off (set "
+                      "COLABCTL_OSC52=1 in a supported terminal)")
+            self._set_notice(
+                f"Copy not sent: {reason}. Select the endpoint text manually with "
+                "your terminal's mouse/keyboard.", "info")
+            return
+        self.terminal.write(seq)
+        self._set_notice("Copied validated loopback endpoint via OSC 52.", "info")
+
+    def open_chat(self) -> None:
+        endpoint = self.endpoint()
+        state, _reason = self.status_summary()
+        session = (self.status_doc or {}).get("session") if isinstance(self.status_doc, dict) else {}
+        live = bool(isinstance(session, dict) and session.get("live"))
+        if endpoint is None:
+            self._set_notice("Chat unavailable: no valid loopback endpoint.", "error")
+            return
+        if self.stop_in_progress or state == "STOPPING":
+            self._set_notice("Chat unavailable while stopping.", "warning")
+            return
+        if state != "READY" or not live:
+            self._set_notice(
+                f"Chat unavailable: session is {state}, not READY/running. Start the "
+                "session and wait for READY.", "warning")
+            return
+        self.previous_screen = "home"
+        self.screen = "chat"
+        self.input_buffer = ""
+        self.line_buffer = ""
+        self._set_notice("Chat ready. Enter a message; Esc cancels/returns, "
+                         "Ctrl-X is global Stop.", "info")
+
+    def leave_chat(self) -> None:
+        self.cancel_chat()
+        if self.screen == "chat":
+            self.screen = "home"
+        self.input_buffer = ""
+        self.line_buffer = ""
+        self._dirty = True
+
+    def cancel_chat(self) -> None:
+        self.chat_cancel_event.set()
+        client = self.chat_client
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                pass
+        if self.chat_in_progress and self.chat_worker is not None:
+            self.chat_worker.join(timeout=0.2)
+
+    def append_chat(self, text: str) -> None:
+        if not text:
+            return
+        safe = sanitize_untrusted(text, max_chars=4000, max_line_chars=1000)
+        if not safe:
+            return
+        for piece in safe.split("\n"):
+            self.chat_scrollback.append(piece)
+            self.chat_scrollback_chars += len(piece) + 1
+        while (len(self.chat_scrollback) > MAX_SCROLLBACK_LINES or
+               self.chat_scrollback_chars > MAX_SCROLLBACK_CHARS):
+            if not self.chat_scrollback:
+                break
+            old = self.chat_scrollback.popleft()
+            self.chat_scrollback_chars -= len(old) + 1
+        self._dirty = True
+
+    def submit_chat(self, text: str) -> None:
+        if self.chat_in_progress:
+            self._set_notice("A chat response is still streaming; wait or press Esc to cancel.",
+                             "info")
+            return
+        cleaned = sanitize_untrusted(text, MAX_INPUT_CHARS, MAX_INPUT_CHARS).strip()
+        if not cleaned:
+            return
+        if len(cleaned) > MAX_INPUT_CHARS:
+            cleaned = cleaned[:MAX_INPUT_CHARS]
+        endpoint = self.endpoint()
+        state, _reason = self.status_summary()
+        session = (self.status_doc or {}).get("session") if isinstance(self.status_doc, dict) else {}
+        live = bool(isinstance(session, dict) and session.get("live"))
+        if endpoint is None or state != "READY" or not live:
+            self._set_notice("Chat unavailable: session is not READY/running.", "warning")
+            return
+        model = "default"
+        profile = (self.status_doc or {}).get("profile")
+        if isinstance(profile, dict) and profile.get("model"):
+            model = str(profile["model"])
+        history = list(self.chat_messages[-MAX_CHAT_HISTORY_MESSAGES:])
+        history.append({"role": "user", "content": cleaned})
+        try:
+            body = build_chat_request(model, history)
+        except ChatError as exc:
+            self._set_notice(f"Chat request rejected: {exc}", "error")
+            return
+        self.append_chat(f"\nyou> {cleaned}\nassistant> ")
+        self.chat_messages.append({"role": "user", "content": cleaned})
+        self.input_buffer = ""
+        self.line_buffer = ""
+        self.chat_in_progress = True
+        self.chat_stats = ""
+        self.chat_cancel_event = threading.Event()
+        cancel_event = self.chat_cancel_event
+        try:
+            client = self.chat_client_factory(endpoint)
+        except Exception as exc:
+            self.chat_in_progress = False
+            self._set_notice(f"Chat unavailable: {sanitize_untrusted(str(exc), 300, 300)}",
+                             "error")
+            return
+        self.chat_client = client
+        start = self.clock()
+        meta_box: dict = {"first_token_seconds": None,
+                          "decode_tokens_per_second": None}
+        sanitizer = TextSanitizer(max_chars=MAX_CHAT_RESPONSE_CHARS,
+                                  max_line_chars=1000)
+        output_chars = [0]
+        first_tokens = [None]
+        assistant_parts: list = []
+
+        def on_delta(text_part: str) -> None:
+            if first_tokens[0] is None:
+                first_tokens[0] = self.clock() - start
+                meta_box["first_token_seconds"] = first_tokens[0]
+            output_chars[0] += len(text_part)
+            assistant_parts.append(text_part)
+            safe = sanitizer.feed(text_part)
+            if safe:
+                self.events.put({"type": "chat_chunk", "text": safe})
+
+        def on_warning(msg: str) -> None:
+            self.events.put({
+                "type": "chat_chunk",
+                "text": f"\n[stream warning] {sanitize_untrusted(msg, 300, 300)}\n",
+            })
+
+        def worker():
+            try:
+                meta = client.stream_chat(body, cancel_event, on_delta,
+                                          on_warning=on_warning)
+                tail = sanitizer.finish()
+                if tail:
+                    self.events.put({"type": "chat_chunk", "text": tail})
+                now = self.clock()
+                elapsed_decode = max(
+                    0.001, (now - start) - (first_tokens[0] or (now - start)))
+                tokens = meta.get("completion_tokens")
+                if not isinstance(tokens, int) or tokens <= 0:
+                    tokens = max(0, int(output_chars[0] / 4.0))
+                speed = (tokens / elapsed_decode) if (tokens and output_chars[0]) else 0.0
+                meta.update(meta_box)
+                meta["completion_tokens"] = tokens
+                meta["decode_tokens_per_second"] = round(speed, 2)
+                meta["output_chars"] = output_chars[0]
+                if assistant_parts:
+                    self.chat_messages.append({
+                        "role": "assistant",
+                        "content": sanitize_untrusted(
+                            "".join(assistant_parts), MAX_INPUT_CHARS,
+                            MAX_INPUT_CHARS),
+                    })
+                    self.chat_messages = self.chat_messages[-MAX_CHAT_HISTORY_MESSAGES:]
+                self.events.put({"type": "chat_done", "meta": meta})
+            except ChatCancelled:
+                tail = sanitizer.finish()
+                if tail:
+                    self.events.put({"type": "chat_chunk", "text": tail})
+                self.events.put({
+                    "type": "chat_done",
+                    "meta": {"cancelled": True,
+                             "first_token_seconds": first_tokens[0],
+                             "decode_tokens_per_second": None,
+                             "completion_tokens": None}})
+            except Exception as exc:
+                self.events.put({
+                    "type": "chat_done",
+                    "meta": {"error": sanitize_untrusted(str(exc), 400, 400),
+                             "first_token_seconds": first_tokens[0],
+                             "decode_tokens_per_second": None,
+                             "completion_tokens": None}})
+            finally:
+                try:
+                    client.close()
+                except Exception:
+                    pass
+                if self.chat_client is client:
+                    self.chat_client = None
+
+        thread = threading.Thread(target=worker, daemon=True,
+                                  name="tui-chat-stream")
+        self.chat_worker = thread
+        self.worker_threads.append(thread)
+        thread.start()
+
+    def request_quit(self) -> None:
+        if self.screen != "confirm_quit":
+            self.previous_screen = self.screen
+        self.screen = "confirm_quit"
+        self.input_buffer = ""
+        self.line_buffer = ""
+        self._dirty = True
+
+    def quit_keep_running(self) -> None:
+        self.exit_reason = "quit_keep_running"
+        self._running = False
+
+    def quit_cancel(self) -> None:
+        self.screen = (self.previous_screen
+                       if self.previous_screen != "confirm_quit" else "home")
+        self.input_buffer = ""
+        self.line_buffer = ""
+        self._dirty = True
+
+    def quit_with_stop(self) -> None:
+        self._set_notice("Stopping session and verifying teardown before exit...",
+                         "warning")
+        if self.stop_in_progress:
+            self.quit_after_stop = True
+        else:
+            self.trigger_stop(quit_after=True)
+        self.screen = "home"
+
+    # ── input handling ───────────────────────────────────────────────────
+
+    def handle_input_chunk(self, chunk: str) -> None:
+        if not chunk:
+            return
+        if self.terminal.ansi:
+            for ch in chunk:
+                self._handle_key(ch)
+        else:
+            for ch in chunk:
+                if ch == "\x18":
+                    self.trigger_stop()
+                    continue
+                if ch == "\x03":
+                    self.request_quit()
+                    continue
+                self.line_buffer += ch
+                while "\n" in self.line_buffer or "\r" in self.line_buffer:
+                    candidates = [i for i in (self.line_buffer.find("\n"),
+                                              self.line_buffer.find("\r"))
+                                  if i >= 0]
+                    idx = min(candidates)
+                    line = self.line_buffer[:idx]
+                    rest = self.line_buffer[idx + 1:]
+                    if self.line_buffer[idx] == "\r" and rest.startswith("\n"):
+                        rest = rest[1:]
+                    self.line_buffer = rest
+                    self._handle_line(line)
+        self._dirty = True
+
+    def _handle_key(self, ch: str) -> None:
+        if ch == "\x18":  # Ctrl-X: global Stop from every screen
+            self.trigger_stop()
+            return
+        if ch == "\x03":  # Ctrl-C in raw mode: deliberate quit confirmation
+            self.request_quit()
+            return
+        if self.screen == "confirm_quit":
+            if ch in ("\r", "\n", "k", "K"):
+                self.quit_keep_running()
+            elif ch in ("s", "S"):
+                self.quit_with_stop()
+            elif ch in ("c", "C", "\x1b"):
+                self.quit_cancel()
+            return
+        if self.screen == "confirm_start":
+            if ch in ("y", "Y"):
+                self.confirm_start_yes()
+            elif ch in ("n", "N", "\r", "\n", "\x1b"):
+                self.cancel_confirm_start()
+            elif ch in ("3", "s", "S"):
+                self.trigger_stop()
+            return
+        if self.screen == "chat":
+            if ch in ("\r", "\n"):
+                text = self.input_buffer
+                self.input_buffer = ""
+                self.submit_chat(text)
+            elif ch in ("\x7f", "\b"):
+                self.input_buffer = self.input_buffer[:-1]
+            elif ch == "\x1b":
+                if self.chat_in_progress:
+                    self.cancel_chat()
+                    self._set_notice("Cancelling chat stream...", "info")
+                else:
+                    self.leave_chat()
+            elif ch == "\t":
+                pass
+            elif ord(ch) >= 0x20 and ch != "\x7f":
+                if len(self.input_buffer) < MAX_INPUT_CHARS:
+                    cleaned = sanitize_untrusted(ch, 4, 4)
+                    if cleaned:
+                        self.input_buffer += cleaned
+            return
+        # home screen
+        if ch == "1":
+            self.request_start()
+        elif ch == "2":
+            self.open_chat()
+        elif ch in ("3", "s", "S"):
+            self.trigger_stop()
+        elif ch == "4":
+            self.copy_endpoint()
+        elif ch == "5":
+            self.retry_auth()
+        elif ch == "6":
+            self.foreground_verify()
+        elif ch in ("r", "R"):
+            self.refresh_all()
+            self._set_notice("Refreshing status, cost, config and auth...", "info")
+        elif ch in ("q", "Q"):
+            self.request_quit()
+
+    def _handle_line(self, line: str) -> None:
+        value = line.strip()
+        lower = value.lower()
+        if self.screen == "confirm_quit":
+            if lower in ("", "k", "keep"):
+                self.quit_keep_running()
+            elif lower in ("s", "stop"):
+                self.quit_with_stop()
+            elif lower in ("c", "cancel"):
+                self.quit_cancel()
+            return
+        if self.screen == "confirm_start":
+            if lower in ("y", "yes"):
+                self.confirm_start_yes()
+            elif lower in ("3", "s", "stop"):
+                self.trigger_stop()
+            else:
+                self.cancel_confirm_start()
+            return
+        if self.screen == "chat":
+            if lower == "/stop":
+                self.trigger_stop()
+            elif lower == "/back":
+                self.leave_chat()
+            elif lower == "/quit":
+                self.request_quit()
+            elif lower == "/cancel":
+                self.cancel_chat()
+                self._set_notice("Cancelling chat stream...", "info")
+            else:
+                self.input_buffer = line
+                self.submit_chat(line)
+                self.input_buffer = ""
+            return
+        if lower in ("1", "start"):
+            self.request_start()
+        elif lower in ("2", "chat"):
+            self.open_chat()
+        elif lower in ("3", "s", "stop"):
+            self.trigger_stop()
+        elif lower in ("4", "copy"):
+            self.copy_endpoint()
+        elif lower in ("5", "retry", "auth"):
+            self.retry_auth()
+        elif lower in ("6", "verify", "foreground"):
+            self.foreground_verify()
+        elif lower in ("r", "refresh"):
+            self.refresh_all()
+            self._set_notice("Refreshing status, cost, config and auth...", "info")
+        elif lower in ("q", "quit", "exit"):
+            self.request_quit()
+
+    # ── rendering ────────────────────────────────────────────────────────
+
+    def render_lines(self) -> list:
+        state, reason = self.status_summary()
+        status_doc = self.status_doc if isinstance(self.status_doc, dict) else {}
+        session = status_doc.get("session") if isinstance(status_doc.get("session"), dict) else {}
+        tunnel = status_doc.get("tunnel") if isinstance(status_doc.get("tunnel"), dict) else {}
+        endpoint = self.endpoint()
+        auth_status, auth_detail, auth_cmd = self.auth_summary()
+        plan = self.current_plan()
+        plan_text = ("Free (no CU metering)" if plan.get("free")
+                     else f"Paid profile ({_safe(plan.get('gpu') or '?', 30)})")
+        lines = [
+            "Colab Controller — Terminal UI",
+            "[WARNING] " + BILLING_WARNING,
+        ]
+        if self.screen == "confirm_quit":
+            lines.extend([
+                "",
+                "Quit Colab Controller?",
+                "The session may still be running and billing.",
+                "  k / Enter  Keep running and exit (default)",
+                "  s          Stop session, verify teardown, then exit",
+                "  c / Esc    Cancel and return",
+            ])
+            if self.notice:
+                lines.append("")
+                lines.append(f"[{self.notice_kind}] {self.notice}")
+            return lines
+        if self.screen == "confirm_start":
+            lines.extend([
+                "",
+                "Start confirmation:",
+                f"  Plan: {plan_text}    Model: {self.profile_text()}",
+            ])
+            if plan.get("free"):
+                lines.append("  Free plan: no CU metering. Start provisions a Free Colab GPU.")
+            else:
+                lines.append(
+                    "  Paid start: provisioning a paid Colab GPU may consume compute units.")
+                lines.append(
+                    "  The hard budget is a local cumulative stop threshold, not a "
+                    "guaranteed account cap.")
+                next_action = (self.cost_doc or {}).get("next_action") if isinstance(
+                    self.cost_doc, dict) else None
+                if isinstance(next_action, dict) and next_action.get("text"):
+                    lines.append("  " + _safe(next_action.get("text"), 180))
+            lines.extend([
+                "  Confirm?  y = Start   n / Enter / Esc = Cancel (default No)",
+                "  Global Stop: Ctrl-X or 3",
+            ])
+            if self.notice:
+                lines.append("")
+                lines.append(f"[{self.notice_kind}] {self.notice}")
+            return lines
+        if self.screen == "chat":
+            lines.extend([
+                "",
+                f"Chat — session {state} | model {self.profile_text()}",
+                f"Endpoint: {endpoint or 'unavailable'}",
+                ENDPOINT_SELECT_HINT,
+                "-" * 60,
+            ])
+            max_chat_lines = 14
+            scroll = list(self.chat_scrollback)[-max_chat_lines:]
+            if not scroll:
+                lines.append("(no messages yet)")
+            else:
+                lines.extend(scroll)
+            lines.append("-" * 60)
+            if self.chat_in_progress:
+                lines.append("Streaming... (Esc cancels; Ctrl-X Stop global)")
+            elif self.chat_stats:
+                lines.append("Last response: " + self.chat_stats)
+            lines.append(f"Chat input ({len(self.input_buffer)}/{MAX_INPUT_CHARS}): "
+                         f"{_safe(self.input_buffer, MAX_INPUT_CHARS)}_")
+            lines.append("Keys: Enter send | Esc cancel/back | Ctrl-X Stop global | "
+                         "Ctrl-C quit confirmation")
+            if self.notice:
+                lines.append(f"[{self.notice_kind}] {self.notice}")
+            return lines
+        # home
+        lines.extend([
+            "",
+            f"State: {state}  ({reason})",
+            f"Session: {_safe(session.get('name') or 'unknown', 80)} "
+            f"{'running' if session.get('live') else 'not running'}  |  "
+            f"Tunnel: {'up' if tunnel.get('up') else 'down'}  |  "
+            f"Engine: {self.format_engine()}",
+            f"Model: {self.profile_text()}  |  Plan: {plan_text}",
+            f"Auth: {auth_status} — {auth_detail}",
+            f"Auth command (run in a separate terminal): {auth_cmd}",
+        ])
+        if not self.auth_authenticated():
+            lines.append("  Sign in there, return here and select Retry auth (5). "
+                         "Start stays disabled until sign-in verifies.")
+            if auth_status == "AUTH_UNKNOWN":
+                lines.append("  If Retry keeps returning AUTH_UNKNOWN, select "
+                             "Foreground verify auth (6): colabctl auth --verify")
+        lines.extend([
+            f"Endpoint: {endpoint or 'unavailable (invalid/missing TUNNEL_PORT)'}",
+            "  " + ENDPOINT_SELECT_HINT,
+            f"Cost: {self.format_cost()}",
+            f"Time left: {self.format_time_left()}",
+            f"Operation: {_safe(self.active_operation_id or 'none', 80)}  "
+            f"Last event: {_safe(self.last_event_at or 'none', 30)}",
+        ])
+        if self.operation_progress:
+            lines.append("Progress:")
+            for entry in self.operation_progress:
+                lines.append("  " + _safe(entry, 180))
+        disabled = self.start_disabled_reason()
+        start_label = "Start session"
+        if disabled:
+            start_label += f" [disabled: {disabled}]"
+        lines.extend([
+            "",
+            "Actions:",
+            f"  1 {start_label}",
+            "  2 Open chat",
+            f"  3 Stop session (verified teardown)"
+            f"{' [in progress]' if self.stop_in_progress else ''}"
+            "   [global: Ctrl-X works on every screen]",
+            "  4 Copy endpoint (explicit; OSC 52 only if opt-in + supported)",
+            "  5 Retry auth check (read-only; never launches OAuth)",
+            "  6 Foreground verify auth (explicit; offered when AUTH_UNKNOWN)",
+            "  r Refresh status/cost/config/auth",
+            "  q Quit (confirmation: keep running default, or Stop)",
+        ])
+        if self.notice:
+            lines.append("")
+            lines.append(f"[{self.notice_kind}] {self.notice}")
+        return lines
+
+    def render(self) -> str:
+        cols, rows = self.terminal.size()
+        if cols < 40 or rows < 10:
+            text = ("Terminal too small. Need at least 40x10.\n"
+                    "[WARNING] " + BILLING_WARNING + "\n"
+                    "Resize the terminal, or press Ctrl-C / q to quit.")
+        else:
+            lines = self.render_lines()
+            # Bound each rendered line; trusted long warnings wrap in the
+            # terminal instead of losing meaning. All dynamic text was already
+            # sanitized above, and is sanitized again here.
+            line_limit = 240
+            safe_lines = [_safe(line if line else " ", line_limit)
+                          for line in lines]
+            height = max(5, rows - 1)
+            if len(safe_lines) > height:
+                if self.screen == "chat":
+                    safe_lines = safe_lines[:3] + safe_lines[-(height - 3):]
+                else:
+                    safe_lines = safe_lines[:height]
+            text = "\n".join(safe_lines) + "\n"
+        if self.terminal.ansi:
+            self.terminal.write("\x1b[2J\x1b[H" + text)
+        else:
+            self.terminal.write(text)
+        return text
+
+    # ── pump helper / shutdown / run loop ────────────────────────────────
+
+    def pump_until(self, predicate, timeout: float = 2.0,
+                   interval: float = 0.01) -> bool:
+        deadline = time.monotonic() + float(timeout)
+        while time.monotonic() < deadline:
+            self.pump_events()
+            self.poll_journal()
+            if predicate():
+                return True
+            time.sleep(interval)
+        self.pump_events()
+        self.poll_journal()
+        return bool(predicate())
+
+    def _shutdown_workers(self) -> None:
+        self._shutdown_event.set()
+        self._start_cancel_event.set()
+        self.cancel_chat()
+        for _ in range(2):
+            pass
+        for thread in list(self.worker_threads):
+            if thread is threading.current_thread():
+                continue
+            try:
+                thread.join(timeout=0.1)
+            except RuntimeError:
+                pass
+        self.worker_threads = [t for t in self.worker_threads if t.is_alive()]
+        client = self.chat_client
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                pass
+
+    def exit_message(self) -> str:
+        reason = self.exit_reason
+        if reason == "stopped_verified":
+            return ("Verified teardown complete: 0 active assignments, no sessions "
+                    "listed. Billing stopped.")
+        if reason == "teardown_unverified":
+            return ("TEARDOWN_UNVERIFIED: billing may still be active. Check the "
+                    "Colab dashboard or run `colabctl down --all`; do not assume "
+                    "billing stopped.")
+        label = {
+            "quit_keep_running": "TUI closed (keep-running chosen).",
+            "eof": "Terminal input closed (EOF); TUI exited only.",
+        }.get(reason or "", f"TUI closed ({reason or 'exit'}).")
+        return (f"{label} {BILLING_WARNING} Reopen with `colabctl app` to "
+                "reconnect/reconcile, or run `colabctl stop` for verified teardown.")
+
+    def run(self) -> int:
+        try:
+            lock = self.acquire_app_lock()
+        except CommandError as exc:
+            self.terminal.write(f"\n[colabctl] ERROR: {sanitize_untrusted(exc, 300, 300)}\n")
+            return 1
+        if lock is None:
+            self.terminal.write(
+                "\nAnother `colabctl app` instance is already running for this "
+                "checkout. Close it first, or use the CLI commands.\n")
+            return 1
+        self._running = True
+        self._exit_signal = None
+        self.exit_reason = None
+        self._install_signal_handlers()
+        self.terminal.enter()
+        try:
+            self.load_resume_journal()
+            if self.auto_refresh:
+                self.refresh_all()
+            last_journal = self.clock()
+            last_poll = self.clock()
+            last_render = self.clock() - 1.0
+            force_render = True
+            while self._running:
+                if self._exit_signal is not None:
+                    self.exit_reason = f"signal_{self._exit_signal}"
+                    break
+                if self._quit_confirm_requested:
+                    self._quit_confirm_requested = False
+                    self.request_quit()
+                changed = self.pump_events()
+                now = self.clock()
+                chunk = self.terminal.read_chunk(UI_TICK)
+                if chunk is None:
+                    self.exit_reason = "eof"
+                    break
+                if chunk:
+                    self.handle_input_chunk(chunk)
+                    changed = True
+                if self.clock() - last_journal >= JOURNAL_POLL_INTERVAL:
+                    if self.poll_journal():
+                        changed = True
+                    last_journal = self.clock()
+                if (self.auto_refresh and self.poll_interval > 0 and
+                        self.clock() - last_poll >= self.poll_interval):
+                    self.refresh_status_cost()
+                    last_poll = self.clock()
+                if self._resize_flag:
+                    self._resize_flag = False
+                    changed = True
+                if (self._dirty or changed or force_render or
+                        (self.terminal.ansi and self.clock() - last_render >= 1.0)):
+                    self._dirty = False
+                    force_render = False
+                    last_render = self.clock()
+                    self.render()
+        finally:
+            self._shutdown_workers()
+            self.terminal.leave()
+            self._restore_signal_handlers()
+            self.release_app_lock()
+        message = self.exit_message()
+        if message:
+            self.terminal.write("\n" + message + "\n")
+        if self.exit_reason == "teardown_unverified":
+            return 1
+        return 0
+
+
+NON_TTY_FALLBACK = (
+    "`colabctl app` needs an interactive terminal (TTY). No UI was started.\n"
+    "Use the CLI equivalents instead:\n"
+    "  ./colabctl setup\n"
+    "  ./colabctl auth --json\n"
+    "  ./colabctl start\n"
+    "  ./colabctl status --plain\n"
+    "  ./colabctl stop\n"
+)
+
+
+def run_app() -> int:
+    stdin_ok = bool(hasattr(sys.stdin, "isatty") and sys.stdin.isatty())
+    stdout_ok = bool(hasattr(sys.stdout, "isatty") and sys.stdout.isatty())
+    if not (stdin_ok and stdout_ok):
+        print(NON_TTY_FALLBACK, end="", file=sys.stderr)
+        return 2
+    app = TuiApp()
+    return app.run()
+
+
+def main(argv=None) -> int:
+    return run_app()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
