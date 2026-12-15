@@ -21,6 +21,7 @@ Stdlib only (Python 3.9+). No third-party imports.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import fcntl
 import json
 import os
@@ -238,17 +239,119 @@ def have(binary: str) -> bool:
     return shutil.which(binary) is not None
 
 
-def session_names() -> list:
-    """Exact session tokens from `colab sessions`, stdout only."""
+_UNBRACKETED_SESSION_RE = re.compile(r"^(?:\?|[A-Za-z0-9_][A-Za-z0-9_.:@-]*)$")
+
+
+def parse_sessions_output(text: str) -> tuple:
+    """Parse `colab sessions` stdout into (names, malformed_lines).
+
+    `colab` 0.8.1 prints lines shaped like
+    `[name] endpoint | Hardware: T4 | Shape: Standard | Variant: GPU`.
+    Older/local formats without brackets (`name endpoint | ...`, `name | ...`
+    or a bare `name`) are accepted too. Orphaned server-side assignments are
+    shown as `[?] ...`; they are kept as `?` so a teardown check cannot ignore
+    a live assignment just because it has no local name.
+    """
+    names: list = []
+    malformed: list = []
+
+    def add(name: str) -> None:
+        if name not in names:
+            names.append(name)
+
+    for raw in (text or "").splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        low = line.lower()
+
+        if line.startswith("["):
+            match = re.match(r"^\[([^\[\]]*)\](.*)$", line)
+            if not match:
+                malformed.append(line)
+                continue
+            name, rest = match.group(1).strip(), match.group(2).strip()
+            if not name:
+                malformed.append(line)
+                continue
+            if "no active sessions" in low and name.lower() == "colab":
+                continue
+            # Tolerate a duplicated bracketed prefix on the same line.
+            while rest.startswith("["):
+                more = re.match(r"^\[([^\[\]]*)\](.*)$", rest)
+                if not more or more.group(1).strip() != name:
+                    break
+                rest = more.group(2).strip()
+            if name.lower() == "colab" and "|" not in rest and "hardware:" not in rest.lower():
+                # CLI diagnostic line, e.g. `[colab] Pruned 1 stale local session(s).`
+                continue
+            add(name)
+            continue
+
+        if "no active sessions" in low:
+            continue
+
+        if "|" in line:
+            head = line.split("|", 1)[0].strip()
+            if not head:
+                malformed.append(line)
+                continue
+            token = head.split()[0].rstrip(":")
+            if _UNBRACKETED_SESSION_RE.fullmatch(token):
+                add(token)
+            else:
+                malformed.append(line)
+            continue
+
+        parts = line.split()
+        if len(parts) in (1, 2) and _UNBRACKETED_SESSION_RE.fullmatch(parts[0].rstrip(":")):
+            add(parts[0].rstrip(":"))
+            continue
+        malformed.append(line)
+    return names, malformed
+
+
+def sessions_snapshot() -> dict:
+    """Run `colab sessions` once and report whether the output was trustworthy."""
     proc = colab(["sessions"], check=False, timeout=120)
     if proc.returncode != 0:
-        return []
-    names = []
-    for line in (proc.stdout or "").splitlines():
-        token = line.strip().split()[0] if line.strip() else ""
-        if token and not token.startswith("["):
-            names.append(token)
-    return names
+        return {
+            "names": [],
+            "malformed": [],
+            "ok": False,
+            "error": f"colab sessions failed (exit {proc.returncode})",
+            "raw": proc.stdout or "",
+        }
+    try:
+        names, malformed = parse_sessions_output(proc.stdout or "")
+    except Exception as exc:  # defensive: malformed output must never crash teardown
+        return {
+            "names": [],
+            "malformed": [str(exc)],
+            "ok": False,
+            "error": f"could not parse colab sessions output: {type(exc).__name__}",
+            "raw": proc.stdout or "",
+        }
+    if malformed:
+        return {
+            "names": names,
+            "malformed": malformed,
+            "ok": False,
+            "error": f"unparseable colab sessions output ({len(malformed)} malformed line(s))",
+            "raw": proc.stdout or "",
+        }
+    return {
+        "names": names,
+        "malformed": [],
+        "ok": True,
+        "error": None,
+        "raw": proc.stdout or "",
+    }
+
+
+def session_names() -> list:
+    """Exact session tokens from `colab sessions`, stdout only."""
+    return sessions_snapshot()["names"]
 
 
 def session_exists(name: str) -> bool:
@@ -931,16 +1034,18 @@ def gather_telemetry(session: str, started: int) -> dict:
     return out
 
 
-def cmd_down(args) -> int:
+def _cmd_down(args) -> tuple:
     cfg = load_cfg()
     lock = acquire_lock()
     had_state = bool(session_started_at())
+    stop_requested = False
+    stop_errors: list = []
     try:
         pid = watch_pid()
         if pid and pid != os.getpid():
             try:
                 os.kill(pid, signal.SIGTERM)
-                info(f"supervisor stopped (pid {pid})")
+                info(f"supervisor stop signalled (pid {pid})")
             except OSError:
                 pass
         clear_state("watch.pid")
@@ -949,56 +1054,142 @@ def cmd_down(args) -> int:
 
         session = cfg_str(cfg, "COLAB_SESSION")
         if getattr(args, "all", False):
-            names = session_names()
-            if names:
-                info(f"stopping ALL sessions: {', '.join(names)}")
-                colab(["stop", "--all"], check=False, timeout=600)
+            listing = sessions_snapshot()
+            names = listing["names"]
+            if not listing["ok"]:
+                warn(listing["error"] or "could not list sessions before stop")
+            if (not listing["ok"]) or names:
+                if names:
+                    info(f"stop requested: stopping ALL sessions: {', '.join(names)}")
+                else:
+                    info("stop requested: stopping ALL sessions (listing unavailable)")
+                proc = colab(["stop", "--all"], check=False, timeout=600)
+                stop_requested = True
+                if proc.returncode != 0:
+                    detail = ((proc.stderr or proc.stdout or "").strip().splitlines() or [""])[-1]
+                    stop_errors.append(
+                        f"colab stop --all failed (exit {proc.returncode})"
+                        + (f": {detail[:200]}" if detail else "")
+                    )
             else:
                 info("no live sessions to stop")
         else:
-            if session_exists(session):
-                colab(["stop", "-s", session], check=False, timeout=300)
-                info(f"session '{session}' stopped")
+            listing = sessions_snapshot()
+            names = listing["names"]
+            if not listing["ok"]:
+                warn(listing["error"] or "could not list sessions before stop")
+            target_present = session in names
+            if target_present or not listing["ok"]:
+                proc = colab(["stop", "-s", session], check=False, timeout=300)
+                stop_requested = True
+                if proc.returncode != 0:
+                    detail = ((proc.stderr or proc.stdout or "").strip().splitlines() or [""])[-1]
+                    stop_errors.append(
+                        f"colab stop -s {session} failed (exit {proc.returncode})"
+                        + (f": {detail[:200]}" if detail else "")
+                    )
+                info(f"stop requested for session '{session}'; verifying teardown")
             else:
                 info("no live session to stop")
-            others = [name for name in session_names() if name != session]
+            others = [name for name in listing["names"] if name != session]
             if others:
                 warn(f"OTHER sessions are still running: {', '.join(others)}")
                 warn("they keep billing; use `colabctl down --all` to stop them")
 
         time.sleep(5)
-        left = active_assignments()
-        remaining = session_names()
-        if left is None:
+        assignment_count = active_assignments()
+        final_listing = sessions_snapshot()
+        remaining_sessions = list(final_listing["names"])
+        malformed = list(final_listing["malformed"])
+
+        errors = list(stop_errors)
+        if assignment_count is None:
             warn("COULD NOT VERIFY assignments (colab usage failed) "
                  "-- check the Colab dashboard; the meter may still be running")
-        elif left > 0:
-            warn(f"{left} active assignment(s) remain; the meter is still running")
-            print((colab(["sessions"], check=False, timeout=120).stdout or "").strip())
-        elif remaining:
-            warn(f"assignments read 0 but sessions are still listed: {', '.join(remaining)}")
-            warn("re-check in a minute with `colabctl status`")
-        else:
+            errors.append("could not verify assignments (colab usage failed or was unparseable)")
+        elif assignment_count > 0:
+            warn(f"{assignment_count} active assignment(s) remain; the meter is still running")
+            errors.append(f"{assignment_count} active assignment(s) remain")
+            if final_listing.get("raw"):
+                print(final_listing["raw"].strip())
+        if not final_listing["ok"]:
+            warn(final_listing["error"] or "could not verify sessions "
+                 "(colab sessions failed or was unparseable)")
+            errors.append(final_listing["error"] or "could not verify sessions")
+            if malformed:
+                warn(f"malformed colab sessions output ({len(malformed)} line(s)); "
+                     "treating teardown as unverified")
+        elif remaining_sessions:
+            if assignment_count == 0:
+                warn(f"assignments read 0 but sessions are still listed: "
+                     f"{', '.join(remaining_sessions)}")
+                warn("re-check in a minute with `colabctl status`")
+            errors.append(f"sessions still listed: {', '.join(remaining_sessions)}")
+
+        verified = (
+            not errors
+            and assignment_count == 0
+            and final_listing["ok"]
+            and not remaining_sessions
+            and not malformed
+        )
+        error = "; ".join(errors) if errors else None
+
+        if verified:
             info("STOP CONFIRMED: 0 active assignments, no sessions listed")
+            profile = {}
+            raw = read_state("profile")
+            if raw:
+                try:
+                    profile = json.loads(raw)
+                except json.JSONDecodeError:
+                    pass
 
-        profile = {}
-        raw = read_state("profile")
-        if raw:
-            try:
-                profile = json.loads(raw)
-            except json.JSONDecodeError:
-                pass
+            if had_state:
+                record_session(cfg, profile)
+            else:
+                info("no session state; nothing to record")
 
-        if had_state:
-            record_session(cfg, profile)
+            clear_state("started_at", "balance_at_start", "profile", "ports", "pause",
+                        "pause_until", "remote.env", "gpu", "teardown_unverified")
         else:
-            info("no session state; nothing to record")
+            warn(f"TEARDOWN_UNVERIFIED: {error or 'teardown could not be verified'}")
+            warn("billing may still be active; session state and ledger left unchanged")
+            warn("check the Colab dashboard or run `colabctl down --all`, "
+                 "then re-run `colabctl down`")
+            marker = {
+                "state": "TEARDOWN_UNVERIFIED",
+                "at": int(time.time()),
+                "session": session,
+                "stop_requested": bool(stop_requested),
+                "assignment_count": assignment_count,
+                "remaining_sessions": remaining_sessions,
+                "error": error,
+            }
+            write_state("teardown_unverified", json.dumps(marker))
 
-        clear_state("started_at", "balance_at_start", "profile", "ports", "pause",
-                    "pause_until", "remote.env", "gpu")
-        return 0
+        payload = {
+            "stop_requested": bool(stop_requested),
+            "assignment_count": assignment_count,
+            "remaining_sessions": remaining_sessions,
+            "verified": bool(verified),
+            "error": error,
+        }
+        return payload, 0 if verified else 1
     finally:
         release_lock(lock)
+
+
+def cmd_down(args) -> int:
+    if getattr(args, "json", False):
+        real_stdout = sys.stdout
+        with contextlib.redirect_stdout(sys.stderr):
+            payload, code = _cmd_down(args)
+        real_stdout.write(json.dumps(payload, indent=1) + "\n")
+        real_stdout.flush()
+        return code
+    _, code = _cmd_down(args)
+    return code
 
 
 def record_session(cfg: dict, profile: dict) -> None:
@@ -1878,6 +2069,8 @@ def build_parser() -> argparse.ArgumentParser:
     down = sub.add_parser("down", help="stop everything and record the session")
     down.add_argument("--all", action="store_true",
                       help="stop every session on the account, not just COLAB_SESSION")
+    down.add_argument("--json", action="store_true",
+                      help="emit machine-readable teardown result on stdout")
     down.set_defaults(func=cmd_down)
     sub.add_parser("status", help="session, health, VRAM, residency").set_defaults(func=cmd_status)
     sub.add_parser("metrics", help="/metrics summary").set_defaults(func=cmd_metrics)

@@ -76,6 +76,69 @@ tested version; re-run `doctor` and `selftest` afterwards. Full host setup,
 including Debian/Ubuntu and macOS commands, is in
 [REQUIREMENTS.md §1.1](REQUIREMENTS.md#11-install-the-host-tools).
 
+## Install from the public repository
+
+The project is distributed directly from the public GitHub repository
+`https://github.com/milkboyinchina/colab-controller` (once made public per the
+release plan). There is no installer script piped from the network and no
+`curl | sh` step in this path.
+
+### Clone (one-command path)
+
+```sh
+git clone https://github.com/milkboyinchina/colab-controller.git && cd colab-controller && ./colabctl selftest
+```
+
+For a reproducible release, check out the release tag (or the exact commit
+listed in the release notes) and re-run the offline checks before `up`:
+
+```sh
+git checkout v3.0.0          # replace with the published release tag/commit
+./colabctl selftest
+./colabctl lint
+```
+
+### Release archive and checksum
+
+Each release publishes both `colab-controller-<version>.tar.gz` and its
+SHA-256 file `colab-controller-<version>.tar.gz.sha256` as release assets.
+Download both into one directory and verify the checksum **before** extracting
+(`curl -fLO` downloads the files; it is not piped to a shell):
+
+```sh
+VERSION=3.0.0
+BASE="https://github.com/milkboyinchina/colab-controller/releases/download/v${VERSION}"
+curl -fLO "${BASE}/colab-controller-${VERSION}.tar.gz"
+curl -fLO "${BASE}/colab-controller-${VERSION}.tar.gz.sha256"
+
+# Linux
+sha256sum -c "colab-controller-${VERSION}.tar.gz.sha256"
+# macOS
+shasum -a 256 -c "colab-controller-${VERSION}.tar.gz.sha256"
+
+tar -xzf "colab-controller-${VERSION}.tar.gz"
+cd "colab-controller-${VERSION}"
+./colabctl selftest
+```
+
+If a checksum does not match, stop and do not extract or run the archive.
+There is no third-party Python dependency or package install step for
+`colabctl` itself; prerequisites are listed under
+[Requirements](REQUIREMENTS.md#1-host-machine) and
+[Colab CLI](#colab-cli).
+
+### Working-directory behavior
+
+Run commands from the extracted/cloned `colab-controller/` directory (the
+examples in this README assume that). `colabctl` locates itself with
+`Path(__file__).resolve().parent`, so its config, defaults, `state/`,
+`telemetry/`, `remote/`, `clients/`, `clients-out/` and ledger paths resolve
+relative to the script directory rather than an arbitrary caller working
+directory. Explicit paths passed as arguments (for example the local output
+path of `colabctl pull`) resolve relative to the caller's current working
+directory. Using `./colabctl` from the checkout root keeps the documented
+relative paths predictable.
+
 ## Quick start
 
 Run these from this `colab-controller/` directory.

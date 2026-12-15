@@ -115,7 +115,10 @@ prefer `uv` or `pipx`.
 If `colab usage` opens a browser prompt, authenticate once in a real terminal
 before running `colabctl up`. The harness runs non-interactively and cannot
 complete an OAuth flow. `colab update` can move you past the tested version;
-re-run `colabctl doctor` and `colabctl selftest` after updating.
+re-run `colabctl doctor` and `colabctl selftest` after updating. The app/setup
+pre-Start check is a read-only non-interactive probe (§9.2) and never initiates
+OAuth; it reports `AUTH_UNKNOWN` until authentication is verified in a
+separate foreground step.
 
 The default OAuth2 flow caches the token in the OS keyring (Secret Service on
 Linux, Keychain on macOS). A headless Linux host with no unlocked keyring can
@@ -236,3 +239,164 @@ are not mistaken for bugs:
   the installer.
 - **First-token latency tracks prompt size**, not model speed — a large tool
   schema costs seconds of prefill before the first token.
+
+## 9. Locked lifecycle, auth and security contracts (P0.2 / v1.6)
+
+These contracts are locked in the onboarding plan (§4.6/§4.9) and must be
+implemented in Phases 2–3. P0.2 records them only; it does not add worker,
+watchdog, journal or TUI runtime code.
+
+### 9.1 H1 — Single-owner lifecycle worker and thin clients
+
+- **Single owner:** only the detached lifecycle worker holds
+  `state/colabctl.lock` and executes Start/Stop.
+- **Thin clients:** synchronous CLI `up`/`down`/`start`/`stop` (including
+  `--json-events` and `--json`), `cmd_watch` auto-stop, and the TUI ensure the
+  worker is running, enqueue an atomic request under `state/lifecycle/`, tail
+  the event journal by `operation_id` until the terminal event, and exit with
+  the operation's exit code. No client kills the worker or calls `cmd_down`
+  in-process for auto-stop.
+- **CLI SIGINT semantics:** on `up`/`start`, SIGINT enqueues cancel/stop and
+  reports exit code 130 plus the operation ID; on `down`/`stop`, SIGINT lets
+  verified teardown finish. The worker cancels only at safe checkpoints and
+  records uncertain in-flight remote Colab operations for reconciliation.
+- **TUI protocol:** the TUI uses the same fixed-argv thin-client protocol and
+  never acquires the lifecycle lock or writes the request queue directly; it
+  reads the event journal read-only for reconnect/replay from the last
+  sequence number. One UI thread owns terminal rendering/input; lifecycle and
+  chat subprocess I/O use bounded queues so Stop is never blocked.
+
+### 9.2 H2 — Read-only non-interactive auth probe
+
+- The pre-Start probe is read-only and non-interactive, tested against
+  `colab` 0.8.1 on Linux and macOS: fixed-argv `colab usage` or a documented
+  safe local probe with `stdin=DEVNULL`, no TTY, browser blocked via
+  `BROWSER=/bin/false` and `DISPLAY=""`, and a bounded timeout. It **must
+  never initiate OAuth or a browser flow** and must be tested in both
+  unauthenticated and authenticated states.
+- Outcomes are `authenticated`, `unauthenticated` or `AUTH_UNKNOWN`. When
+  `AUTH_UNKNOWN` persists after Retry, an explicit user-triggered foreground
+  verification fallback (`colabctl auth --verify`, or documented temporary TUI
+  suspend running `colab usage` with inherited TTY) must exist so Start cannot
+  deadlock.
+- Start stays disabled until auth is verified; Retry never provisions; no
+  in-app OAuth claim. `setup --dry-run` reports auth unknown and makes no
+  auth/network call.
+
+### 9.3 M2 — Watchdog, heartbeat, lease and stale requests
+
+- Worker heartbeat every **~2s**; lease TTL **15s** (3 missed beats);
+  independent watchdog poll **≤2s**; stale pending request/cancel files expire
+  after **10 minutes** with operation-ID validation.
+- **Supervisor activation** means `pid_alive(watch_pid)` **AND** the initial
+  supervisor heartbeat/state write containing `started_at` and `wall_deadline`,
+  not merely the presence of `watch.pid`.
+- The startup watchdog is launched before provisioning. If the worker dies
+  before activation, the watchdog performs verified teardown (same truth as
+  `down --json`) or records `TEARDOWN_UNVERIFIED`; after activation it hands
+  off and exits.
+- Tests distinguish TUI death, worker death and both dying before and after
+  supervisor activation, plus activation failure and heartbeat/stale-request
+  handling.
+
+### 9.4 L1 — No-listening-socket scope
+
+- TUI, lifecycle worker and watchdog IPC use atomic files/queues only: no HTTP
+  server, listening socket, browser dependency, cookie/CSRF/CSP/XSS/SSE
+  surface or external assets.
+- The existing managed SSH loopback forward
+  `127.0.0.1:TUNNEL_PORT` is unchanged and remains the only local listener;
+  outbound loopback chat connects to it with proxies/redirects disabled and no
+  credentials.
+
+### 9.5 D13 — Detached worker, journal, watchdog and honest limits
+
+- **Detached lifecycle worker:** new session/process group, `stdin=DEVNULL`,
+  no controlling TTY, stdout/stderr redirected to a private state log/journal
+  (never a TUI-owned pipe), ignores SIGHUP, fixed-argv subprocesses only.
+- **Atomic request/cancel queue and event journal:** permission-restricted
+  files under `state/lifecycle/`; append-only bounded/rotated journal (mode
+  0600) recording operation ID, sequence number, phase, timestamps, redacted
+  errors and verified-teardown fields; no secrets/prompts/model output; single
+  writer; clients read from the last sequence; malformed/truncated tails are
+  ignored safely; Stop remains reachable.
+- **Signals:** TUI SIGHUP/SIGTERM/Ctrl-C exits the UI without stopping the
+  worker/session unless Stop was confirmed and prints the billing warning;
+  worker ignores SIGHUP; SIGTERM to worker during Start requests cooperative
+  cancellation at safe checkpoints then verified teardown if provisioned;
+  during Stop it lets verified teardown finish.
+- **Uncertainty:** an in-flight remote Colab operation with an uncertain
+  outcome is recorded `uncertain` and reconciled via `down --json`, `colab
+  usage` and `colab sessions`; it is never assumed stopped.
+- **Verified teardown state:** `down --json` reports `stop_requested`,
+  `assignment_count`, `remaining_sessions`, `verified` and `error`; unverified
+  teardown returns nonzero, preserves `started_at`, `balance_at_start`,
+  `profile`, `ports`, `gpu` and billing/cost context under
+  `TEARDOWN_UNVERIFIED`, and does not finalize the ledger or clear session
+  state until verified.
+- **Honest limits:** no host-side guarantee after host power loss or SIGKILL
+  of all local components (worker + watchdog + supervisor); the journal records
+  the active lease/state and the next launch reconciles; the UI never claims
+  immediate billing stop.
+- **Cleanup gating:** `CLEANUP_ON_FAILURE=true` is enabled for wizard-written
+  configs only by P2.9 after P2.8 verified teardown/death-recovery tests pass;
+  the manual `colab.env.example` default stays `false`.
+
+## 10. Distribution and installation (P0.6)
+
+`colabctl` is distributed as the public GitHub repository
+`https://github.com/milkboyinchina/colab-controller` (made public only after
+P0.8/P5.2). It is not a Python package and has no third-party dependencies.
+
+### One-command clone path
+
+```sh
+git clone https://github.com/milkboyinchina/colab-controller.git && cd colab-controller && ./colabctl selftest
+```
+
+Pin a release by checking out the published tag or exact commit from the
+release notes, then verify offline before using a paid GPU:
+
+```sh
+git checkout v3.0.0          # replace with the published release tag/commit
+./colabctl selftest
+./colabctl lint
+```
+
+### Archive and checksum verification
+
+Each release publishes `colab-controller-<version>.tar.gz` and
+`colab-controller-<version>.tar.gz.sha256` as GitHub release assets. Download
+both into one directory and check the SHA-256 digest before extracting:
+
+```sh
+VERSION=3.0.0
+BASE="https://github.com/milkboyinchina/colab-controller/releases/download/v${VERSION}"
+curl -fLO "${BASE}/colab-controller-${VERSION}.tar.gz"
+curl -fLO "${BASE}/colab-controller-${VERSION}.tar.gz.sha256"
+# Linux
+sha256sum -c "colab-controller-${VERSION}.tar.gz.sha256"
+# macOS
+shasum -a 256 -c "colab-controller-${VERSION}.tar.gz.sha256"
+tar -xzf "colab-controller-${VERSION}.tar.gz"
+cd "colab-controller-${VERSION}"
+./colabctl selftest
+```
+
+Never `curl | sh`, never auto-run remote install scripts, and never extract or
+run an archive whose checksum fails. The existing Colab CLI prerequisite
+(`uv tool install google-colab-cli` after installing `uv`) remains a separate
+approved step documented in §2/§1.1.
+
+### Working-directory behavior
+
+Run the documented commands from the cloned/extracted `colab-controller/`
+directory. `colabctl` resolves its own location with
+`Path(__file__).resolve().parent`; `colab.env`, `colab.env.example`,
+`state/`, `telemetry/`, `remote/`, `clients/`, `clients-out/` and the ledger
+are resolved relative to that script directory, not the caller's current
+working directory. Explicit path arguments (such as `colabctl pull <remote>
+<local>`) resolve relative to the caller's current working directory.
+`TUNNEL_IDENTITY` and other user-supplied home paths are expanded as
+documented. All generated local files remain gitignored; the checkout itself
+needs no `pip install` or virtualenv.
