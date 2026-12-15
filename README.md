@@ -23,6 +23,117 @@ nothing is exposed publicly, and the VM is gone once you stop it.
 
 [ps]: https://github.com/simplexai-labs/PolyStrata
 
+## Quick start (terminal UI)
+
+The recommended path for a medium-low technical user is the terminal UI,
+`colabctl app` (or its desktop launcher). Everything runs in a normal terminal;
+`colabctl` itself never starts OAuth or opens a browser.
+
+1. **Get the repository and run offline checks.** From the directory where you
+   want the checkout:
+
+   ```sh
+   git clone https://github.com/milkboyinchina/colab-controller.git
+   cd colab-controller
+   ./colabctl selftest
+   ```
+
+   Release archives and checksum verification are described under
+   [Install from the public repository](#install-from-the-public-repository).
+   There is no `curl | sh` install step and no Python package install for
+   `colabctl`.
+
+2. **Prepare a fresh host (once).** Install the host tools and Colab CLI from
+   [Requirements](#requirements) / [Colab CLI](#colab-cli). Then preview and run
+   the guided setup:
+
+   ```sh
+   ./colabctl setup --dry-run   # read-only/offline preview; no writes/network
+   ./colabctl setup             # shows prerequisites and an exact diff; default No
+   ```
+
+   `setup` detects missing prerequisites and prints exact commands; it never
+   auto-runs `curl | sh`. It offers Free / Paid T4 / Paid L4 profiles with
+   plain-language spend caps, shows every config key/file it will change before
+   writing, and keeps `colab.env.bak` (mode 0600). If `setup` reports missing
+   tools, run the commands it prints and re-run `setup`; optional
+   `--install-cli` (after confirmation, never in `--dry-run`) runs only
+   `uv tool install google-colab-cli`. On an already prepared host with a
+   `colab.env` (or the shipped defaults), you can skip straight to the auth
+   check and `./colabctl app`.
+
+3. **Authenticate once (read-only check first).** `start` and Start in the TUI
+   refuse to provision until the read-only non-interactive probe reports
+   authenticated:
+
+   ```sh
+   ./colabctl auth             # read-only probe; never starts OAuth
+   ```
+
+   If unauthenticated or `AUTH_UNKNOWN`, run the exact command shown in a
+   separate terminal and finish Google sign-in in the browser:
+
+   ```sh
+   colab usage                 # first run opens the browser OAuth flow
+   ```
+
+   Return to the TUI and choose **Retry** (or run `./colabctl auth`). If the
+   probe still reports `AUTH_UNKNOWN`, use the explicit foreground fallback:
+
+   ```sh
+   ./colabctl auth --verify    # runs `colab usage` with inherited TTY
+   ```
+
+   Retry never provisions and Start remains disabled until auth is verified.
+   A browser is needed only for this OAuth step, which the user runs outside
+   `colabctl`/the TUI.
+
+4. **Open the terminal UI.**
+
+   ```sh
+   ./colabctl app
+   ```
+
+   The TUI needs an interactive TTY; without one it exits 2 and prints the CLI
+   equivalents instead of garbled output. Optionally install a user-level
+   launcher that opens the TUI in a terminal window:
+
+   ```sh
+   ./colabctl install-launcher     # Linux .desktop or macOS .command
+   ./colabctl uninstall-launcher   # removes it
+   ```
+
+   See [Launchers](#launchers) for paths, Gatekeeper notes and WSL2
+   instructions (WSL2 runs `./colabctl app` directly).
+
+5. **Start.** Select **Start**. It is disabled until auth verifies. Paid
+   starts require an explicit confirmation (default **No**); only after that
+   confirmation does the TUI pass `--yes` to the lifecycle thin client (Free
+   starts omit it). Progress is shown in plain language; cold start is about
+   five minutes on Pro T4 and eight minutes on the free shape.
+
+6. **Chat.** Select **Chat**, send a message, and read the streamed response,
+   first-token time and decode speed. The TUI connects only to the literal
+   loopback endpoint `http://127.0.0.1:18081/v1` (proxies ignored, redirects
+   rejected, no credentials sent). Cost so far and time-left are shown with
+   local-threshold wording and honest `unknown` labels when deadlines are
+   missing; Free shows “no CU metering”.
+
+7. **Stop.** Select **Stop** (global action `3` or `Ctrl-X`). The TUI says
+   billing stopped only after verified teardown: 0 active assignments and no
+   listed session. If teardown cannot be verified it shows
+   `TEARDOWN_UNVERIFIED` / “billing may still be active” and tells you to run
+   `./colabctl down --all` and check `colab usage` / `colab sessions`.
+
+> **Closing the terminal or quitting the TUI does not stop the Colab session or
+> its billing.** A persistent warning says so. Deliberate quit (`q`/Ctrl-C)
+> asks for confirmation: **keep running and exit** is the default; **Stop**
+> runs verified teardown before exiting. `SIGHUP`/`SIGTERM`/closed terminal
+> exit the UI only; the detached lifecycle worker/watchdog/supervisor stay
+> responsible and the next launch reconnects. If anything looks wrong, run
+> `./colabctl down --all`, then confirm with `colab usage` (0 active
+> assignments) and `colab sessions` (no sessions listed).
+
 ## Three limits to know before you start
 
 - **Cold start is roughly five minutes** on a Pro T4 (~8 minutes on the free
@@ -46,6 +157,7 @@ The model/GPU/cost matrix is in **[TIERS.md](TIERS.md)**.
 | | |
 |---|---|
 | Host | Linux, macOS, or WSL2; `python3` **3.9+** for `colabctl`, plus `ssh`, `ssh-keygen` |
+| Terminal | Interactive TTY/terminal emulator for `colabctl app` (ANSI terminal; `TERM=dumb` gets a plain line-menu fallback; minimum 40×10 cells). Linux desktop launcher needs an XDG applications dir and a desktop that honors `Terminal=true`; macOS `.command` opens Terminal.app; WSL2 uses a WSL terminal/Windows Terminal WSL profile (best-effort) |
 | Colab CLI | `colab` **0.8.1**, needs **Python 3.12+**, authenticated — [install separately](REQUIREMENTS.md#2-colab-cli) |
 | Installer | `uv` recommended (it fetches Python 3.12+); `pipx`/`pip` need a 3.12+ interpreter |
 | Account | Google account with Colab access; paid tier for the default profiles, free tier works |
@@ -71,9 +183,11 @@ pipx install --python 3.12 google-colab-cli
 ```
 
 If `colab usage` opens a browser, finish the OAuth flow in a real terminal —
-`colabctl up` cannot authenticate for you. `colab update` can move you past the
-tested version; re-run `doctor` and `selftest` afterwards. Full host setup,
-including Debian/Ubuntu and macOS commands, is in
+`colabctl` and the TUI cannot authenticate for you and never launch a browser
+or initiate OAuth. A browser is needed only for that separate sign-in flow.
+`colab update` can move you past the tested version; re-run `doctor` and
+`selftest` afterwards. Full host setup, including Debian/Ubuntu and macOS
+commands, is in
 [REQUIREMENTS.md §1.1](REQUIREMENTS.md#11-install-the-host-tools).
 
 ## Install from the public repository
@@ -139,11 +253,74 @@ path of `colabctl pull`) resolve relative to the caller's current working
 directory. Using `./colabctl` from the checkout root keeps the documented
 relative paths predictable.
 
-## Quick start
+## Launchers
 
-Run these from this `colab-controller/` directory.
+`colabctl install-launcher` creates one user-level file; it never needs sudo
+and never writes into the checkout. `colabctl uninstall-launcher` removes that
+file (idempotent if already absent). Platform-specific behavior:
 
-The guided setup path is:
+### Linux `.desktop`
+
+- Path: `$XDG_DATA_HOME/applications/colabctl.desktop`, or
+  `~/.local/share/applications/colabctl.desktop` when `XDG_DATA_HOME` is unset
+  (relative `XDG_DATA_HOME` values are ignored per the XDG base-dir spec).
+- File: a standard Desktop Entry with `Terminal=true`, `Type=Application`,
+  `Path=<checkout root>` and `Exec="<abs path>/colabctl" app`. Arguments are
+  quoted/escaped with **Desktop Entry rules** (double-quoted reserved
+  characters, field-code `%%`, string escapes), never shell quoting; there is
+  no `sh -c` wrapper. The desktop environment must honor `Terminal=true` and
+  have a terminal emulator installed.
+- Writes are atomic (same-directory temp + fsync + replace) and refuse symlink
+  target or parent paths and non-regular targets. The file is mode 0644; the
+  checkout's `colabctl` must stay executable. If you move the checkout, re-run
+  `install-launcher`.
+- Launch from the applications menu; the terminal window runs `colabctl app`.
+  Closing that window exits the UI only — use **Stop** first if you want to end
+  billing.
+
+### macOS `.command`
+
+- Path: `~/Applications/colab-controller.command`, mode 0755, a plain POSIX
+  shell script that `cd`s to the checkout and `exec`s `<abs path>/colabctl app`.
+  It is not a signed/notarized AppleScript `.app` bundle (per the locked
+  launcher scope).
+- Double-click it in Finder (or `open ~/Applications/colab-controller.command`);
+  Terminal opens and runs the TUI. Closing the Terminal window exits the UI only
+  and may leave the session billing, exactly like the persistent TUI warning.
+  If you move the checkout, re-run `install-launcher`.
+- **Unsigned-download / Gatekeeper handling:** a locally generated launcher has
+  no quarantine attribute. If you downloaded the archive through a browser and
+  macOS quarantines the extracted checkout, Gatekeeper may block it as
+  unsigned. Verify the release checksum from the trusted repository first, then
+  either right-click the `.command` → **Open** / allow it in **System Settings →
+  Privacy & Security → Open Anyway**, or remove quarantine from the downloaded
+  checkout (`xattr -dr com.apple.quarantine ./colab-controller`). Do not disable
+  Gatekeeper system-wide. `install-launcher` also refuses symlink targets/parents
+  and non-executable `colabctl`.
+- Uninstall with `./colabctl uninstall-launcher` (removes only that file; the
+  directory is kept).
+
+### WSL2 (best-effort, not release-gated)
+
+WSL2 is supported as a best-effort path on Windows: run everything inside the
+WSL distribution from a WSL terminal or Windows Terminal's WSL profile.
+
+- Do **not** install a Linux `.desktop` launcher or expect a Windows launcher:
+  `install-launcher` detects WSL2 and tells you to run `./colabctl app`
+  directly; `uninstall-launcher` reports there is nothing to remove.
+- Keep `python3`, `colab`, `ssh`, `colabctl` and the tunnel inside WSL; do not
+  mix Windows-Python `colabctl` with a WSL tunnel. `colabctl`/the TUI never
+  launch a browser; complete `colab usage` OAuth in the WSL terminal/browser
+  flow (WSL keyring/Secret Service or ADC notes in
+  [REQUIREMENTS.md §2](REQUIREMENTS.md#2-colab-cli)).
+- The TUI's chat uses literal WSL loopback `127.0.0.1:18081`. Do not assume
+  Windows `localhostForwarding` makes the endpoint reachable from a Windows
+  app; use the in-TUI chat, or run a client inside WSL. WSL2 behavior is
+  documented/tested only best-effort and is not part of the release gate.
+
+## CLI quick start (advanced)
+
+Run these from this `colab-controller/` directory. The guided setup path is:
 
 ```sh
 ./colabctl setup --dry-run   # strictly read-only/offline preview; no auth or network
@@ -160,9 +337,7 @@ keeps the previous file as `colab.env.bak` (mode 0600). `./colabctl setup
 prints safe effective values (secret values are never included);
 `./colabctl config set KEY=VALUE` edits only an allowlist of non-secret keys.
 
-If `setup` reports missing prerequisites, it prints exact commands to run; it
-never auto-runs `curl | sh`. On a prepared host, the manual path below remains
-available:
+On a prepared host, the manual CLI path remains available:
 
 ```sh
 test -f colab.env || cp colab.env.example colab.env
@@ -206,6 +381,8 @@ OpenAI-compatible client at the rendered URL. When you are done:
 | | |
 |---|---|
 | `app` | interactive terminal UI (`tui.py`, TTY only): status card, Start/Stop, Cost/time-left, auth command + Retry + foreground fallback, endpoint copy (opt-in OSC 52), minimal streaming chat; non-TTY prints CLI fallback; never holds the lifecycle lock |
+| `install-launcher` | install user-level Linux `.desktop` (`Terminal=true`) or macOS `.command` launcher for `colabctl app`; refuses symlinks; WSL2 prints direct-run guidance |
+| `uninstall-launcher` | remove the user-level launcher (idempotent; WSL2 reports nothing installed) |
 | `up` | provision → install → start → tunnel → supervise → render clients; thin client of the detached worker; paid start needs interactive confirmation or `--yes`; `--json-events` emits JSONL journal events |
 | `start` | alias for `up` (same options and safety checks) |
 | `down` | stop `COLAB_SESSION`, verify, record; thin client of the detached worker; `--all` forces stop-all when assignment lag remains; `--json` emits the versioned teardown result |
@@ -398,7 +575,11 @@ On a prepared, authenticated machine with an interactive TTY:
 ```sh
 ./colabctl setup        # once: config, prerequisites, sign-in guidance
 ./colabctl app          # terminal UI (non-TTY prints CLI fallback commands)
+./colabctl install-launcher   # optional desktop/macOS launcher for `app`
 ```
+
+The launchers only start the same TTY-only `colabctl app` process; WSL2 runs
+`./colabctl app` directly (see [Launchers](#launchers)).
 
 The TUI is stdlib-only (`tui.py`, no HTTP server/listening socket, no browser
 or external assets). It owns terminal rendering/input on one nonblocking UI
@@ -530,6 +711,9 @@ Every row is a failure that has actually happened.
 | `/health` returns **404** | Colab's `node` owns 8080 and 404s | `POLY_PORT=auto`, or any port but 8080 |
 | installer asks for Python 3.10+ *after installing it* | Colab's `python3` is 3.13 with no `ensurepip`; the apt fallback installs venv for 3.12 and `$PY` never changes | the shim in `bootstrap.sh` finds a capable interpreter by capability, not name |
 | `colab ssh` fails with **HTTP 429** | one ssh channel per runtime; the tunnel holds it | `colabctl shell` / `logs` close the tunnel first |
+| `install-launcher` says symlink refused | target or its `applications` parent is a symlink | remove the symlink or use the default XDG path, then re-run |
+| macOS double-click is blocked by Gatekeeper | downloaded archive has quarantine and the `.command` is unsigned | verify checksum; right-click Open / Privacy & Security, or `xattr -dr com.apple.quarantine` the checkout |
+| WSL2 endpoint not reachable from Windows | WSL localhost forwarding is not assumed | use TUI chat inside WSL or run the client in WSL |
 | first token takes 20 s+ for a one-word question | the prompt is thousands of tokens of tool schemas | check `reused` in `colabctl metrics`; trim tools |
 | VRAM close to the total | KV growth at long context | lower `POLY_CONTEXT`, or `POLY_KV=q4_0` |
 | client cannot connect | tunnel down, or session gone | `colabctl status`, then `up` |
@@ -541,6 +725,8 @@ Every row is a failure that has actually happened.
 
 ```
 colabctl               entry point (Python, stdlib only)
+tui.py                 terminal UI (stdlib only)
+setup_wizard.py        setup/auth/guided config logic
 colab.env              your settings, chmod 600        not shared
 colab.env.example      defaults + schema                safe to share
 REQUIREMENTS.md        host, CLI, account tiers

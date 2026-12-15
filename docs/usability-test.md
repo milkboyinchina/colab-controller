@@ -8,6 +8,12 @@ outputs in the external `../reports/` workspace directory, **not** in the
 published repository; redact personal identifiers, account details and raw
 balances before sharing summaries.
 
+> **Execution status:** protocol/template only. The live usability gate
+> (P4.5/P4.6) has **not** been run yet; it requires owner approval, human
+> medium-low technical participants, fresh Linux and macOS accounts (WSL2
+> best-effort), and the remaining D14 live-test allowance. Do not record
+> placeholder or simulated rows as a passing gate.
+
 ## 1. Persona and preconditions
 
 ### Participant persona
@@ -83,7 +89,10 @@ Expected flow:
    terminal/browser, return and select **Retry**. If the probe still reports
    `AUTH_UNKNOWN`, use the explicit user-triggered foreground verification
    fallback. Start must remain disabled until auth is verified.
-3. **Open the terminal UI** with `colabctl app` or the installed launcher.
+3. **Open the terminal UI** with `colabctl app` or the installed launcher
+   (`./colabctl install-launcher`; Linux `.desktop` / macOS `.command`; WSL2
+   runs `colabctl app` directly, best-effort). On macOS record any Gatekeeper
+   prompt handling from the README's unsigned-download instructions.
 4. **Start** the session, review/confirm spend if paid (explicit confirmation;
    no silent `--yes`), and observe plain progress.
 5. **Send one message** in the TUI chat and observe the response/speed.
@@ -170,7 +179,7 @@ Copy this sheet per participant. Use only a non-identifying participant ID
 |---|---|---|---|
 | Install from public repo | `[Y/N]` | `[notes]` | `[notes]` |
 | Pre-Start auth check + Retry/foreground fallback | `[Y/N]` | `[auth path]` | `[notes]` |
-| Open terminal UI (`app`/launcher) | `[Y/N]` | `[notes]` | `[notes]` |
+| Open terminal UI (`app`/launcher; launcher install/uninstall if used) | `[Y/N]` | `[notes]` | `[notes]` |
 | Review/confirm spend and Start | `[Y/N]` | `[notes]` | `[notes]` |
 | Send one chat message | `[Y/N]` | `[first token/speed if shown]` | `[notes]` |
 | Read cost and time-left | `[Y/N]` | `[labels understood?]` | `[notes]` |

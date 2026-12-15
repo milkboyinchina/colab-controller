@@ -8,6 +8,9 @@ Stdlib only (Python 3.9+). No third-party imports.
     colabctl down        stop everything and reconcile the ledger
     colabctl stop        alias for down
     colabctl setup       guided config, prerequisites, auth and safe defaults
+    colabctl app         interactive terminal UI (TTY only)
+    colabctl install-launcher    install Linux .desktop / macOS .command launcher
+    colabctl uninstall-launcher  remove the installed launcher
     colabctl config      safe effective config / allowlisted config set
     colabctl auth        read-only auth probe; --verify foreground fallback
     colabctl status      one screen: session, health, VRAM, residency
@@ -4392,6 +4395,355 @@ def cmd_clients(args) -> int:
 
 
 # ───────────────────────────────────────────────────────────────────────────
+# launchers (P4.1 Linux .desktop, P4.2 macOS .command, P4.3 WSL2 guidance)
+# ───────────────────────────────────────────────────────────────────────────
+
+class LauncherError(Exception):
+    """Launcher install/uninstall or quoting error with a plain message."""
+
+
+_DESKTOP_RESERVED = set(' \t\n"\'\\><~|&;$*?#' + "()`")
+
+
+def _launcher_home(env=None) -> Path:
+    env_map = os.environ if env is None else env
+    home = str(env_map.get("HOME") or "").strip()
+    if home:
+        return Path(home)
+    return Path.home()
+
+
+def is_wsl(env=None, proc_version_text=None) -> bool:
+    """Best-effort WSL detection (env markers or /proc/version)."""
+    env_map = os.environ if env is None else env
+    if env_map.get("WSL_DISTRO_NAME") or env_map.get("WSL_INTEROP"):
+        return True
+    if proc_version_text is None:
+        try:
+            proc_version_text = Path("/proc/version").read_text(
+                encoding="utf-8", errors="replace")
+        except OSError:
+            proc_version_text = ""
+    text = (proc_version_text or "").lower()
+    return "microsoft" in text or "wsl" in text
+
+
+def detect_launcher_platform(system=None, env=None,
+                             proc_version_text=None) -> str:
+    """Return one of linux, macos, wsl2 or unsupported."""
+    system_name = platform.system() if system is None else system
+    if system_name == "Darwin":
+        return "macos"
+    if system_name == "Linux":
+        if is_wsl(env, proc_version_text=proc_version_text):
+            return "wsl2"
+        return "linux"
+    return "unsupported"
+
+
+def linux_desktop_dir(env=None) -> Path:
+    env_map = os.environ if env is None else env
+    xdg = str(env_map.get("XDG_DATA_HOME") or "").strip()
+    if xdg and os.path.isabs(xdg):
+        return Path(xdg) / "applications"
+    return _launcher_home(env_map) / ".local" / "share" / "applications"
+
+
+def linux_desktop_path(env=None) -> Path:
+    return linux_desktop_dir(env) / "colabctl.desktop"
+
+
+def macos_command_path(env=None) -> Path:
+    return _launcher_home(env) / "Applications" / "colab-controller.command"
+
+
+def desktop_entry_escape(value: str) -> str:
+    """Desktop Entry string-value escaping (not shell quoting)."""
+    if "\x00" in value:
+        raise LauncherError("launcher path/value must not contain NUL")
+    out = []
+    for ch in value:
+        if ch == "\\":
+            out.append("\\\\")
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\t":
+            out.append("\\t")
+        elif ch == "\r":
+            out.append("\\r")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def desktop_entry_quote_arg(arg: str) -> str:
+    """Quote one Exec argument per the Desktop Entry specification.
+
+    Literal '%' is doubled first so it is not read as a field code. Reserved
+    arguments are double-quoted with `"`, `` ` ``, '$' and '\\\\' backslash-
+    escaped; the result then gets Desktop Entry string-value escaping.
+    """
+    if "\x00" in arg:
+        raise LauncherError("launcher path/value must not contain NUL")
+    value = arg.replace("%", "%%")
+    needs_quote = (
+        value == "" or
+        any(ch in _DESKTOP_RESERVED or ord(ch) < 0x20 or ord(ch) == 0x7f
+            for ch in value)
+    )
+    if needs_quote:
+        quoted = ['"']
+        for ch in value:
+            if ch in ('\\', '"', "`", "$"):
+                quoted.append("\\")
+            quoted.append(ch)
+        quoted.append('"')
+        value = "".join(quoted)
+    return desktop_entry_escape(value)
+
+
+def desktop_entry_exec(args) -> str:
+    return " ".join(desktop_entry_quote_arg(str(arg)) for arg in args)
+
+
+def render_desktop_entry(colabctl_path, root_dir=None) -> str:
+    """Render the Linux .desktop launcher (Terminal=true, Desktop Entry rules)."""
+    cli = Path(colabctl_path)
+    root = Path(root_dir) if root_dir is not None else cli.parent
+    for value in (str(cli), str(root)):
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7f or ord(ch) == 0 for ch in value):
+            raise LauncherError(
+                "launcher path must not contain control characters or NUL")
+    lines = [
+        "[Desktop Entry]",
+        "Type=Application",
+        "Version=1.0",
+        "Name=Colab Controller",
+        "Comment=Start, chat with, and stop a Colab GPU model",
+        f"Exec={desktop_entry_exec((str(cli), 'app'))}",
+        f"Path={desktop_entry_escape(str(root))}",
+        "Terminal=true",
+        "StartupNotify=false",
+        "Categories=Development;Utility;",
+        "Icon=utilities-terminal",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def shell_single_quote(value: str) -> str:
+    """POSIX sh single-quote one value (used only in the macOS .command)."""
+    if "\x00" in value or "\n" in value or "\r" in value:
+        raise LauncherError(
+            "launcher path must not contain newlines/CR/NUL")
+    return "'" + value.replace("'", "'\"'\"'") + "'"
+
+
+def render_macos_command(colabctl_path, root_dir=None) -> str:
+    """Render the macOS `~/Applications/colab-controller.command` launcher."""
+    cli = Path(colabctl_path)
+    root = Path(root_dir) if root_dir is not None else cli.parent
+    cli_q = shell_single_quote(str(cli))
+    root_q = shell_single_quote(str(root))
+    return (
+        "#!/bin/sh\n"
+        "# Generated by `colabctl install-launcher` (unsigned local shell script,\n"
+        "# not an AppleScript .app). Re-run install-launcher if the checkout moves.\n"
+        "set -eu\n"
+        f"COLABCTL_DIR={root_q}\n"
+        f"COLABCTL_BIN={cli_q}\n"
+        "if [ ! -x \"$COLABCTL_BIN\" ]; then\n"
+        "  printf '%s\\n' \"colabctl launcher: not executable: $COLABCTL_BIN\" >&2\n"
+        "  printf '%s\\n' \"Run: chmod +x \\\"$COLABCTL_BIN\\\" and re-run install-launcher if needed\" >&2\n"
+        "  exit 1\n"
+        "fi\n"
+        "cd \"$COLABCTL_DIR\" || exit 1\n"
+        "exec \"$COLABCTL_BIN\" app\n"
+    )
+
+
+def _launcher_parent(path: Path) -> None:
+    parent = path.parent
+    if parent.is_symlink():
+        raise LauncherError(
+            f"refusing symlink parent directory: {parent}")
+    if parent.exists() and not parent.is_dir():
+        raise LauncherError(
+            f"launcher parent is not a directory: {parent}")
+    parent.mkdir(parents=True, exist_ok=True)
+    if parent.is_symlink() or not parent.is_dir():
+        raise LauncherError(
+            f"launcher parent is not a safe directory: {parent}")
+
+
+def _launcher_refuse_target(path: Path) -> None:
+    if path.is_symlink():
+        raise LauncherError(f"refusing symlink launcher path: {path}")
+    if path.exists() and not path.is_file():
+        raise LauncherError(f"launcher path is not a regular file: {path}")
+
+
+def _atomic_launcher_write(path: Path, data: bytes, mode: int) -> None:
+    _launcher_refuse_target(path)
+    _launcher_parent(path)
+    # Re-check after creating parents to close obvious symlink/race cases.
+    _launcher_refuse_target(path)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp",
+                                    dir=str(path.parent))
+    tmp = Path(tmp_name)
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(str(tmp), str(path))
+        tmp = None
+        try:
+            os.chmod(path, mode)
+        except OSError:
+            pass
+        try:
+            dir_fd = os.open(str(path.parent), os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError:
+            pass
+    finally:
+        if tmp is not None:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
+def _launcher_cli_path(colabctl_path=None) -> Path:
+    cli = Path(colabctl_path) if colabctl_path is not None else Path(sys.argv[0])
+    if colabctl_path is None:
+        cli = ROOT / "colabctl"
+    try:
+        cli = cli.resolve()
+    except OSError:
+        pass
+    if not cli.is_file():
+        raise LauncherError(f"colabctl executable not found: {cli}")
+    if not os.access(str(cli), os.X_OK):
+        raise LauncherError(
+            f"colabctl is not executable: {cli}; run: chmod +x colabctl")
+    return cli
+
+
+def install_launcher(platform_name=None, env=None, colabctl_path=None,
+                     root_dir=None, proc_version_text=None) -> dict:
+    """Install the user-level launcher and return {platform,path,changed,...}."""
+    if platform_name is None:
+        platform_name = detect_launcher_platform(
+            env=env, proc_version_text=proc_version_text)
+    if platform_name == "wsl2":
+        raise LauncherError(
+            "WSL2 launchers are not installed; run `./colabctl app` from a "
+            "WSL terminal (Windows Terminal WSL profile). See README.md "
+            "WSL2 notes.")
+    if platform_name == "unsupported":
+        raise LauncherError(
+            "install-launcher supports Linux desktop (.desktop) and macOS "
+            "(.command) only; native Windows is not supported (use WSL2 and "
+            "run `./colabctl app`).")
+    if platform_name not in ("linux", "macos"):
+        raise LauncherError(f"unknown launcher platform: {platform_name}")
+    cli = _launcher_cli_path(colabctl_path)
+    root = Path(root_dir).resolve() if root_dir is not None else ROOT.resolve()
+    if platform_name == "linux":
+        path = linux_desktop_path(env)
+        text = render_desktop_entry(cli, root)
+        mode = 0o644
+    else:
+        path = macos_command_path(env)
+        text = render_macos_command(cli, root)
+        mode = 0o755
+    data = text.encode("utf-8")
+    _launcher_refuse_target(path)
+    changed = True
+    if path.is_file():
+        try:
+            changed = (path.read_bytes() != data or
+                       (path.stat().st_mode & 0o777) != mode)
+        except OSError:
+            changed = True
+    _atomic_launcher_write(path, data, mode)
+    return {"platform": platform_name, "path": path, "changed": changed,
+            "mode": mode, "colabctl": cli, "root": root}
+
+
+def uninstall_launcher(platform_name=None, env=None,
+                       proc_version_text=None) -> dict:
+    """Remove the user-level launcher; idempotent and symlink-safe."""
+    if platform_name is None:
+        platform_name = detect_launcher_platform(
+            env=env, proc_version_text=proc_version_text)
+    if platform_name == "wsl2":
+        return {"platform": platform_name, "path": None, "removed": False,
+                "message": "WSL2 uses `./colabctl app`; no launcher is installed by colabctl."}
+    if platform_name == "unsupported":
+        raise LauncherError(
+            "uninstall-launcher supports Linux desktop (.desktop) and macOS "
+            "(.command) only.")
+    if platform_name == "linux":
+        path = linux_desktop_path(env)
+    elif platform_name == "macos":
+        path = macos_command_path(env)
+    else:
+        raise LauncherError(f"unknown launcher platform: {platform_name}")
+    if path.is_symlink():
+        # Unlinking the symlink removes only the launcher entry; never follow it.
+        path.unlink()
+        return {"platform": platform_name, "path": path, "removed": True}
+    if not path.exists():
+        return {"platform": platform_name, "path": path, "removed": False}
+    if not path.is_file():
+        raise LauncherError(f"launcher path is not a regular file: {path}")
+    path.unlink()
+    try:
+        dir_fd = os.open(str(path.parent), os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except OSError:
+        pass
+    return {"platform": platform_name, "path": path, "removed": True}
+
+
+def cmd_install_launcher(args) -> int:
+    try:
+        result = install_launcher(env=os.environ)
+    except LauncherError as exc:
+        die(str(exc), 2)
+    action = "Installed" if result["changed"] else "Launcher already up to date:"
+    print(f"{action} {result['platform']} launcher: {result['path']}")
+    if result["platform"] == "linux":
+        print("Open it from your applications menu, or run: ./colabctl app")
+    else:
+        print("Double-click it in Finder (opens Terminal), or run: ./colabctl app")
+    return 0
+
+
+def cmd_uninstall_launcher(args) -> int:
+    try:
+        result = uninstall_launcher(env=os.environ)
+    except LauncherError as exc:
+        die(str(exc), 2)
+    if result["path"] is None:
+        print(result.get("message") or "No launcher installed.")
+    elif result["removed"]:
+        print(f"Removed launcher: {result['path']}")
+    else:
+        print(f"Launcher not installed: {result['path']}")
+    return 0
+
+
+# ───────────────────────────────────────────────────────────────────────────
 # doctor / lint / models / selftest
 # ───────────────────────────────────────────────────────────────────────────
 
@@ -5310,6 +5662,35 @@ def cmd_selftest(args) -> int:
               "webbrowser" not in tui_src and
               "urllib.request" not in tui_src)
 
+    # --- Phase 4 pure launcher checks -----------------------------------
+    desktop_text = render_desktop_entry("/opt/colab ctl/colabctl", "/opt/colab ctl")
+    check("launcher desktop entry quotes Exec and Terminal=true",
+          'Exec="/opt/colab ctl/colabctl" app' in desktop_text and
+          "Terminal=true" in desktop_text and
+          "Path=/opt/colab ctl" in desktop_text and
+          "sh -c" not in desktop_text)
+    referenced = desktop_entry_quote_arg("/opt/a$b`c%100")
+    check("launcher desktop entry escapes field codes/quotes",
+          "%%" in referenced and "\\\\" in referenced and
+          desktop_entry_escape("a\\b\nc") == "a\\\\b\\nc")
+    mac_text = render_macos_command("/opt/my'app/colabctl", "/opt/my'app")
+    check("launcher mac command shell-quotes and execs app",
+          "exec \"$COLABCTL_BIN\" app" in mac_text and
+          "COLABCTL_BIN='/opt/my'\"'\"'app/colabctl'" in mac_text)
+    with tempfile.TemporaryDirectory() as tmp:
+        script = Path(tmp) / "launcher.command"
+        script.write_text(mac_text, encoding="utf-8")
+        syntax = subprocess.run(["/bin/sh", "-n", str(script)],
+                                capture_output=True, text=True)
+        check("launcher mac command is valid POSIX sh",
+              syntax.returncode == 0, syntax.stderr.strip()[:120])
+    check("launcher platform detection linux/macos/wsl2",
+          detect_launcher_platform("Linux", env={}, proc_version_text="") == "linux" and
+          detect_launcher_platform("Darwin", env={}, proc_version_text="") == "macos" and
+          detect_launcher_platform("Linux", env={"WSL_DISTRO_NAME": "Ubuntu"},
+                                   proc_version_text="") == "wsl2" and
+          detect_launcher_platform("Windows", env={}, proc_version_text="") == "unsupported")
+
     print()
     if failures:
         print(f"{len(failures)} selftest failure(s)")
@@ -5438,6 +5819,15 @@ def build_parser() -> argparse.ArgumentParser:
     app_p = sub.add_parser(
         "app", help="interactive terminal UI (TTY only; start/chat/cost/stop)")
     app_p.set_defaults(func=cmd_app)
+
+    sub.add_parser(
+        "install-launcher",
+        help="install user-level Linux .desktop or macOS .command TUI launcher"
+    ).set_defaults(func=cmd_install_launcher)
+    sub.add_parser(
+        "uninstall-launcher",
+        help="remove the user-level launcher installed by install-launcher"
+    ).set_defaults(func=cmd_uninstall_launcher)
 
     status_p = sub.add_parser("status", help="session, health, VRAM, residency")
     status_group = status_p.add_mutually_exclusive_group()
