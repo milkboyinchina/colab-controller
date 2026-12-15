@@ -205,21 +205,22 @@ OpenAI-compatible client at the rendered URL. When you are done:
 
 | | |
 |---|---|
-| `up` | provision → install → start → tunnel → supervise → render clients; paid start needs interactive confirmation or `--yes` |
+| `up` | provision → install → start → tunnel → supervise → render clients; thin client of the detached worker; paid start needs interactive confirmation or `--yes`; `--json-events` emits JSONL journal events |
 | `start` | alias for `up` (same options and safety checks) |
-| `down` | stop `COLAB_SESSION`, verify, record. `--all` stops every session |
+| `down` | stop `COLAB_SESSION`, verify, record; thin client of the detached worker; `--all` forces stop-all when assignment lag remains; `--json` emits the versioned teardown result |
 | `stop` | alias for `down` (same options and safety checks) |
 | `setup` | guided config/prerequisite/auth wizard; `--dry-run`, `--json`, `--yes`, `--restore`, `--offline`, `--install-cli` |
 | `config` | safe effective config (`--json`) or allowlisted `config set KEY=VALUE` |
 | `auth` | read-only non-interactive auth probe (`--json`); `--verify` runs the explicit foreground `colab usage` check |
-| `status` | session, health, VRAM, expert residency, supervisor |
+| `status` | default output unchanged: session, health, VRAM, residency, supervisor; `--plain` adds durable state/deadlines/time-left; `--json` is the versioned app contract (exit 0 even when STOPPED) |
+| `diagnose` | offline-by-default, whitelist-based, redacted diagnostic bundle; `--json`, `--live` (read-only auth probe only), `--output FILE` (mode 0600) |
 | `metrics` | `/metrics` summary plus a per-request prefill/decode table |
-| `cost` | current accrual + history; `--month`, `--session`, `--json` |
+| `cost` | current accrual + history; `--month`, `--session`, `--json` (versioned; existing `records`/`current` keys preserved additively) |
 | `clients` | re-render `clients/` into `clients-out/` |
 | `shell [cmd]` | `colab ssh`; closes the tunnel first, reopens it after. With `cmd`, runs one command |
 | `pull <remote> <local>` | copy a file out over the ssh channel, verify each line as JSON, reopen the tunnel. It targets `COLAB_SESSION`; it has **no `--session` flag** |
 | `logs` | tail bootstrap, server and engine logs |
-| `watch` | the supervisor: telemetry sampling, idle stop, hard-budget stop |
+| `watch` | the supervisor: telemetry sampling, idle stop, hard-budget stop; auto-stop submits a thin-client Stop to the lifecycle worker |
 | `watch pause [min]` | keep the idle and budget stops armed but ignore engine restarts (default 180 min) |
 | `watch stop` | stop the supervisor — **also disables the idle and budget stops** |
 | `models [family]` | tiers known to work per family |
@@ -250,8 +251,10 @@ OpenAI-compatible client at the rendered URL. When you are done:
   TTY). No in-app OAuth or browser automation is claimed.
 - **Offline/read-only:** `setup --offline` or `COLABCTL_OFFLINE=1` skips auth
   and install commands; setup detects a read-only checkout and refuses to
-  write. `CLEANUP_ON_FAILURE` stays `false` in wizard output until the P2.8
-  verified-cleanup gate and P2.9 enablement.
+  write. Wizard-written configs enable `CLEANUP_ON_FAILURE=true` after the
+  Phase 2 verified teardown/death-recovery tests; failures then use the same
+  verified teardown as `down --json`. The manual `colab.env.example` default
+  deliberately stays `false`.
 
 ## Configuration
 
@@ -309,9 +312,83 @@ Failures read better when the step is numbered.
 12  start the supervisor, render client configs
 ```
 
-Everything after step 2 runs inside a guarded block: any failure prints that the
-VM is still billing and how to stop it (`CLEANUP_ON_FAILURE=true` instead tears
-it down automatically).
+Everything after step 2 runs inside the detached lifecycle worker. On failure
+the worker reports whether billing may still be active and how to stop it;
+`CLEANUP_ON_FAILURE=true` (enabled by wizard-written configs, false in the
+manual example) instead performs the same verified teardown as `down --json`
+and records `TEARDOWN_UNVERIFIED` with preserved state if verification fails.
+
+## Status, diagnostics and lifecycle safety
+
+- **Durable status model:** `STOPPED`, `STARTING`, `READY`, `DEGRADED`,
+  `STOPPING`, `ERROR` with operation IDs/reasons in `state/status.json`.
+  The supervisor persists `started_at`, `last_activity_at`, `idle_deadline`
+  and `wall_deadline` in `state/supervisor.json`. Missing or stale values are
+  reported as `null`/unknown with `estimate_source` and `unknown_fields`; an
+  exact idle deadline is never inferred from `IDLE_MIN` alone. Supervisor
+  activation requires a live supervisor pid **and** that initial state write
+  with `started_at`/`wall_deadline`, not merely `watch.pid`.
+- **Status interfaces:** default `colabctl status` output is preserved
+  byte-for-byte. `status --plain` prints the plain-language state, deadlines
+  and honest unknown/time-left labels (exit 0 if a session is live, else 1).
+  `status --json` prints `schema_version`, `state`, operation/reason,
+  session/tunnel/engine/supervisor/profile, plan/metering (Free says
+  “no CU metering”), balance/assignments, `started_at`, `last_activity_at`,
+  `idle_deadline`, `wall_deadline`, `estimate_source`, `time_left`,
+  `unknown_fields`, `errors` and `poll`; it exits **0 whenever it emits a
+  valid document, including `STOPPED`** (nonzero only for command failure).
+  Overlapping live polls are coalesced through a file lock and cached snapshot
+  so slow Colab calls cannot stack up. `--plain` and `--json` are mutually
+  exclusive.
+- **Stable errors:** failures map to stable codes (`MISSING_CLI`, `NO_AUTH`,
+  `AUTH_UNKNOWN`, `NO_ENTITLEMENT`, `PORT_BUSY`, `MODEL_MISMATCH`,
+  `HEALTH_TIMEOUT`, `STALE_SESSION`, `KEYRING`, `TEARDOWN_UNVERIFIED`,
+  `BUDGET_REACHED`, `SUPERVISOR_ACTIVATION`, …) with
+  `What happened / What it means / What to do` text. Structured event/down
+  errors include the code and redacted detail.
+- **Diagnostics:** `colabctl diagnose [--json] [--live] [--output FILE]` is
+  whitelist-based and offline by default (`--live` only runs the read-only
+  non-interactive auth probe). It never reads `state/remote.env`, balance
+  files, identities, raw `colab.env` or prompts, and generically redacts
+  Bearer/JWT/OAuth/HF tokens, token query strings, and Unix/macOS/WSL/Windows
+  home paths. `--output` writes atomically with mode 0600.
+- **Lifecycle ownership:** only the detached `_lifecycle-worker` holds
+  `state/colabctl.lock` and executes Start/Stop. Synchronous `up`/`start`/
+  `down`/`stop` (`--json-events`/`--json`) and `watch` auto-stop are thin
+  clients: they ensure the worker is running, atomically enqueue a request
+  under `state/lifecycle/requests/`, tail the 0600 bounded journal
+  (`state/lifecycle/journal.jsonl`) by `operation_id`/sequence, and exit with
+  the operation's exit code. The worker runs in its own session/process group
+  with `stdin=DEVNULL`, stdout/stderr in a private `state/lifecycle/worker.log`,
+  and ignores SIGHUP. Heartbeat is ~2s, lease TTL 15s, watchdog poll ≤2s;
+  stale pending request/cancel files expire after 10 minutes with operation-ID
+  validation.
+- **Stop/SIGINT semantics:** Stop has priority, cancels Start at safe
+  checkpoints, and deduplicates idempotent concurrent requests. SIGINT on
+  `up`/`start` enqueues cancellation and reports exit 130 plus the operation
+  ID without killing the worker; SIGINT on `down`/`stop` is ignored while
+  verified teardown finishes. In-flight uncertain remote operations are
+  recorded `uncertain` and reconciled through assignments/sessions, never
+  assumed stopped. Unverified teardown preserves `started_at`,
+  `balance_at_start`, `profile`, `ports`, `gpu` and billing context under
+  `TEARDOWN_UNVERIFIED` and does not finalize the ledger.
+- **Startup watchdog and honest limits:** an independent detached watchdog is
+  launched before provisioning; if the worker dies before supervisor
+  activation it performs verified teardown or records `TEARDOWN_UNVERIFIED`,
+  and after activation it hands off/exits. No host-side component can
+  guarantee immediate cleanup after host power loss or SIGKILL of all local
+  components (worker + watchdog + supervisor); the journal records the active
+  state and the next launch reconciles. Never assume billing stopped without a
+  verified teardown result.
+- **Versioned contracts:** `up`/`start --json-events` emits one JSONL event per
+  journal record (`schema_version`, `seq`, `operation_id`, `phase`, `at`,
+  `terminal`, `exit_code`, redacted `message`/`error`, whitelisted `data`);
+  `down --json` preserves `stop_requested`, `assignment_count`,
+  `remaining_sessions`, `verified`, `error` and adds `schema_version`,
+  `command`, `operation_id`, `code`, `message`, `error_info`. `cost --json`
+  keeps `records`/`current` and adds `schema_version`, budget, accrued/
+  estimated CU, soft/hard totals, effective caps and next action. JSON/events
+  never contain secrets, prompts or model output.
 
 ## Client configs
 
@@ -358,11 +435,13 @@ discount. Always budget from the balance delta.
 to run `colabctl down --all`; the last line of a clean teardown is
 **`STOP CONFIRMED: 0 active assignments, no sessions listed`**.
 
-> **Harness caveat (2.1.0):** `colab sessions` prints `[name] …`, but
-> `session_names()` currently drops first tokens beginning with `[`. `down` can
-> therefore say “no live session to stop” and still print `STOP CONFIRMED` while
-> a session exists. Verify teardown with the raw commands: `colab usage` must
-> show 0 active assignments **and** `colab sessions` must report no sessions.
+> **Teardown truth:** `down` parses the actual bracketed `colab sessions`
+> formats (including orphaned `[?]` assignments and malformed output),
+> verifies both active assignments and listed sessions, and only prints
+> `STOP CONFIRMED` after verification. Unverified teardown returns nonzero and
+> preserves state under `TEARDOWN_UNVERIFIED`; verify independently with
+> `colab usage` (0 active assignments) and `colab sessions` (no sessions
+> listed) when in doubt.
 
 **The budget is enforced, not advisory.** `CU_BUDGET_SOFT` / `CU_BUDGET_HARD` in
 `colab.env`: `up` refuses to start when the hard figure is already spent, and the
@@ -401,7 +480,7 @@ clients/               client config templates
 clients-out/           rendered configs                 generated
 remote/bootstrap.sh    runs on the VM (shell)
 remote/patch_config.py runs on the VM (JSON edits)
-state/                 session id, ports, pids, pause    generated
+state/                 session id, ports, pids, lifecycle journal/queue, pause  generated
 telemetry/             one .jsonl per session           generated
 ledger.jsonl           machine-readable history         generated
 ledger.md              rendered view                    generated

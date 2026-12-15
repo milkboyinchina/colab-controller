@@ -596,7 +596,7 @@ class SetupCliTests(unittest.TestCase):
         self.assertEqual(values["COLAB_GPU"], "T4")
         self.assertEqual(values["CU_BUDGET_SOFT"], "5")
         self.assertEqual(values["CU_BUDGET_HARD"], "10")
-        self.assertEqual(values["CLEANUP_ON_FAILURE"], "false")
+        self.assertEqual(values["CLEANUP_ON_FAILURE"], "true")
         self.assertEqual(self.mod.ENV_FILE.stat().st_mode & 0o777, 0o600)
         bak = self.root / "colab.env.bak"
         self.assertTrue(bak.exists())
@@ -617,7 +617,7 @@ class SetupCliTests(unittest.TestCase):
         self.assertEqual(values["COLAB_GPU"], "L4")
         self.assertEqual(values["CU_BUDGET_SOFT"], "7")
         self.assertEqual(values["CU_BUDGET_HARD"], "17")
-        self.assertEqual(values["CLEANUP_ON_FAILURE"], "false")
+        self.assertEqual(values["CLEANUP_ON_FAILURE"], "true")
         self.assertFalse((self.root / "state").exists())
 
     def test_free_setup_review_no_paid_gpu_and_no_metering(self):

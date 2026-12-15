@@ -9,6 +9,7 @@ helper is reached.
 
 from __future__ import annotations
 
+import argparse
 import contextlib
 import importlib.util
 import io
@@ -146,10 +147,20 @@ class BaseCase(unittest.TestCase):
         return values
 
     def run_down(self, fake, argv=("--json",)):
+        # P0.5 verified-teardown core (the worker calls this same function
+        # under the lifecycle lock; thin-client behaviour is tested in
+        # tests/test_lifecycle.py).
         self.mod.colab = fake
+        args = argparse.Namespace(all="--all" in argv,
+                                  operation_id="op-p05-test-0001")
         out, err = io.StringIO(), io.StringIO()
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            code = self.mod.main(["down", *argv])
+        if "--json" in argv:
+            with contextlib.redirect_stdout(err), contextlib.redirect_stderr(err):
+                payload, code = self.mod._cmd_down(args)
+            out.write(json.dumps(payload, indent=1) + "\n")
+        else:
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                _payload, code = self.mod._cmd_down(args)
         return code, out.getvalue(), err.getvalue()
 
 
@@ -231,10 +242,12 @@ class ParseSessionsTests(BaseCase):
 class DownTests(BaseCase):
     def assert_json_only(self, stdout):
         payload = json.loads(stdout)
-        self.assertEqual(set(payload), {
-            "stop_requested", "assignment_count", "remaining_sessions",
-            "verified", "error",
-        })
+        for key in ("stop_requested", "assignment_count", "remaining_sessions",
+                    "verified", "error"):
+            self.assertIn(key, payload)
+        self.assertEqual(payload["schema_version"], 1)
+        self.assertEqual(payload["command"], "down")
+        self.assertEqual(payload["operation_id"], "op-p05-test-0001")
         return payload
 
     def test_down_json_verified_records_and_clears(self):
@@ -383,6 +396,16 @@ class DownTests(BaseCase):
                 (self.root / "ledger.jsonl").read_text(encoding="utf-8").splitlines()]
         self.assertEqual(len(rows), 1)
 
+    def test_down_all_forces_stop_when_sessions_empty_but_assignments_lag(self):
+        self.seed_state()
+        fake = FakeColab(sessions=[], assignments=1, stop_effect=True)
+        code, out, err = self.run_down(fake, ("--all", "--json"))
+        payload = self.assert_json_only(out)
+        self.assertEqual(code, 0)
+        self.assertTrue(payload["stop_requested"])
+        self.assertTrue(payload["verified"])
+        self.assertIn(["stop", "--all"], fake.calls)
+
     def test_human_output_says_stop_requested_before_verification(self):
         self.seed_state()
         fake = FakeColab(sessions=["qwen4-t4"], assignments=1, stop_effect=True)
@@ -391,7 +414,8 @@ class DownTests(BaseCase):
         snapshots = []
         self.mod.time.sleep = lambda _seconds: snapshots.append(out.getvalue())
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            code = self.mod.main(["down"])
+            _payload, code = self.mod._cmd_down(
+                argparse.Namespace(all=False, operation_id="op-p05-test-0002"))
         self.assertEqual(code, 0)
         self.assertTrue(snapshots)
         before_verify = snapshots[0].lower()

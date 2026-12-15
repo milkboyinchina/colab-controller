@@ -256,9 +256,10 @@ are not mistaken for bugs:
 
 ## 9. Locked lifecycle, auth and security contracts (P0.2 / v1.6)
 
-These contracts are locked in the onboarding plan (§4.6/§4.9) and must be
-implemented in Phases 2–3. P0.2 records them only; it does not add worker,
-watchdog, journal or TUI runtime code.
+These contracts are locked in the onboarding plan (§4.6/§4.9). P0.2 recorded
+them; **Phase 2 (P2.1–P2.9) implements the status/error/diagnostics contracts
+and the single-owner lifecycle worker, queue, journal and startup watchdog**
+(see §9.6). TUI runtime/UI behavior remains Phase 3.
 
 ### 9.1 H1 — Single-owner lifecycle worker and thin clients
 
@@ -362,9 +363,99 @@ watchdog, journal or TUI runtime code.
   of all local components (worker + watchdog + supervisor); the journal records
   the active lease/state and the next launch reconciles; the UI never claims
   immediate billing stop.
-- **Cleanup gating:** `CLEANUP_ON_FAILURE=true` is enabled for wizard-written
-  configs only by P2.9 after P2.8 verified teardown/death-recovery tests pass;
-  the manual `colab.env.example` default stays `false`.
+- **Cleanup gating:** `CLEANUP_ON_FAILURE=true` was enabled for wizard-written
+  configs by P2.9 only after the P2.8 verified teardown/death-recovery tests
+  passed; the manual `colab.env.example` default stays `false`.
+
+### 9.6 Phase 2 implementation notes (P2.1–P2.9)
+
+- **Durable status/deadlines (P2.1):** `state/status.json` stores one of
+  `STOPPED`, `STARTING`, `READY`, `DEGRADED`, `STOPPING`, `ERROR` with
+  `operation_id`, `reason`, `updated_at` (0600 atomic). The supervisor writes
+  `state/supervisor.json` (0600 atomic) with `pid`, `started_at`,
+  `last_activity_at`, `idle_deadline`, `wall_deadline`, `heartbeat_at` and
+  `estimate_source="supervisor"`. Status readers treat missing/stale state
+  (dead pid, stale heartbeat, missing fields) as unknown/null and never infer
+  an exact idle deadline from `IDLE_MIN` alone. Supervisor activation requires
+  live pid **and** that initial state write containing `started_at` and
+  `wall_deadline`.
+- **Status interfaces (P2.2/P2.7):** default `colabctl status` output remains
+  byte-for-byte unchanged. `status --plain` prints the durable state,
+  deadlines/time-left with unknown labels (exit 0 when a session is live,
+  else 1). `status --json` emits `schema_version=1`, `state`, `reason`,
+  `operation_id`, session/tunnel/engine/supervisor/profile, plan/metering,
+  balance/assignments, `started_at`, `last_activity_at`, `idle_deadline`,
+  `wall_deadline`, `estimate_source`, `time_left`, `unknown_fields`, `errors`
+  and `poll`; it exits 0 whenever a valid document is emitted, including
+  `STOPPED`. Live status polls coalesce through `state/status_poll.lock` and
+  `state/status_cache.json` (mode 0600) so slow Colab calls cannot overlap.
+- **Error taxonomy (P2.3):** stable codes include `MISSING_CLI`, `NO_AUTH`,
+  `AUTH_UNKNOWN`, `KEYRING`, `NO_ENTITLEMENT`, `PORT_BUSY`, `MODEL_MISMATCH`,
+  `HEALTH_TIMEOUT`, `STALE_SESSION`, `TEARDOWN_UNVERIFIED`, `BUDGET_REACHED`,
+  `SUPERVISOR_ACTIVATION`, `WORKER_DIED`, `OPERATION_CANCELLED`,
+  `OPERATION_TIMEOUT`, `UNCERTAIN_REMOTE` and `CONFIG_INVALID`, each with
+  plain “What happened / What it means / What to do” text and redacted detail.
+  A known-family model mismatch fails preflight before provisioning; an
+  entitlement rejection for explicit `TIER=pro` fails `NO_ENTITLEMENT` rather
+  than provisioning a free-shape runtime for the pro profile.
+- **Diagnostics (P2.4):** `colabctl diagnose [--json] [--live] [--output FILE]`
+  is offline by default and whitelist-based. It never reads
+  `state/remote.env`, balance files, identities, raw `colab.env` or prompts;
+  `--live` only runs the read-only non-interactive auth probe. Output is
+  generically redacted for Bearer/JWT/OAuth/HF tokens, token query strings and
+  Unix/macOS/WSL/Windows home paths; `--output` writes atomically at 0600.
+- **PID verification (P2.5):** Linux uses `/proc/<pid>/{stat,cmdline}` with
+  zombie rejection and exact argv-token executable/script matching; macOS and
+  non-`/proc` hosts use full-argument `ps -ww -p <pid> -o command=` with
+  timeouts and fail-closed errors. Malformed PIDs, PID reuse, zombies and
+  substring lookalikes do not match.
+- **JSON/event contracts (P2.7):** `up`/`start --json-events` emits one JSONL
+  event per journal record with `schema_version`, `seq`, `operation_id`,
+  `phase`, `at`, `terminal`, `exit_code`, redacted `message`/`error` and
+  whitelisted `data`. `down --json` preserves `stop_requested`,
+  `assignment_count`, `remaining_sessions`, `verified`, `error` and adds
+  `schema_version`, `command`, `operation_id`, `code`, `message`, `error_info`.
+  `cost --json` preserves `records` and `current` and adds `schema_version`,
+  budget, accrued/estimated CU, soft/hard totals, effective caps and next
+  action. `config --json` and `auth --json` remain versioned/redacted.
+  Subprocesses capture stdout/stderr separately with timeouts and redacted
+  stable errors; JSON/events never carry secrets/prompts/model output.
+- **Single-owner lifecycle worker (P2.8):** only the detached
+  `_lifecycle-worker` holds `state/colabctl.lock` and executes Start/Stop.
+  Synchronous `up`/`start`/`down`/`stop` (including `--json-events`/`--json`)
+  and `watch` auto-stop are thin clients: ensure the worker, atomically enqueue
+  under `state/lifecycle/requests/` (0700 directory, 0600 files), tail
+  `state/lifecycle/journal.jsonl` (0600, bounded/rotated, sequence-numbered,
+  malformed/truncated-tail-safe) by `operation_id`, and exit with the
+  operation exit code. The worker is detached (new session/process group,
+  `stdin=DEVNULL`, private `state/lifecycle/worker.log`, ignores SIGHUP);
+  `SIGTERM` during Start requests cooperative cancellation at safe checkpoints
+  followed by verified teardown if provisioned; during Stop teardown finishes.
+  Start SIGINT enqueues cancel, reports exit 130 and the operation ID without
+  killing the worker; Stop SIGINT is ignored while teardown completes.
+  Heartbeat is ~2s with a 15s lease TTL, watchdog poll ≤2s, and stale
+  request/cancel files expire after 10 minutes with operation-ID validation.
+  Stop has priority, cancels active/pending Starts at safe checkpoints, and
+  duplicate concurrent Start/Stop requests attach idempotently without a
+  second execution. Uncertain remote operations are recorded `uncertain` and
+  reconciled through assignments/sessions/down verification. The independent
+  detached startup watchdog is launched before provisioning; if the worker
+  dies before supervisor activation it performs verified teardown or records
+  `TEARDOWN_UNVERIFIED`, and exits/hands off after activation. Verified
+  teardown truth is shared with `down --json` and preserves state/ledger on
+  unverified teardown. Honest limits remain for host power loss or SIGKILL of
+  all local components: the journal records active state and next launch
+  reconciles; never claim immediate billing stop without verification.
+- **Cleanup enablement (P2.9):** wizard-written configs set
+  `CLEANUP_ON_FAILURE=true`; failures use the same verified teardown. The
+  manual `colab.env.example` default remains `false`.
+- **Verification:** offline suite covers status/default bytes/deadlines/unknown
+  semantics, coalescing, errors, diagnostics redaction, PID validation, journal
+  rotation/corruption/replay, request priority/validation/expiry, thin-client
+  attach/wait/exit/SIGINT, Stop priority, duplicate arbitration, detached
+  worker session/SIGHUP/SIGTERM, watchdog activation/death before/after
+  activation, uncertain teardown, reconciliation and cleanup gating. No live
+  Colab/GPU calls are made by the Phase 2 tests.
 
 ## 10. Distribution and installation (P0.6)
 

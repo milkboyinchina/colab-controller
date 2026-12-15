@@ -626,6 +626,7 @@ def safe_config_payload(cfg: dict, defaults: dict, env_path: Path,
             settings[key] = cfg.get(key, defaults.get(key, ""))
     return {
         "schema_version": SCHEMA_VERSION,
+        "command": "config",
         "config_file": Path(env_path).name,
         "config_exists": Path(env_path).exists(),
         "settings": settings,
@@ -1017,6 +1018,7 @@ _AUTH_UNKNOWN_HINT_RE = re.compile(
     r"temporarily unavailable|service unavailable|keyring|dbus|"
     r"failed to fetch compute-unit info)"
 )
+_AUTH_KEYRING_RE = re.compile(r"(?i)\b(?:keyring|keychain|secret service|dbus)\b")
 
 
 def classify_auth_output(returncode: int, stdout: str, stderr: str = "") -> tuple:
@@ -1038,6 +1040,11 @@ def classify_auth_output(returncode: int, stdout: str, stderr: str = "") -> tupl
         return "unauthenticated", "NO_AUTH", (
             "Google sign-in is missing or expired; run `colab usage` in a "
             "separate terminal, then Retry."
+        )
+    if _AUTH_KEYRING_RE.search(combined):
+        return "AUTH_UNKNOWN", "KEYRING", (
+            "The OS keyring/credential store could not be used; unlock it or "
+            "sign in with `colab usage` in a real terminal, then Retry."
         )
     if _AUTH_UNKNOWN_HINT_RE.search(combined):
         return "AUTH_UNKNOWN", "AUTH_UNKNOWN", (
@@ -1487,7 +1494,10 @@ def updates_for_selection(selection: dict, cfg: dict, args) -> dict:
         updates["IDLE_MIN"] = str(selection["idle_min"])
     if getattr(args, "max_session_min", None) is not None:
         updates["MAX_SESSION_MIN"] = str(selection["max_session_min"])
-    # CLEANUP_ON_FAILURE is intentionally never enabled by the wizard (P2.9).
+    # P2.9 gate: P2.8 verified teardown / death-recovery tests pass, so
+    # wizard-written configs enable verified cleanup on failure.  The manual
+    # colab.env.example default deliberately remains false.
+    updates["CLEANUP_ON_FAILURE"] = "true"
     return updates
 
 
@@ -1567,7 +1577,7 @@ def build_review(paths, cfg, selection: dict, updates: dict,
                         ", ".join(detection.get("missing", [])))
     if selection["free"]:
         warnings.append("Free tier: no CU metering; existing CU budget values are unchanged.")
-    warnings.append("CLEANUP_ON_FAILURE stays false in wizard output until P2.8 verified-cleanup tests pass (P2.9).")
+    warnings.append("CLEANUP_ON_FAILURE=true is enabled for wizard-written configs: Start failures use the same verified teardown (manual colab.env.example default stays false).")
     return {
         "plan": selection["plan_label"],
         "profile": profile,

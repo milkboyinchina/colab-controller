@@ -30,6 +30,8 @@ import contextlib
 import fcntl
 import json
 import os
+import platform
+import queue
 import re
 import shlex
 import shutil
@@ -37,12 +39,37 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
 
 VERSION = "2.1.0"
+
+SCHEMA_VERSION = 1
+STATUS_SCHEMA_VERSION = 1
+COST_SCHEMA_VERSION = 1
+DOWN_SCHEMA_VERSION = 1
+EVENT_SCHEMA_VERSION = 1
+DIAGNOSE_SCHEMA_VERSION = 1
+
+SUPERVISOR_HEARTBEAT_FILE = "supervisor.json"
+STATUS_STATE_FILE = "status.json"
+
+# Lifecycle worker / watchdog timing contracts (P2.8 / REQUIREMENTS §9.3).
+LIFECYCLE_HEARTBEAT_INTERVAL = 2.0
+LIFECYCLE_LEASE_TTL = 15.0
+WATCHDOG_POLL_INTERVAL = 1.0
+STALE_REQUEST_SECONDS = 600.0
+JOURNAL_MAX_BYTES = 256 * 1024
+JOURNAL_KEEP_ROTATED = 2
+CLIENT_POLL_INTERVAL = 0.15
+CLIENT_WAIT_TIMEOUT = 45 * 60.0
+OP_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{7,79}$")
+
+STATES = ("STOPPED", "STARTING", "READY", "DEGRADED", "STOPPING", "ERROR")
 
 ROOT = Path(__file__).resolve().parent
 ENV_FILE = ROOT / "colab.env"
@@ -77,6 +104,465 @@ def warn(msg: str) -> None:
 def die(msg: str, code: int = 1) -> "None":
     print(f"[colabctl] ERROR: {msg}", file=sys.stderr, flush=True)
     raise SystemExit(code)
+
+
+# ───────────────────────────────────────────────────────────────────────────
+# atomic state / redaction / stable errors
+# ───────────────────────────────────────────────────────────────────────────
+
+def ensure_state_dir() -> Path:
+    STATE.mkdir(parents=True, exist_ok=True)
+    return STATE
+
+
+def atomic_write_text(path: Path, text: str, mode: int = 0o600) -> None:
+    """Same-directory temp + fsync + atomic replace; default mode 0600."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp",
+                               dir=str(path.parent))
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+        try:
+            os.chmod(path, mode)
+        except OSError:
+            pass
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def atomic_write_json(path: Path, payload, mode: int = 0o600) -> None:
+    atomic_write_text(path, json.dumps(payload, indent=1, sort_keys=True) + "\n", mode=mode)
+
+
+def read_json_file(path: Path):
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, ValueError, TypeError):
+        return None
+
+
+_REDACTIONS = [
+    (re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+"), "Bearer <redacted>"),
+    (re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,}\b"),
+     "<redacted-jwt>"),
+    (re.compile(r"\bya29\.[A-Za-z0-9_-]+"), "<redacted-token>"),
+    (re.compile(r"\b1//0[A-Za-z0-9_-]+"), "<redacted-token>"),
+    (re.compile(r"\bhf_[A-Za-z0-9_-]{10,}"), "<redacted-token>"),
+    (re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}"), "<redacted-token>"),
+    (re.compile(r"\bsk-[A-Za-z0-9_-]{16,}"), "<redacted-token>"),
+    (re.compile(r"\bAIza[0-9A-Za-z_-]{20,}"), "<redacted-token>"),
+    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?"
+                r"-----END [A-Z ]*PRIVATE KEY-----", re.S),
+     "<redacted-private-key>"),
+    (re.compile(r"(?i)\bAuthorization\s*[:=]\s*(?:[A-Za-z]+\s+)?[^\s\"'<>]+"),
+     "Authorization: <redacted>"),
+    (re.compile(r"[A-Za-z]:\\Users\\[^\\\s\"'<>]+"), "<home>"),
+    (re.compile(r"(?i)\\\\wsl\$\\[^\\\s]+\\[^\s\"'<>]+"), "<home>"),
+    (re.compile(r"(?i)/mnt/[a-z]/Users/[^/\s\"'<>]+"), "~"),
+    (re.compile(r"(?<![\w.])/(?:home|Users)/[^/\s\"'<>]+"), "~"),
+    (re.compile(r"(?<![\w.])/root(?=/|\b)"), "~"),
+    (re.compile(r"(?i)(\b(?:current\s+)?balance\s*[:=]\s*)([0-9]+(?:\.[0-9]+)?)"),
+     r"\1<redacted>"),
+    (re.compile(r"(?i)(\bactive\s+assignments\s*[:=]\s*)([0-9]+)"),
+     r"\1<redacted>"),
+]
+_QUERY_TOKEN_RE = re.compile(
+    r"(?i)([?&](?:access_token|refresh_token|id_token|token|auth|authorization|"
+    r"code|api_key|apikey|key|secret|client_secret|password)=)[^&\s\"'#<>]+")
+_JSON_SECRET_RE = re.compile(
+    r"(?i)([\"'](?:hf_token|access_token|refresh_token|id_token|client_secret|"
+    r"api_key|apikey|authorization|token|secret|password)[\"']\s*:\s*[\"'])"
+    r"([^\"']*)([\"'])")
+_ASSIGN_SECRET_RE = re.compile(
+    r"(?i)\b((?:hf_token|access_token|refresh_token|id_token|client_secret|"
+    r"api_key|apikey|authorization|token|secret|password)\s*[:=]\s*)"
+    r"[\"']?[^\s\"'#,;&<>]+")
+
+
+def redact_text(text) -> str:
+    """Generic redaction for tokens, token query strings and home paths.
+
+    Used for diagnostic bundles, lifecycle journal/log lines, events and error
+    text that may leave the local process.  It deliberately never includes the
+    matched secret in its output.
+    """
+    value = "" if text is None else str(text)
+    value = _QUERY_TOKEN_RE.sub(r"\1<redacted>", value)
+    value = _JSON_SECRET_RE.sub(r"\1<redacted>\3", value)
+    for pattern, replacement in _REDACTIONS:
+        value = pattern.sub(replacement, value)
+    def _assign(match):
+        key = match.group(1)
+        sep = "=" if "=" in key else ":"
+        return key[: key.rfind("=" if "=" in key else ":") + 1] + "<redacted>"
+    value = _ASSIGN_SECRET_RE.sub(_assign, value)
+    return value
+
+
+ERROR_CATALOG = {
+    "MISSING_CLI": {
+        "what_happened": "A required command is missing from PATH.",
+        "what_it_means": "colabctl cannot reach the Colab CLI, SSH or another required tool.",
+        "what_to_do": "Install the missing tool, reopen the terminal, then run `colabctl doctor`.",
+    },
+    "NO_AUTH": {
+        "what_happened": "Google sign-in is missing or expired.",
+        "what_it_means": "The Colab CLI cannot act on your account until you authenticate.",
+        "what_to_do": "Run `colab usage` in a separate terminal to sign in, then run `colabctl auth`.",
+    },
+    "AUTH_UNKNOWN": {
+        "what_happened": "The read-only sign-in check could not determine your auth state.",
+        "what_it_means": "Start stays blocked because sign-in is not verified yet.",
+        "what_to_do": "Run `colab usage` in a separate terminal, then Retry; if it persists run `colabctl auth --verify`.",
+    },
+    "NO_ENTITLEMENT": {
+        "what_happened": "The Colab account was not granted the requested paid runtime shape.",
+        "what_it_means": "A paid profile needs High-RAM entitlement, and the free 12 GB shape cannot run it.",
+        "what_to_do": "Use a Free plan profile, or confirm the account has Pro/Pro+ entitlement and try again.",
+    },
+    "PORT_BUSY": {
+        "what_happened": "A required local port is already in use or forbidden.",
+        "what_it_means": "The SSH tunnel or remote engine port cannot be bound safely.",
+        "what_to_do": "Stop the other program using the port, or change TUNNEL_PORT/POLY_PORT deliberately (never POLY_PORT=8080).",
+    },
+    "MODEL_MISMATCH": {
+        "what_happened": "The configured model tier is not valid for the configured family.",
+        "what_it_means": "Starting would fail after provisioning and could waste a cold start.",
+        "what_to_do": "Run `colabctl models <family>` and set POLY_MODEL to a listed tier, or change POLY_FAMILY.",
+    },
+    "HEALTH_TIMEOUT": {
+        "what_happened": "The engine did not answer /health before HEALTH_TIMEOUT.",
+        "what_it_means": "The remote VM may still be running and billing even though the engine is unhealthy.",
+        "what_to_do": "Run `colabctl logs`, then `colabctl down` to verify and stop the session.",
+    },
+    "SUPERVISOR_ACTIVATION": {
+        "what_happened": "The supervision process did not confirm activation.",
+        "what_it_means": "The VM may be running without idle/wall/budget supervision.",
+        "what_to_do": "Run `colabctl status --json` and `colabctl down --json`; do not assume billing stopped.",
+    },
+    "STALE_SESSION": {
+        "what_happened": "Local session state refers to a session that is no longer live.",
+        "what_it_means": "The local state and the account may disagree until reconciled.",
+        "what_to_do": "Run `colabctl down --json` to verify teardown and reconcile the ledger before starting again.",
+    },
+    "KEYRING": {
+        "what_happened": "The OS keyring or credential storage could not be used.",
+        "what_it_means": "The Colab CLI may be unable to read or save its sign-in token.",
+        "what_to_do": "Unlock the keyring or sign in with `colab usage` in a real terminal, then run `colabctl auth`.",
+    },
+    "TEARDOWN_UNVERIFIED": {
+        "what_happened": "Teardown could not be verified against active assignments and sessions.",
+        "what_it_means": "Billing may still be active; state and ledger were preserved unchanged.",
+        "what_to_do": "Check the Colab dashboard or run `colabctl down --all`, then re-run `colabctl down`.",
+    },
+    "BUDGET_REACHED": {
+        "what_happened": "The local cumulative hard budget threshold has been reached.",
+        "what_it_means": "colabctl refuses to provision another paid session past this local threshold.",
+        "what_to_do": "Inspect `colabctl cost`; raise CU_BUDGET_HARD deliberately if appropriate or use a Free plan.",
+    },
+    "CONFIG_INVALID": {
+        "what_happened": "A configuration value is missing, malformed or invalid.",
+        "what_it_means": "colabctl stopped before provisioning or writing unsafe state.",
+        "what_to_do": "Fix the named setting in colab.env, or run `colabctl setup` to review a valid change.",
+    },
+    "STOP_BLOCKED": {
+        "what_happened": "A stop request could not proceed yet.",
+        "what_it_means": "Another lifecycle operation is still winding down at a safe checkpoint.",
+        "what_to_do": "Wait for the current operation to yield, then retry `colabctl stop`; Stop has priority over Start.",
+    },
+    "WORKER_UNAVAILABLE": {
+        "what_happened": "The detached lifecycle worker did not become ready.",
+        "what_it_means": "No lifecycle operation was executed; no new GPU was started by this request.",
+        "what_to_do": "Check `state/lifecycle/worker.log` or run `colabctl diagnose`, then retry.",
+    },
+    "WORKER_DIED": {
+        "what_happened": "The lifecycle worker died before the operation completed.",
+        "what_it_means": "The startup watchdog took over; teardown is verified or explicitly unverified.",
+        "what_to_do": "Run `colabctl status --json` and `colabctl down --json`; do not assume billing stopped until verified.",
+    },
+    "OPERATION_CANCELLED": {
+        "what_happened": "The operation was cancelled at a safe checkpoint.",
+        "what_it_means": "Any provisioned session is torn down or recorded as unverified, never assumed stopped.",
+        "what_to_do": "Run `colabctl status --json` to confirm the resulting state.",
+    },
+    "OPERATION_TIMEOUT": {
+        "what_happened": "The operation did not finish before its lifecycle deadline.",
+        "what_it_means": "Remote billing state may be uncertain.",
+        "what_to_do": "Run `colabctl down --json` and confirm active assignments are zero.",
+    },
+    "UNCERTAIN_REMOTE": {
+        "what_happened": "A remote Colab operation had an uncertain outcome.",
+        "what_it_means": "colabctl will not assume the VM stopped; reconciliation is required.",
+        "what_to_do": "Run `colabctl down --json` or `colabctl down --all`, then confirm `colab usage` shows zero active assignments.",
+    },
+    "CONFIG_IO": {
+        "what_happened": "A configuration or state file could not be read or written.",
+        "what_it_means": "The requested change was not safely applied.",
+        "what_to_do": "Check file permissions and disk space, then retry; inspect `colabctl diagnose`.",
+    },
+    "USAGE": {
+        "what_happened": "The command line arguments were not accepted.",
+        "what_it_means": "The command did not run.",
+        "what_to_do": "Check `colabctl --help` or the subcommand help and retry.",
+    },
+    "INTERNAL": {
+        "what_happened": "An unexpected error occurred.",
+        "what_it_means": "The command did not complete as requested.",
+        "what_to_do": "Run `colabctl diagnose` and inspect the safe output; retry once before escalating.",
+    },
+}
+
+
+def error_info(code: str, detail: str = "") -> dict:
+    """Versioned stable error shape with the three plain-language sections."""
+    key = code if code in ERROR_CATALOG else "INTERNAL"
+    entry = ERROR_CATALOG[key]
+    safe_detail = redact_text(detail).strip() if detail else ""
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "code": key,
+        "what_happened": entry["what_happened"] + (f" ({safe_detail})" if safe_detail else ""),
+        "what_it_means": entry["what_it_means"],
+        "what_to_do": entry["what_to_do"],
+        "detail": safe_detail or None,
+    }
+
+
+def error_lines(code: str, detail: str = "") -> list:
+    info = error_info(code, detail)
+    return [
+        f"[colabctl] ERROR [{info['code']}]: {info['detail'] or info['what_happened']}",
+        f"What happened: {info['what_happened']}",
+        f"What it means: {info['what_it_means']}",
+        f"What to do: {info['what_to_do']}",
+    ]
+
+
+class ColabctlError(SystemExit):
+    """SystemExit carrying a stable error code for structured callers."""
+
+    def __init__(self, code: str, detail: str = "", exit_code: int = 1):
+        super().__init__(exit_code)
+        self.error_code = code if code in ERROR_CATALOG else "INTERNAL"
+        self.detail = detail
+        self.exit_code = int(exit_code)
+
+
+def fail(code: str, detail: str = "", exit_code: int = 1) -> "None":
+    for line in error_lines(code, detail):
+        print(line, file=sys.stderr, flush=True)
+    raise ColabctlError(code, detail, exit_code)
+
+
+def classify_error_message(text: str) -> str:
+    """Map legacy failure text to a stable code for structured outputs."""
+    low = (text or "").lower()
+    if "teardown_unverified" in low or "could not verify assignments" in low or \
+            "sessions still listed" in low or "active assignment" in low or \
+            "teardown could not be verified" in low:
+        return "TEARDOWN_UNVERIFIED"
+    if "command not found" in low or "not on path" in low or "missing cli" in low:
+        return "MISSING_CLI"
+    if "keyring" in low or "keychain" in low or "secret service" in low:
+        return "KEYRING"
+    if "not a known tier" in low or "model mismatch" in low or "invalid model" in low:
+        return "MODEL_MISMATCH"
+    if "entitle" in low or "high-mem rejected" in low or "no paid" in low:
+        return "NO_ENTITLEMENT"
+    if "port" in low and ("busy" in low or "in use" in low or "taken" in low):
+        return "PORT_BUSY"
+    if "did not become healthy" in low or "health" in low and "timeout" in low:
+        return "HEALTH_TIMEOUT"
+    if "stale session" in low or "session" in low and "stale" in low:
+        return "STALE_SESSION"
+    if "oauth" in low or "unauthenticated" in low or "sign-in" in low or "sign in" in low:
+        return "NO_AUTH"
+    if "auth_unknown" in low or "auth unknown" in low or "auth probe" in low:
+        return "AUTH_UNKNOWN"
+    if "hard budget" in low or "budget reached" in low or "over hard" in low:
+        return "BUDGET_REACHED"
+    if "timed out" in low or "timeout" in low:
+        return "OPERATION_TIMEOUT"
+    if "uncertain" in low:
+        return "UNCERTAIN_REMOTE"
+    if "config" in low or "key=" in low or "not an integer" in low or "must be" in low:
+        return "CONFIG_INVALID"
+    return "INTERNAL"
+
+
+# ───────────────────────────────────────────────────────────────────────────
+# durable status model and deadlines (P2.1)
+# ───────────────────────────────────────────────────────────────────────────
+
+def read_status_state() -> dict:
+    data = read_json_file(STATE / STATUS_STATE_FILE)
+    if not isinstance(data, dict):
+        return {}
+    state = str(data.get("state") or "").upper()
+    if state not in STATES:
+        return {}
+    return data
+
+
+def write_status_state(state: str, operation_id: "str | None" = None,
+                       reason: "str | None" = None,
+                       **extra) -> dict:
+    if state not in STATES:
+        state = "ERROR"
+    payload = {
+        "schema_version": SCHEMA_VERSION,
+        "state": state,
+        "operation_id": operation_id,
+        "reason": redact_text(reason) if reason else None,
+        "updated_at": int(time.time()),
+    }
+    payload.update(extra)
+    ensure_state_dir()
+    atomic_write_json(STATE / STATUS_STATE_FILE, payload)
+    return payload
+
+
+def read_supervisor_state() -> dict:
+    data = read_json_file(STATE / SUPERVISOR_HEARTBEAT_FILE)
+    return data if isinstance(data, dict) else {}
+
+
+def supervisor_is_active() -> bool:
+    """Supervisor activation = live pid + initial state write with deadlines.
+
+    Merely having a `watch.pid` file is not activation.
+    """
+    raw = read_state("watch.pid")
+    if not raw:
+        return False
+    try:
+        pid = int(raw)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 1 or not pid_alive(pid, "colabctl"):
+        return False
+    state = read_supervisor_state()
+    if not state:
+        return False
+    try:
+        state_pid = int(state.get("pid"))
+    except (TypeError, ValueError):
+        return False
+    if state_pid != pid:
+        return False
+    if state.get("started_at") is None or state.get("wall_deadline") is None:
+        return False
+    heartbeat = state.get("heartbeat_at")
+    if heartbeat is None:
+        return False
+    try:
+        return (time.time() - float(heartbeat)) <= _supervisor_stale_seconds()
+    except (TypeError, ValueError):
+        return False
+
+
+def _supervisor_stale_seconds() -> float:
+    try:
+        poll = max(float(cfg_int_from_defaults("WATCH_POLL")), 1.0)
+    except Exception:
+        poll = 60.0
+    return max(3.0 * poll, 15.0)
+
+
+def cfg_int_from_defaults(key: str) -> int:
+    raw = str(_DEFAULTS.get(key) or "").strip()
+    if not raw and ENV_FILE.exists():
+        raw = str(parse_env(ENV_FILE).get(key) or "").strip()
+    try:
+        return int(raw)
+    except ValueError:
+        return {"WATCH_POLL": 60, "IDLE_MIN": 30, "MAX_SESSION_MIN": 180}.get(key, 0)
+
+
+def deadline_snapshot(cfg: dict) -> dict:
+    """Return persisted deadlines + honest unknown/unavailable semantics.
+
+    Never computes an exact idle_deadline from configured IDLE_MIN here: only
+    the supervisor's persisted state is a valid source for idle/wall deadlines.
+    """
+    supervisor = read_supervisor_state()
+    active = supervisor_is_active()
+    started = session_started_at()
+    if started is None and active:
+        try:
+            started = int(supervisor.get("started_at"))
+        except (TypeError, ValueError):
+            started = None
+
+    unknown_fields = []
+    supervisor_live_state = active and bool(supervisor)
+    def _int_or_none(value):
+        if value is None:
+            return None
+        try:
+            return int(float(value))
+        except (TypeError, ValueError):
+            return None
+
+    started_at = started if started is not None else _int_or_none(supervisor.get("started_at"))
+    last_activity = _int_or_none(supervisor.get("last_activity_at")) if supervisor_live_state else None
+    idle_deadline = _int_or_none(supervisor.get("idle_deadline")) if supervisor_live_state else None
+    wall_deadline = _int_or_none(supervisor.get("wall_deadline")) if supervisor_live_state else None
+
+    if started_at is None:
+        unknown_fields.append("started_at")
+    if not supervisor_live_state or last_activity is None:
+        unknown_fields.append("last_activity_at")
+    if not supervisor_live_state or idle_deadline is None:
+        unknown_fields.append("idle_deadline")
+    if not supervisor_live_state or wall_deadline is None:
+        unknown_fields.append("wall_deadline")
+
+    now = time.time()
+    candidates = []
+    if wall_deadline is not None:
+        candidates.append(("wall_deadline", max(wall_deadline - now, 0.0), wall_deadline))
+    if idle_deadline is not None:
+        candidates.append(("idle_deadline", max(idle_deadline - now, 0.0), idle_deadline))
+    if candidates:
+        source, seconds, deadline = min(candidates, key=lambda item: item[1])
+        time_left = {"seconds": int(seconds), "source": source,
+                     "deadline": deadline, "known": True}
+    else:
+        time_left = {"seconds": None, "source": "unknown", "deadline": None,
+                     "known": False}
+
+    if supervisor_live_state and wall_deadline is not None and idle_deadline is not None:
+        estimate_source = "supervisor"
+    elif session_started_at() is not None:
+        estimate_source = "unknown"
+    else:
+        estimate_source = "unavailable"
+
+    return {
+        "started_at": started_at,
+        "last_activity_at": last_activity,
+        "idle_deadline": idle_deadline,
+        "wall_deadline": wall_deadline,
+        "estimate_source": estimate_source,
+        "supervisor_active": bool(active),
+        "unknown_fields": sorted(unknown_fields),
+        "time_left": time_left,
+    }
 
 
 # ───────────────────────────────────────────────────────────────────────────
@@ -179,11 +665,11 @@ def cfg_str(cfg: dict, key: str) -> str:
 def cfg_int(cfg: dict, key: str) -> int:
     raw = str(cfg.get(key) or _DEFAULTS.get(key) or "").strip()
     if not raw:
-        die(f"{key} is empty and has no default")
+        fail("CONFIG_INVALID", f"{key} is empty and has no default")
     try:
         return int(raw)
     except ValueError:
-        die(f"{key}={raw!r} is not an integer")
+        fail("CONFIG_INVALID", f"{key}={raw!r} is not an integer")
 
 
 def cfg_bool(cfg: dict, key: str) -> bool:
@@ -198,11 +684,11 @@ def port_of(cfg: dict, key: str) -> "int | str":
     try:
         val = int(raw)
     except ValueError:
-        die(f"{key}={raw!r} is neither a port number nor 'auto'")
+        fail("CONFIG_INVALID", f"{key}={raw!r} is neither a port number nor 'auto'")
     if not 1 <= val <= 65535:
-        die(f"{key}={val} is outside 1-65535")
+        fail("CONFIG_INVALID", f"{key}={val} is outside 1-65535")
     if key == "POLY_PORT" and val == FORBIDDEN_PORT:
-        die(f"{key}={val} is taken by Colab's own node process; use 'auto' or 8081")
+        fail("PORT_BUSY", f"{key}={val} is taken by Colab's own node process; use 'auto' or 8081")
     return val
 
 
@@ -220,14 +706,16 @@ def run(args, check: bool = True, timeout=None) -> subprocess.CompletedProcess:
         proc = subprocess.run(args, timeout=timeout, text=True,
                               capture_output=True, stdin=subprocess.DEVNULL)
     except FileNotFoundError:
-        die(f"command not found: {args[0]}")
+        fail("MISSING_CLI", f"command not found: {args[0]}")
     except subprocess.TimeoutExpired:
         if check:
-            die(f"timed out after {timeout}s: {' '.join(map(str, args[:3]))}")
+            fail("OPERATION_TIMEOUT", f"timed out after {timeout}s: {' '.join(map(str, args[:3]))}")
         return subprocess.CompletedProcess(args, 124, "", "")
     if check and proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or "").strip().splitlines()
-        die(f"{' '.join(map(str, args[:3]))} failed: {detail[-1] if detail else 'no output'}")
+        last = detail[-1] if detail else "no output"
+        fail(classify_error_message(last),
+             f"{' '.join(map(str, args[:3]))} failed: {last}")
     return proc
 
 
@@ -480,21 +968,125 @@ def clear_state(*names: str) -> None:
         (STATE / name).unlink(missing_ok=True)
 
 
-def pid_alive(pid: int, must_match: str) -> bool:
-    """A live pid that is provably *our* process, not a recycled one."""
+PROC_ROOT = Path("/proc")
+
+
+def _valid_pid(pid) -> "int | None":
+    if isinstance(pid, bool) or pid is None:
+        return None
+    if isinstance(pid, str):
+        if not re.fullmatch(r"[0-9]+", pid.strip()):
+            return None
+        value = int(pid.strip())
+    else:
+        try:
+            value = int(pid)
+        except (TypeError, ValueError):
+            return None
+    if value <= 1 or value > 4_194_304:
+        return None
+    return value
+
+
+def _argv_matches_identity(argv: list, must_match: str) -> bool:
+    """Match the expected executable/script token exactly, not any substring.
+
+    `argv[0]` is the executable; `argv[1]` is accepted only for an interpreter
+    running a script path (e.g. `python3 /path/colabctl watch`).
+    """
+    if not argv or not must_match:
+        return False
+    must = str(must_match)
+    if must.startswith("/"):
+        target = os.path.realpath(must)
+        for token in argv[:4]:
+            try:
+                if os.path.realpath(token) == target:
+                    return True
+            except OSError:
+                pass
+        return False
+    if os.path.basename(argv[0]) == os.path.basename(must) and \
+            os.path.basename(argv[0]) == must:
+        return True
+    if len(argv) >= 2:
+        interp = os.path.basename(argv[0]).lower()
+        candidates = []
+        if interp.startswith("python") or interp.startswith("pypy"):
+            idx = 1
+            while idx < len(argv) and argv[idx].startswith("-"):
+                if argv[idx] in ("-X", "-W", "-Q") and idx + 1 < len(argv):
+                    idx += 1
+                idx += 1
+            if idx < len(argv):
+                candidates.append(argv[idx])
+        else:
+            candidates.append(argv[1])
+        for second in candidates:
+            if os.path.basename(second) == must and ("/" in second or second == must):
+                return True
+    return False
+
+
+def _linux_pid_alive(pid: int, must_match: str) -> bool:
+    proc_dir = PROC_ROOT / str(pid)
     try:
-        os.kill(pid, 0)
+        stat_text = (proc_dir / "stat").read_text(encoding="utf-8", errors="replace")
+        # The process name in parentheses may contain spaces or ')'.
+        close = stat_text.rfind(")")
+        if close < 0:
+            return False
+        fields = stat_text[close + 1:].strip().split()
+        if not fields or fields[0] in ("Z", "X", "x"):
+            return False
+        raw = (proc_dir / "cmdline").read_bytes()
     except OSError:
         return False
-    cmdline_path = Path(f"/proc/{pid}/cmdline")
-    if cmdline_path.exists():
-        try:
-            cmdline = cmdline_path.read_bytes().replace(b"\x00", b" ").decode(errors="replace")
-        except OSError:
-            return False
-        return must_match in cmdline
-    # Non-Linux fallback: accept, since we cannot inspect argv.
-    return True
+    tokens = [part.decode("utf-8", "replace") for part in raw.split(b"\0")]
+    while tokens and not tokens[-1]:
+        tokens.pop()
+    return _argv_matches_identity(tokens, must_match)
+
+
+def _ps_pid_alive(pid: int, must_match: str) -> bool:
+    """macOS/non-/proc verification: full-args `ps`, fail closed on errors."""
+    try:
+        proc = subprocess.run(
+            ["ps", "-ww", "-p", str(pid), "-o", "command="],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True,
+            timeout=5, check=False)
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return False
+    if proc.returncode != 0:
+        return False
+    lines = [line.strip() for line in (proc.stdout or "").splitlines() if line.strip()]
+    if not lines:
+        return False
+    line = lines[0]
+    low = line.lower()
+    if "defunct" in low or line.startswith("(") or line.startswith("<"):
+        return False
+    try:
+        argv = shlex.split(line)
+    except ValueError:
+        return False
+    return _argv_matches_identity(argv, must_match)
+
+
+def pid_alive(pid: int, must_match: str) -> bool:
+    """A live pid that is provably *our* executable/script, not a recycled pid."""
+    value = _valid_pid(pid)
+    if value is None:
+        return False
+    try:
+        os.kill(value, 0)
+    except OSError:
+        return False
+    if sys.platform == "darwin":
+        return _ps_pid_alive(value, must_match)
+    if PROC_ROOT.is_dir():
+        return _linux_pid_alive(value, must_match)
+    return _ps_pid_alive(value, must_match)
 
 
 def tunnel_pid(cfg: dict) -> "int | None":
@@ -525,10 +1117,10 @@ def ssh_identity(cfg: dict, create: bool = True) -> Path:
     if preferred.exists():
         return preferred
     if not create or not cfg_bool(cfg, "AUTO_KEYGEN"):
-        die(f"no ssh key at {preferred} and AUTO_KEYGEN is off; "
-            f"run: ssh-keygen -t ed25519 -N '' -f {preferred}")
+        fail("MISSING_CLI", f"no ssh key at {preferred} and AUTO_KEYGEN is off; "
+             f"run: ssh-keygen -t ed25519 -N '' -f {preferred}")
     if not have("ssh-keygen"):
-        die("ssh-keygen not found")
+        fail("MISSING_CLI", "ssh-keygen not found")
     preferred.parent.mkdir(parents=True, exist_ok=True)
     info(f"generating a dedicated key at {preferred} (no passphrase, for unattended use)")
     run(["ssh-keygen", "-t", "ed25519", "-N", "", "-C", "colabctl", "-f", str(preferred)])
@@ -543,8 +1135,8 @@ def tunnel_up(cfg: dict, poly_port: int) -> None:
         info(f"tunnel already up on 127.0.0.1:{tunnel_port}")
         return
     if not port_free(tunnel_port):
-        die(f"local port {tunnel_port} is busy and not ours. "
-            f"Free it, or set TUNNEL_PORT (client configs point at this port)")
+        fail("PORT_BUSY", f"local port {tunnel_port} is busy and not ours. "
+             f"Free it, or set TUNNEL_PORT (client configs point at this port)")
 
     ident = ssh_identity(cfg)
     args = [
@@ -655,6 +1247,1125 @@ def select_profile(cfg: dict, ram_gb: int) -> dict:
 
 
 # ───────────────────────────────────────────────────────────────────────────
+# lifecycle queue, journal, worker and watchdog (P2.8 / D13)
+# ───────────────────────────────────────────────────────────────────────────
+
+class OperationCancelled(Exception):
+    def __init__(self, reason: str = "cancelled"):
+        super().__init__(reason)
+        self.reason = reason
+
+
+def lifecycle_dir() -> Path:
+    return STATE / "lifecycle"
+
+
+def lifecycle_requests_dir() -> Path:
+    return lifecycle_dir() / "requests"
+
+
+def lifecycle_cancels_dir() -> Path:
+    return lifecycle_dir() / "cancels"
+
+
+def worker_state_path() -> Path:
+    return lifecycle_dir() / "worker.json"
+
+
+def watchdog_state_path() -> Path:
+    return lifecycle_dir() / "watchdog.json"
+
+
+def journal_paths() -> list:
+    ldir = lifecycle_dir()
+    paths = [ldir / f"journal.jsonl.{i}" for i in range(JOURNAL_KEEP_ROTATED, 0, -1)]
+    paths.append(ldir / "journal.jsonl")
+    return paths
+
+
+def ensure_private_dir(path: Path) -> Path:
+    path = Path(path)
+    path.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(path, 0o700)
+    except OSError:
+        pass
+    return path
+
+
+def ensure_lifecycle_dirs() -> None:
+    ensure_state_dir()
+    try:
+        os.chmod(STATE, 0o700)
+    except OSError:
+        pass
+    ensure_private_dir(lifecycle_dir())
+    ensure_private_dir(lifecycle_requests_dir())
+    ensure_private_dir(lifecycle_cancels_dir())
+
+
+def new_operation_id(prefix: str = "op") -> str:
+    value = f"{prefix}-{int(time.time() * 1000)}-{os.urandom(4).hex()}"
+    if not OP_ID_RE.fullmatch(value):
+        value = f"op-{int(time.time() * 1000)}-{os.urandom(8).hex()}"
+    return value
+
+
+def valid_operation_id(value) -> bool:
+    return isinstance(value, str) and bool(OP_ID_RE.fullmatch(value))
+
+
+_SAFE_EVENT_DATA_KEYS = {
+    "action", "assignment_count", "billing_may_be_active", "cancelled",
+    "code", "command", "duplicate_of", "error", "error_info", "expired",
+    "message", "operation_id", "previous_state", "profile", "provisioned",
+    "reason", "reconciled", "reconciliation_required", "remaining_sessions",
+    "schema_version", "source", "stop_requested", "supervisor_pid", "teardown",
+    "teardown_verified", "tunnel_port", "uncertain", "url", "verified",
+    "watchdog", "worker_pid",
+}
+
+
+def _sanitize_event_value(value, depth: int = 0):
+    if depth > 4:
+        return "<truncated>"
+    if isinstance(value, dict):
+        out = {}
+        for key, val in list(value.items())[:50]:
+            safe_key = str(key)
+            if not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", safe_key):
+                continue
+            low = safe_key.lower()
+            if any(part in low for part in ("token", "secret", "password",
+                                            "authorization", "prompt", "cookie")):
+                out[safe_key] = "<redacted>"
+            else:
+                out[safe_key] = _sanitize_event_value(val, depth + 1)
+        return out
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_event_value(v, depth + 1) for v in list(value)[:50]]
+    if isinstance(value, bool) or value is None:
+        return value
+    if isinstance(value, (int, float)):
+        return value
+    return redact_text(str(value))[:1000]
+
+
+class EventJournal:
+    """Bounded append-only JSONL journal: one writer, seq per event, 0600."""
+
+    def __init__(self, max_bytes: int = JOURNAL_MAX_BYTES,
+                 keep_rotated: int = JOURNAL_KEEP_ROTATED):
+        self.max_bytes = int(max_bytes)
+        self.keep_rotated = int(keep_rotated)
+        self.path = lifecycle_dir() / "journal.jsonl"
+        self._lock = threading.Lock()
+        self._seq = None
+
+    def _all_paths(self) -> list:
+        ldir = lifecycle_dir()
+        return [ldir / f"journal.jsonl.{i}" for i in range(self.keep_rotated, 0, -1)] + [self.path]
+
+    def _max_seq(self) -> int:
+        best = 0
+        for path in self._all_paths():
+            if not path.exists():
+                continue
+            try:
+                with path.open("r", encoding="utf-8", errors="replace") as handle:
+                    for line in handle:
+                        if len(line) > 65536:
+                            continue
+                        try:
+                            rec = json.loads(line)
+                        except (json.JSONDecodeError, TypeError):
+                            continue
+                        if isinstance(rec, dict):
+                            try:
+                                best = max(best, int(rec.get("seq", 0)))
+                            except (TypeError, ValueError):
+                                pass
+            except OSError:
+                continue
+        return best
+
+    def _rotate_if_needed(self) -> None:
+        try:
+            if not self.path.exists() or self.path.stat().st_size < self.max_bytes:
+                return
+        except OSError:
+            return
+        ldir = lifecycle_dir()
+        oldest = ldir / f"journal.jsonl.{self.keep_rotated}"
+        try:
+            oldest.unlink(missing_ok=True)
+        except OSError:
+            pass
+        for i in range(self.keep_rotated - 1, 0, -1):
+            src = ldir / f"journal.jsonl.{i}"
+            dst = ldir / f"journal.jsonl.{i + 1}"
+            if src.exists():
+                try:
+                    os.replace(src, dst)
+                except OSError:
+                    pass
+        try:
+            os.replace(self.path, ldir / "journal.jsonl.1")
+        except OSError:
+            pass
+
+    def append(self, operation_id: str, phase: str, *, message: str = "",
+               terminal: bool = False, exit_code: "int | None" = None,
+               error_code: "str | None" = None, detail: str = "",
+               data: "dict | None" = None) -> dict:
+        if not valid_operation_id(operation_id):
+            raise ValueError("invalid operation id")
+        with self._lock:
+            ensure_lifecycle_dirs()
+            if self._seq is None:
+                self._seq = self._max_seq()
+            self._rotate_if_needed()
+            self._seq += 1
+            error = error_info(error_code, detail or message) if error_code else None
+            safe_data = {}
+            if isinstance(data, dict):
+                for key, val in data.items():
+                    if key in _SAFE_EVENT_DATA_KEYS:
+                        safe_data[key] = _sanitize_event_value(val)
+            safe_message = redact_text(message or "")[:1000]
+            if error is not None:
+                error["what_happened"] = error["what_happened"][:1000]
+                error["detail"] = (error.get("detail") or "")[:500] or None
+            record = {
+                "schema_version": EVENT_SCHEMA_VERSION,
+                "seq": self._seq,
+                "operation_id": operation_id,
+                "phase": str(phase),
+                "at": int(time.time()),
+                "terminal": bool(terminal),
+                "exit_code": int(exit_code) if terminal and exit_code is not None else None,
+                "message": safe_message,
+                "error": error,
+                "data": safe_data,
+            }
+            line = json.dumps(record, sort_keys=True) + "\n"
+            fd = os.open(str(self.path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            try:
+                os.fchmod(fd, 0o600)
+                os.write(fd, line.encode("utf-8"))
+                try:
+                    os.fsync(fd)
+                except OSError:
+                    pass
+            finally:
+                os.close(fd)
+            return record
+
+    def read_events(self, operation_id: "str | None" = None,
+                    after_seq: int = 0) -> list:
+        """Read valid journal lines; malformed/truncated tails are ignored."""
+        events = []
+        seen = set()
+        for path in self._all_paths():
+            if not path.exists():
+                continue
+            try:
+                with path.open("r", encoding="utf-8", errors="replace") as handle:
+                    for raw in handle:
+                        if len(raw) > 65536:
+                            continue
+                        try:
+                            rec = json.loads(raw)
+                        except (json.JSONDecodeError, TypeError):
+                            continue
+                        if not isinstance(rec, dict):
+                            continue
+                        try:
+                            seq = int(rec.get("seq"))
+                        except (TypeError, ValueError):
+                            continue
+                        if seq <= int(after_seq) or seq in seen:
+                            continue
+                        if not isinstance(rec.get("phase"), str):
+                            continue
+                        if operation_id is not None and rec.get("operation_id") != operation_id:
+                            continue
+                        seen.add(seq)
+                        events.append(rec)
+            except OSError:
+                continue
+        events.sort(key=lambda rec: int(rec.get("seq", 0)))
+        return events
+
+
+class CancelToken:
+    def __init__(self, operation_id: "str | None" = None,
+                 check_stop_priority: bool = True):
+        self.operation_id = operation_id
+        self.check_stop_priority = check_stop_priority
+        self._event = threading.Event()
+        self.reason: "str | None" = None
+
+    def request_cancel(self, reason: str = "cancel_requested") -> None:
+        if not self._event.is_set():
+            self.reason = reason
+        self._event.set()
+
+    def is_set(self) -> bool:
+        return self._event.is_set()
+
+    def check(self) -> None:
+        if self._event.is_set():
+            raise OperationCancelled(self.reason or "cancelled")
+        if self.operation_id:
+            cancel_path = lifecycle_cancels_dir() / f"cancel-{self.operation_id}.json"
+            if cancel_path.exists():
+                self.request_cancel("cancel_requested")
+                raise OperationCancelled(self.reason or "cancel_requested")
+            if self.check_stop_priority:
+                for req in list_pending_requests():
+                    if req.get("_invalid"):
+                        continue
+                    if req.get("action") == "stop":
+                        self.request_cancel("stop_priority")
+                        raise OperationCancelled(self.reason or "stop_priority")
+
+
+def enqueue_cancel(operation_id: str, reason: str = "cancel_requested") -> Path:
+    if not valid_operation_id(operation_id):
+        raise ValueError("invalid operation id")
+    ensure_lifecycle_dirs()
+    path = lifecycle_cancels_dir() / f"cancel-{operation_id}.json"
+    atomic_write_json(path, {
+        "schema_version": SCHEMA_VERSION,
+        "operation_id": operation_id,
+        "reason": redact_text(reason),
+        "created_at": time.time(),
+    })
+    return path
+
+
+def _request_payload(action: str, args: "dict | None", operation_id: str,
+                     source: str) -> dict:
+    args = args if isinstance(args, dict) else {}
+    safe_args = {}
+    if action == "start":
+        safe_args["yes"] = bool(args.get("yes", False))
+    elif action == "stop":
+        safe_args["all"] = bool(args.get("all", False))
+    else:
+        raise ValueError("invalid lifecycle action")
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "operation_id": operation_id,
+        "action": action,
+        "source": redact_text(source or "cli")[:80],
+        "created_at": time.time(),
+        "args": safe_args,
+    }
+
+
+def enqueue_lifecycle_request(action: str, args: "dict | None" = None,
+                              operation_id: "str | None" = None,
+                              source: str = "cli") -> str:
+    if action not in ("start", "stop"):
+        raise ValueError("invalid lifecycle action")
+    ensure_worker()
+    opid = operation_id or new_operation_id(action)
+    if not valid_operation_id(opid):
+        raise ValueError("invalid operation id")
+    ensure_lifecycle_dirs()
+    payload = _request_payload(action, args, opid, source)
+    created = float(payload["created_at"])
+    name = f"req-{int(created * 1_000_000):020d}-{opid}.json"
+    atomic_write_json(lifecycle_requests_dir() / name, payload)
+    if not worker_alive():
+        # Worker may have exited between ensure and enqueue; re-ensure.
+        ensure_worker()
+    return opid
+
+
+def list_pending_requests() -> list:
+    rdir = lifecycle_requests_dir()
+    if not rdir.is_dir():
+        return []
+    pending = []
+    try:
+        entries = sorted(rdir.glob("*.json"))
+    except OSError:
+        return []
+    for path in entries:
+        data = read_json_file(path)
+        if not isinstance(data, dict):
+            pending.append({"_path": path, "_invalid": True})
+            continue
+        opid = data.get("operation_id")
+        action = data.get("action")
+        if not valid_operation_id(opid) or action not in ("start", "stop"):
+            pending.append({"_path": path, "_invalid": True})
+            continue
+        if opid not in path.name:
+            pending.append({"_path": path, "_invalid": True})
+            continue
+        item = dict(data)
+        item["_path"] = path
+        pending.append(item)
+    # Stop priority, then oldest enqueue order.
+    pending.sort(key=lambda r: (
+        0 if r.get("action") == "stop" and not r.get("_invalid") else 1,
+        float(r.get("created_at") or 0) if not r.get("_invalid") else 0,
+        str(r.get("_path")),
+    ))
+    return pending
+
+
+def sweep_stale_lifecycle_files(journal: "EventJournal | None" = None,
+                                now: "float | None" = None,
+                                max_age: float = STALE_REQUEST_SECONDS) -> list:
+    """Expire stale valid pending request/cancel files after 10 minutes."""
+    now = time.time() if now is None else float(now)
+    expired = []
+    for directory, kind in ((lifecycle_requests_dir(), "requests"),
+                            (lifecycle_cancels_dir(), "cancels")):
+        if not directory.is_dir():
+            continue
+        try:
+            entries = sorted(directory.glob("*.json"))
+        except OSError:
+            continue
+        for path in entries:
+            try:
+                age = now - path.stat().st_mtime
+            except OSError:
+                continue
+            if age < max_age:
+                continue
+            data = read_json_file(path)
+            if not isinstance(data, dict):
+                continue
+            opid = data.get("operation_id")
+            if not valid_operation_id(opid) or opid not in path.name:
+                continue
+            if kind == "cancels" and path.name != f"cancel-{opid}.json":
+                continue
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                continue
+            expired.append({"kind": kind, "operation_id": opid})
+            if kind == "requests" and journal is not None:
+                action = data.get("action")
+                if action in ("start", "stop"):
+                    journal.append(
+                        opid, phase="failed", terminal=True, exit_code=124,
+                        message="stale pending request expired after 10 minutes",
+                        error_code="OPERATION_TIMEOUT",
+                        data={"expired": True, "action": action, "source": data.get("source")})
+    return expired
+
+
+def read_worker_state() -> dict:
+    data = read_json_file(worker_state_path())
+    return data if isinstance(data, dict) else {}
+
+
+def _heartbeat_fresh(heartbeat_at, now: "float | None" = None) -> bool:
+    if heartbeat_at is None:
+        return False
+    now = time.time() if now is None else float(now)
+    try:
+        return (now - float(heartbeat_at)) <= float(LIFECYCLE_LEASE_TTL)
+    except (TypeError, ValueError):
+        return False
+
+
+def worker_process_alive(state: "dict | None" = None) -> bool:
+    state = state if state is not None else read_worker_state()
+    pid = _valid_pid(state.get("pid"))
+    if pid is None:
+        return False
+    return pid_alive(pid, "colabctl")
+
+
+def worker_alive(now: "float | None" = None) -> bool:
+    state = read_worker_state()
+    if not state:
+        return False
+    if not worker_process_alive(state):
+        return False
+    return _heartbeat_fresh(state.get("heartbeat_at"), now)
+
+
+def _write_worker_state(pid: int, started_at: int, phase: str,
+                        active: "dict | None" = None) -> dict:
+    ensure_lifecycle_dirs()
+    payload = {
+        "schema_version": SCHEMA_VERSION,
+        "pid": int(pid),
+        "started_at": int(started_at),
+        "heartbeat_at": time.time(),
+        "lease_ttl": LIFECYCLE_LEASE_TTL,
+        "phase": phase,
+        "active_operation_id": active.get("operation_id") if active else None,
+        "active_action": active.get("action") if active else None,
+    }
+    atomic_write_json(worker_state_path(), payload)
+    return payload
+
+
+def _spawn_detached_worker() -> int:
+    ensure_lifecycle_dirs()
+    log_path = lifecycle_dir() / "worker.log"
+    fd = os.open(str(log_path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        proc = subprocess.Popen(
+            [sys.executable, str(Path(__file__).resolve()), "_lifecycle-worker"],
+            stdin=subprocess.DEVNULL, stdout=fd, stderr=fd,
+            start_new_session=True, close_fds=True, cwd=str(ROOT))
+        return proc.pid
+    finally:
+        os.close(fd)
+
+
+def ensure_worker(timeout: float = 5.0) -> int:
+    state = read_worker_state()
+    if worker_alive() and state:
+        return int(state["pid"])
+    ensure_lifecycle_dirs()
+    spawn_lock_path = lifecycle_dir() / "spawn.lock"
+    fd = os.open(str(spawn_lock_path), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+    except OSError:
+        pass
+    handle = os.fdopen(fd, "r+")
+    deadline = time.time() + timeout
+    acquired = False
+    try:
+        while time.time() < deadline:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+                break
+            except BlockingIOError:
+                time.sleep(0.05)
+        if not acquired:
+            fail("WORKER_UNAVAILABLE", "could not acquire worker spawn lock in time")
+        state = read_worker_state()
+        if worker_alive() and state:
+            return int(state["pid"])
+        spawned = _spawn_detached_worker()
+        wait_until = time.time() + timeout
+        while time.time() < wait_until:
+            state = read_worker_state()
+            if worker_alive() and state:
+                return int(state["pid"])
+            # If the spawned process failed to take the lock/exited, fail fast.
+            if not pid_alive(spawned, "colabctl") and state.get("pid") != spawned:
+                break
+            time.sleep(0.05)
+        fail("WORKER_UNAVAILABLE",
+             "detached lifecycle worker did not start (see state/lifecycle/worker.log)")
+    finally:
+        if acquired:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        handle.close()
+
+
+def _find_terminal_event(journal: EventJournal, operation_id: str) -> "dict | None":
+    for ev in journal.read_events(operation_id=operation_id):
+        if ev.get("terminal"):
+            return ev
+    return None
+
+
+class OperationContext:
+    def __init__(self, worker: "LifecycleWorker", operation_id: str,
+                 token: CancelToken):
+        self.worker = worker
+        self.operation_id = operation_id
+        self.token = token
+
+    def emit(self, phase: str, message: str = "", **fields) -> None:
+        payload = {"message": message}
+        payload.update(fields)
+        self.worker._msg_q.put(("event", self.operation_id, phase, payload))
+
+    def check(self) -> None:
+        self.token.check()
+
+
+class LifecycleWorker:
+    """Single-owner detached lifecycle worker (holds state/colabctl.lock)."""
+
+    def __init__(self, *, start_executor=None, stop_executor=None,
+                 journal: "EventJournal | None" = None,
+                 poll_interval: float = 0.05,
+                 heartbeat_interval: "float | None" = None):
+        self.pid = os.getpid()
+        self.started_at = int(time.time())
+        self.journal = journal or EventJournal()
+        self.start_executor = start_executor
+        self.stop_executor = stop_executor
+        self.poll_interval = float(poll_interval)
+        self.heartbeat_interval = (LIFECYCLE_HEARTBEAT_INTERVAL if heartbeat_interval is None
+                                   else float(heartbeat_interval))
+        self.lock_handle = None
+        self.shutdown = threading.Event()
+        self.active: "dict | None" = None
+        self.duplicates: dict = {}
+        self._msg_q: queue.Queue = queue.Queue()
+        self._result: "dict | None" = None
+        self.phase = "idle"
+        self.last_hb = time.monotonic()
+
+    def acquire(self) -> bool:
+        ensure_lifecycle_dirs()
+        handle = open(STATE / "colabctl.lock", "a+")
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            handle.close()
+            return False
+        self.lock_handle = handle
+        return True
+
+    def release(self) -> None:
+        if self.lock_handle:
+            try:
+                fcntl.flock(self.lock_handle, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                self.lock_handle.close()
+            except OSError:
+                pass
+            self.lock_handle = None
+
+    def _write_worker(self) -> None:
+        _write_worker_state(self.pid, self.started_at, self.phase, self.active)
+
+    def request_signal(self, signum: int) -> None:
+        if signum == signal.SIGHUP:
+            return
+        if self.active:
+            if self.active.get("action") == "start":
+                self.active["token"].request_cancel("worker_sigterm")
+                self._msg_q.put(("event", self.active["operation_id"], "cancelling",
+                                 {"message": "worker received SIGTERM; cancelling Start at the next safe checkpoint"}))
+            # During Stop let verified teardown finish; ignore.
+        else:
+            self.shutdown.set()
+
+    def install_signal_handlers(self) -> None:
+        if threading.current_thread() is not threading.main_thread():
+            return
+        try:
+            signal.signal(signal.SIGHUP, signal.SIG_IGN)
+            def handler(signum, _frame):
+                self.request_signal(signum)
+            signal.signal(signal.SIGTERM, handler)
+            signal.signal(signal.SIGINT, handler)
+        except (ValueError, OSError):
+            pass
+
+    def _drain_messages(self) -> None:
+        while True:
+            try:
+                item = self._msg_q.get_nowait()
+            except queue.Empty:
+                break
+            kind = item[0]
+            if kind == "event":
+                _, opid, phase, fields = item
+                message = fields.pop("message", "")
+                self.journal.append(opid, phase, message=message, **fields)
+            elif kind == "done":
+                self._result = item[1]
+
+    def _executor_thread(self, cfg: dict, request: dict, ctx: OperationContext) -> None:
+        try:
+            if request["action"] == "start":
+                fn = self.start_executor or (lambda c, r, context: execute_start_operation(c, r, context))
+            else:
+                fn = self.stop_executor or (lambda c, r, context: execute_stop_operation(c, r, context))
+            result = fn(cfg, request, ctx)
+            if not isinstance(result, dict):
+                result = {"exit_code": 0, "phase": "completed",
+                          "message": str(result or "")}
+            self._msg_q.put(("done", result))
+        except OperationCancelled as exc:
+            self._msg_q.put(("done", {
+                "exit_code": 130, "phase": "cancelled",
+                "message": f"cancelled at a safe checkpoint ({exc.reason})",
+                "error_code": "OPERATION_CANCELLED",
+                "detail": exc.reason,
+                "data": {"cancelled": True, "reason": exc.reason},
+            }))
+        except ColabctlError as exc:
+            self._msg_q.put(("done", {
+                "exit_code": int(getattr(exc, "exit_code", 1) or 1),
+                "phase": "failed",
+                "message": str(getattr(exc, "detail", "") or getattr(exc, "error_code", "")),
+                "error_code": getattr(exc, "error_code", "INTERNAL"),
+                "detail": str(getattr(exc, "detail", "") or ""),
+                "data": {},
+            }))
+        except BaseException as exc:
+            self._msg_q.put(("done", {
+                "exit_code": 1, "phase": "failed",
+                "message": f"internal worker error ({type(exc).__name__})",
+                "error_code": "INTERNAL",
+                "detail": type(exc).__name__,
+                "data": {},
+            }))
+
+    def _start_next_pending(self) -> None:
+        pending = list_pending_requests()
+        valid = [req for req in pending if not req.get("_invalid")]
+        if not valid:
+            return
+        req = valid[0]
+        opid = req["operation_id"]
+        action = req["action"]
+        if action == "start":
+            cancel_path = lifecycle_cancels_dir() / f"cancel-{opid}.json"
+            if cancel_path.exists():
+                try:
+                    req["_path"].unlink(missing_ok=True)
+                    cancel_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                write_status_state("STOPPED", opid, "CANCELLED")
+                self.journal.append(
+                    opid, phase="cancelled", terminal=True, exit_code=130,
+                    message="Start was cancelled before provisioning", error_code="OPERATION_CANCELLED",
+                    data={"cancelled": True, "provisioned": False, "verified": True})
+                return
+        # Remove the request from the queue before claiming the operation.
+        try:
+            req["_path"].unlink(missing_ok=True)
+        except OSError:
+            pass
+        if action == "stop":
+            # Stop priority: pending Start requests yield to Stop.
+            for other in valid[1:]:
+                if other.get("action") != "start":
+                    continue
+                try:
+                    other["_path"].unlink(missing_ok=True)
+                except OSError:
+                    pass
+                self.journal.append(
+                    other["operation_id"], phase="cancelled", terminal=True,
+                    exit_code=130, message="Start cancelled by Stop priority",
+                    error_code="OPERATION_CANCELLED",
+                    data={"cancelled": True, "stop_priority": True, "provisioned": False})
+        try:
+            cfg = load_cfg()
+        except BaseException as exc:
+            code = getattr(exc, "error_code", "CONFIG_INVALID")
+            detail = getattr(exc, "detail", str(exc))
+            self.journal.append(
+                opid, phase="failed", terminal=True, exit_code=1,
+                message=f"could not load configuration: {detail}",
+                error_code=code, detail=str(detail))
+            write_status_state("ERROR", opid, code, error_code=code)
+            return
+        token = CancelToken(opid, check_stop_priority=(action == "start"))
+        ctx = OperationContext(self, opid, token)
+        self.active = {
+            "operation_id": opid,
+            "action": action,
+            "request": req,
+            "token": token,
+            "ctx": ctx,
+            "thread": None,
+            "started_at": time.time(),
+            "cancel_emitted": False,
+        }
+        self.phase = "starting" if action == "start" else "stopping"
+        self._write_worker()
+        if action == "start":
+            write_status_state("STARTING", opid, "START_REQUESTED")
+        else:
+            write_status_state("STOPPING", opid, "STOP_REQUESTED")
+        self.journal.append(
+            opid, phase="started",
+            message=f"{action} operation started",
+            data={"action": action, "source": req.get("source")})
+        thread = threading.Thread(target=self._executor_thread,
+                                  args=(cfg, req, ctx),
+                                  name=f"lifecycle-{action}-{opid}", daemon=True)
+        self.active["thread"] = thread
+        thread.start()
+
+    def _watch_active(self) -> None:
+        if not self.active:
+            return
+        opid = self.active["operation_id"]
+        action = self.active["action"]
+        token: CancelToken = self.active["token"]
+        pending = [r for r in list_pending_requests() if not r.get("_invalid")]
+        if action == "start":
+            for other in pending:
+                if other.get("action") != "start":
+                    continue
+                dupid = other["operation_id"]
+                try:
+                    other["_path"].unlink(missing_ok=True)
+                except OSError:
+                    pass
+                if dupid == opid:
+                    continue
+                self.duplicates.setdefault(opid, []).append(dupid)
+                self.journal.append(
+                    dupid, phase="duplicate",
+                    message=f"duplicate Start attached to active operation {opid}",
+                    data={"duplicate_of": opid, "action": "start"})
+            stop_pending = any(r.get("action") == "stop" for r in pending)
+            cancel_file = (lifecycle_cancels_dir() / f"cancel-{opid}.json").exists()
+            if not token.is_set() and (stop_pending or cancel_file):
+                token.request_cancel("stop_priority" if stop_pending else "cancel_requested")
+            if token.is_set() and not self.active.get("cancel_emitted"):
+                self.active["cancel_emitted"] = True
+                self.journal.append(
+                    opid, phase="cancelling",
+                    message=f"cancellation requested ({token.reason}); waiting for a safe checkpoint",
+                    data={"reason": token.reason})
+        else:
+            for other in pending:
+                if other.get("action") != "stop":
+                    continue
+                dupid = other["operation_id"]
+                try:
+                    other["_path"].unlink(missing_ok=True)
+                except OSError:
+                    pass
+                if dupid == opid:
+                    continue
+                self.duplicates.setdefault(opid, []).append(dupid)
+                self.journal.append(
+                    dupid, phase="duplicate",
+                    message=f"duplicate Stop attached to active operation {opid}",
+                    data={"duplicate_of": opid, "action": "stop"})
+
+    def _finish_active(self, result: dict) -> None:
+        if not self.active:
+            return
+        opid = self.active["operation_id"]
+        action = self.active["action"]
+        exit_code = int(result.get("exit_code", 0 if result.get("phase") == "completed" else 1))
+        phase = str(result.get("phase") or ("completed" if exit_code == 0 else "failed"))
+        message = str(result.get("message") or "")
+        detail = str(result.get("detail") or message)
+        error_code = result.get("error_code")
+        if exit_code != 0 and not error_code:
+            error_code = ("OPERATION_CANCELLED" if phase == "cancelled"
+                          else classify_error_message(detail))
+        data = result.get("data") if isinstance(result.get("data"), dict) else {}
+        # Update durable status before publishing the terminal event, so any
+        # client that sees the terminal event reads the final state.
+        marker = STATE / "teardown_unverified"
+        if action == "start":
+            if exit_code == 0:
+                write_status_state("READY", opid, str(data.get("reason") or "READY"))
+            elif phase == "cancelled":
+                if marker.exists() or data.get("verified") is False or \
+                        data.get("teardown_verified") is False:
+                    write_status_state("ERROR", opid, "TEARDOWN_UNVERIFIED",
+                                       error_code="TEARDOWN_UNVERIFIED")
+                else:
+                    write_status_state("STOPPED", opid, "CANCELLED")
+            else:
+                code = error_code or "INTERNAL"
+                write_status_state("ERROR", opid, code, error_code=code)
+        else:
+            verified = data.get("verified")
+            if exit_code == 0 and verified is True:
+                write_status_state("STOPPED", opid, "STOPPED")
+            elif not verified and marker.exists():
+                write_status_state("ERROR", opid, "TEARDOWN_UNVERIFIED",
+                                   error_code="TEARDOWN_UNVERIFIED")
+            else:
+                code = error_code or ("TEARDOWN_UNVERIFIED" if verified is False else "INTERNAL")
+                write_status_state("ERROR", opid, code, error_code=code)
+        self.journal.append(
+            opid, phase=phase, terminal=True, exit_code=exit_code,
+            message=message, error_code=error_code, detail=detail, data=data)
+        for dupid in self.duplicates.pop(opid, []):
+            dup_data = dict(data)
+            dup_data["duplicate_of"] = opid
+            self.journal.append(
+                dupid, phase=phase, terminal=True, exit_code=exit_code,
+                message=message, error_code=error_code, detail=detail, data=dup_data)
+        try:
+            (lifecycle_cancels_dir() / f"cancel-{opid}.json").unlink(missing_ok=True)
+        except OSError:
+            pass
+        try:
+            self.active["thread"].join(timeout=0.05)
+        except Exception:
+            pass
+        self.active = None
+        self.phase = "idle"
+        self._result = None
+        self._write_worker()
+
+    def reconcile_on_start(self) -> None:
+        status = read_status_state()
+        previous = status.get("state")
+        opid = status.get("operation_id")
+        marker = STATE / "teardown_unverified"
+        if marker.exists():
+            write_status_state("ERROR", opid, "TEARDOWN_UNVERIFIED",
+                               error_code="TEARDOWN_UNVERIFIED")
+            return
+        if previous in ("STARTING", "STOPPING"):
+            if valid_operation_id(opid) and _find_terminal_event(self.journal, opid) is None:
+                self.journal.append(
+                    opid, phase="failed", terminal=True, exit_code=1,
+                    message="worker restarted with an unfinished operation; reconciliation required",
+                    error_code="WORKER_DIED",
+                    data={"recovered": True, "previous_state": previous,
+                          "reconciliation_required": True})
+            write_status_state("ERROR", opid, "WORKER_RECOVERED",
+                               error_code="WORKER_DIED", previous_state=previous)
+        elif session_started_at() is not None:
+            if supervisor_is_active():
+                write_status_state("READY", opid, "WORKER_RECONNECTED")
+            else:
+                write_status_state("DEGRADED", opid, "RECOVERY_REQUIRED")
+
+    def run(self) -> int:
+        if not self.acquire():
+            return 0
+        self.install_signal_handlers()
+        self.reconcile_on_start()
+        self.last_hb = time.monotonic()
+        self._write_worker()
+        try:
+            while not self.shutdown.is_set():
+                mono = time.monotonic()
+                if mono - self.last_hb >= self.heartbeat_interval:
+                    self._write_worker()
+                    self.last_hb = mono
+                self._drain_messages()
+                sweep_stale_lifecycle_files(self.journal)
+                if self.active is not None:
+                    self._watch_active()
+                    if self._result is not None:
+                        self._finish_active(self._result)
+                else:
+                    self._start_next_pending()
+                time.sleep(self.poll_interval)
+        finally:
+            if self.active and self.active.get("thread"):
+                try:
+                    self.active["thread"].join(timeout=1.0)
+                except Exception:
+                    pass
+            try:
+                worker_state_path().unlink(missing_ok=True)
+            except OSError:
+                pass
+            self.release()
+        return 0
+
+
+def spawn_startup_watchdog(operation_id: str, worker_pid: int) -> int:
+    """Launch an independent detached startup watchdog before provisioning."""
+    if not valid_operation_id(operation_id):
+        raise ValueError("invalid operation id")
+    ensure_lifecycle_dirs()
+    log_path = lifecycle_dir() / "watchdog.log"
+    fd = os.open(str(log_path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        proc = subprocess.Popen(
+            [sys.executable, str(Path(__file__).resolve()),
+             "_lifecycle-watchdog", operation_id, str(int(worker_pid))],
+            stdin=subprocess.DEVNULL, stdout=fd, stderr=fd,
+            start_new_session=True, close_fds=True, cwd=str(ROOT))
+    finally:
+        os.close(fd)
+    atomic_write_json(watchdog_state_path(), {
+        "schema_version": SCHEMA_VERSION,
+        "pid": int(proc.pid),
+        "operation_id": operation_id,
+        "worker_pid": int(worker_pid),
+        "started_at": time.time(),
+    })
+    return int(proc.pid)
+
+
+def _watchdog_acquire_lock():
+    ensure_lifecycle_dirs()
+    handle = open(STATE / "colabctl.lock", "a+")
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return handle
+    except BlockingIOError:
+        handle.close()
+        return None
+
+
+def _watchdog_teardown(operation_id: str, worker_pid: int, reason: str,
+                       cfg: "dict | None" = None,
+                       journal: "EventJournal | None" = None) -> int:
+    """Recover after worker death before supervisor activation."""
+    journal = journal or EventJournal()
+    lock = _watchdog_acquire_lock()
+    if lock is None:
+        cfg = cfg or {}
+        session = cfg_str(cfg, "COLAB_SESSION") if cfg else "?"
+        marker = {
+            "state": "TEARDOWN_UNVERIFIED",
+            "at": int(time.time()),
+            "session": session,
+            "stop_requested": False,
+            "assignment_count": None,
+            "remaining_sessions": [],
+            "error": "worker heartbeat expired but lifecycle lock is still held; teardown could not run",
+        }
+        ensure_state_dir()
+        atomic_write_json(STATE / "teardown_unverified", marker)
+        journal.append(
+            operation_id, phase="failed", terminal=True, exit_code=1,
+            message="worker lost before supervisor activation; TEARDOWN_UNVERIFIED (lock held)",
+            error_code="TEARDOWN_UNVERIFIED",
+            detail=marker["error"],
+            data={"watchdog": True, "verified": False, "worker_pid": worker_pid})
+        write_status_state("ERROR", operation_id, "TEARDOWN_UNVERIFIED",
+                           error_code="TEARDOWN_UNVERIFIED")
+        return 1
+    try:
+        cfg = cfg or load_cfg()
+        journal.append(
+            operation_id, phase="watchdog_recovery",
+            message=f"worker lost before supervisor activation ({reason}); running verified teardown",
+            data={"watchdog": True, "worker_pid": worker_pid})
+        payload, _code = _cmd_down(
+            argparse.Namespace(all=False, operation_id=operation_id),
+            lock_held=True, cfg=cfg, emit=None)
+        verified = bool(payload.get("verified"))
+        try:
+            worker_state_path().unlink(missing_ok=True)
+            watchdog_state_path().unlink(missing_ok=True)
+        except OSError:
+            pass
+        if verified:
+            journal.append(
+                operation_id, phase="failed", terminal=True, exit_code=1,
+                message="worker died before supervisor activation; verified teardown completed",
+                error_code="WORKER_DIED", detail=reason,
+                data={"watchdog": True, "verified": True,
+                      "teardown": payload, "worker_pid": worker_pid})
+            write_status_state("ERROR", operation_id, "WORKER_DIED",
+                               error_code="WORKER_DIED", teardown_verified=True)
+            return 0
+        marker_path = STATE / "teardown_unverified"
+        if not marker_path.exists():
+            marker = {
+                "state": "TEARDOWN_UNVERIFIED",
+                "at": int(time.time()),
+                "session": cfg_str(cfg, "COLAB_SESSION") if cfg else "?",
+                "stop_requested": bool(payload.get("stop_requested", False)),
+                "assignment_count": payload.get("assignment_count"),
+                "remaining_sessions": payload.get("remaining_sessions") or [],
+                "error": payload.get("error") or "teardown could not be verified",
+            }
+            ensure_state_dir()
+            atomic_write_json(marker_path, marker)
+        journal.append(
+            operation_id, phase="failed", terminal=True, exit_code=1,
+            message="worker died before supervisor activation; TEARDOWN_UNVERIFIED",
+            error_code="TEARDOWN_UNVERIFIED",
+            detail=payload.get("error") or "",
+            data={"watchdog": True, "verified": False,
+                  "teardown": payload, "worker_pid": worker_pid})
+        write_status_state("ERROR", operation_id, "TEARDOWN_UNVERIFIED",
+                           error_code="TEARDOWN_UNVERIFIED")
+        return 1
+    except BaseException as exc:
+        code = getattr(exc, "error_code", "TEARDOWN_UNVERIFIED")
+        detail = getattr(exc, "detail", f"watchdog recovery error ({type(exc).__name__})")
+        marker = {
+            "state": "TEARDOWN_UNVERIFIED",
+            "at": int(time.time()),
+            "session": "?",
+            "stop_requested": False,
+            "assignment_count": None,
+            "remaining_sessions": [],
+            "error": redact_text(detail),
+        }
+        ensure_state_dir()
+        atomic_write_json(STATE / "teardown_unverified", marker)
+        journal.append(
+            operation_id, phase="failed", terminal=True, exit_code=1,
+            message="worker died before supervisor activation; TEARDOWN_UNVERIFIED",
+            error_code="TEARDOWN_UNVERIFIED", detail=detail,
+            data={"watchdog": True, "verified": False, "worker_pid": worker_pid})
+        write_status_state("ERROR", operation_id, "TEARDOWN_UNVERIFIED",
+                           error_code="TEARDOWN_UNVERIFIED")
+        return 1
+    finally:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        lock.close()
+
+
+def run_startup_watchdog(operation_id: str, worker_pid: int, *,
+                         poll_interval: "float | None" = None,
+                         max_wait: "float | None" = None,
+                         recovery_state: "dict | None" = None) -> int:
+    """Monitor a Start worker until supervisor activation or handle death."""
+    if not valid_operation_id(operation_id):
+        return 2
+    poll = WATCHDOG_POLL_INTERVAL if poll_interval is None else float(poll_interval)
+    poll = max(0.05, min(poll, 2.0))
+    journal = EventJournal()
+    started = time.time()
+    while True:
+        if recovery_state is None and supervisor_is_active():
+            # Activation reached: hand off; supervisor owns supervision now.
+            try:
+                watchdog_state_path().unlink(missing_ok=True)
+            except OSError:
+                pass
+            return 0
+        state = recovery_state if recovery_state is not None else read_worker_state()
+        alive = worker_process_alive(state)
+        fresh = _heartbeat_fresh(state.get("heartbeat_at")) if state else False
+        state_pid = state.get("pid") if isinstance(state, dict) else None
+        if not state or (state_pid is not None and _valid_pid(state_pid) != _valid_pid(worker_pid)):
+            alive = False
+            fresh = False
+        if not alive or not fresh:
+            reason = "worker pid is not alive" if not alive else "worker heartbeat lease expired"
+            return _watchdog_teardown(operation_id, worker_pid, reason,
+                                      journal=journal)
+        terminal = _find_terminal_event(journal, operation_id)
+        if terminal is not None:
+            try:
+                watchdog_state_path().unlink(missing_ok=True)
+            except OSError:
+                pass
+            return 0
+        if max_wait is not None and (time.time() - started) >= max_wait:
+            return _watchdog_teardown(operation_id, worker_pid,
+                                      "watchdog wait deadline exceeded",
+                                      journal=journal)
+        time.sleep(poll)
+
+
+# ───────────────────────────────────────────────────────────────────────────
 # lifecycle
 # ───────────────────────────────────────────────────────────────────────────
 
@@ -662,29 +2373,37 @@ class Session:
     """Owns the paid resource. Preflight runs before anything is provisioned;
     every post-provision step is inside cmd_up's guarded block."""
 
-    def __init__(self, cfg: dict):
+    def __init__(self, cfg: dict, cancel=None):
         self.cfg = cfg
         self.name = cfg_str(cfg, "COLAB_SESSION")
         self.profile: dict = {}
         self.poly_port = 0
         self.tunnel_port = cfg_int(cfg, "TUNNEL_PORT")
         self.provisioned_here = False
+        self.reused_existing = False
+        self.cancel = cancel
+
+    def checkpoint(self) -> None:
+        if self.cancel is not None:
+            self.cancel.check()
 
     # ---- zero-cost checks -------------------------------------------------
     def preflight(self) -> None:
+        self.checkpoint()
         cfg = self.cfg
         for binary in ("colab", "ssh", "ssh-keygen"):
             if not have(binary):
-                die(f"{binary} is not on PATH")
+                fail("MISSING_CLI", f"{binary} is not on PATH")
         if cfg_int(cfg, "TUNNEL_PORT") == FORBIDDEN_PORT:
-            die("TUNNEL_PORT=8080 is taken by Colab's node process")
+            fail("PORT_BUSY", "TUNNEL_PORT=8080 is taken by Colab's node process")
         if not Path(cfg_str(cfg, "COLAB_PROJECT")).is_absolute():
-            die("COLAB_PROJECT must be an absolute path")
+            fail("CONFIG_INVALID", "COLAB_PROJECT must be an absolute path")
         family = cfg_str(cfg, "POLY_FAMILY")
         model = cfg_str(cfg, "POLY_MODEL")
         if known := KNOWN_MODELS.get(family):
             if model not in known:
-                warn(f"{model!r} is not a known tier for {family!r}; "
+                fail("MODEL_MISMATCH",
+                     f"{model!r} is not a known tier for {family!r}; "
                      f"see `colabctl models {family}`")
         cfg_int(cfg, "IDLE_MIN")
         cfg_int(cfg, "WATCH_POLL")
@@ -693,12 +2412,14 @@ class Session:
         port_of(cfg, "POLY_PORT")
         ssh_identity(cfg, create=True)
         if not port_free(self.tunnel_port) and not tunnel_pid(cfg):
-            die(f"local port {self.tunnel_port} is busy; free it or set TUNNEL_PORT")
+            fail("PORT_BUSY", f"local port {self.tunnel_port} is busy; free it or set TUNNEL_PORT")
 
     # ---- provisioning -----------------------------------------------------
     def provision(self) -> None:
+        self.checkpoint()
         if session_exists(self.name):
             info(f"reusing session '{self.name}'")
+            self.reused_existing = True
             return
         gpu = cfg_str(self.cfg, "COLAB_GPU")
         high = cfg_bool(self.cfg, "COLAB_HIGH_MEM")
@@ -711,18 +2432,26 @@ class Session:
                 return
             text = f"{proc.stdout}\n{proc.stderr}"
             if re.search(r"high.?mem|entitle|not available|pro\b|permission", text, re.I):
+                if cfg_str(self.cfg, "TIER").strip().lower() == "pro":
+                    # Never run a paid pro profile on a free-shape 12 GB T4.
+                    fail("NO_ENTITLEMENT",
+                         "--high-mem rejected (no paid entitlement); TIER=pro needs "
+                         "High-RAM, and no fallback profile was started")
                 warn("--high-mem rejected (no paid entitlement); retrying without it")
             elif proc.returncode == 124:
-                die("colab new timed out; check the dashboard before retrying")
+                fail("OPERATION_TIMEOUT", "colab new timed out; check the dashboard before retrying")
             else:
-                die(f"colab new failed:\n{text.strip()[-800:]}")
+                fail(classify_error_message(text),
+                     f"colab new failed: {text.strip()[-800:]}")
         proc = colab(base, check=False, timeout=900)
         if proc.returncode != 0:
-            die(f"colab new failed:\n{(proc.stdout or proc.stderr).strip()[-800:]}")
+            detail = (proc.stdout or proc.stderr or "").strip()[-800:]
+            fail(classify_error_message(detail), f"colab new failed: {detail}")
         self.provisioned_here = True
 
     # ---- remote bring-up --------------------------------------------------
     def bootstrap(self) -> None:
+        self.checkpoint()
         cfg = self.cfg
         ram_gb, gpu = self.measure()
         info(f"runtime: {gpu or 'unknown GPU'}, {ram_gb} GB RAM")
@@ -744,10 +2473,12 @@ class Session:
         for local, remote in ((REMOTE_DIR / "bootstrap.sh", "/content/bootstrap.sh"),
                               (REMOTE_DIR / "patch_config.py", "/content/patch_config.py"),
                               (remote_env, "/content/remote.env")):
+            self.checkpoint()
             proc = colab(["upload", "-s", self.name, str(local), remote], check=False, timeout=300)
             if proc.returncode != 0:
-                die(f"upload failed: {local.name}")
+                fail("INTERNAL", f"upload failed: {local.name}")
 
+        self.checkpoint()
         info("starting remote bring-up (downloads the model; this is the long part)")
         ssh(self.name, "cd /content && setsid nohup sh /content/bootstrap.sh "
                        "< /dev/null > /content/bootstrap.log 2>&1 & echo started", timeout=180)
@@ -756,8 +2487,9 @@ class Session:
             tail = ssh(self.name, "tail -40 /content/bootstrap.log || true",
                        check=False, timeout=120)
             print((tail.stdout or "").rstrip())
-            die("engine did not become healthy; the session is STILL RUNNING and billing "
-                "-- run `colabctl down` once you have the log")
+            fail("HEALTH_TIMEOUT",
+                 "engine did not become healthy; the session is STILL RUNNING and billing "
+                 "-- run `colabctl down` once you have the log")
 
     def resolve_poly_port(self) -> int:
         want = port_of(self.cfg, "POLY_PORT")
@@ -793,8 +2525,10 @@ class Session:
         url = f"http://127.0.0.1:{self.poly_port}/health"
         deadline = time.time() + timeout
         while time.time() < deadline:
+            self.checkpoint()
             proc = ssh(self.name, f"curl -s -o /dev/null -w '%{{http_code}}' {url}",
                        check=False, timeout=120)
+            self.checkpoint()
             if (proc.stdout or "").strip() == "200":
                 return True
             time.sleep(10)
@@ -828,51 +2562,38 @@ def build_remote_env(cfg: dict, profile: dict, poly_port: int) -> str:
 
 
 def cmd_up(args) -> int:
+    """Thin Start client: local spend/auth/budget gates then worker+journal."""
     cfg = load_cfg()
     confirm_start_spend(cfg, args)
 
     auth = auth_probe()
     if auth.get("status") != "authenticated":
-        warn(f"auth {auth.get('status')} ({auth.get('code', 'AUTH_UNKNOWN')}): "
-             f"{auth.get('message', 'sign-in is not verified')}")
-        warn("no GPU was started. In a separate terminal run: colab usage")
-        warn("then retry: colabctl auth   (foreground fallback: colabctl auth --verify)")
+        raw_code = auth.get("code", "AUTH_UNKNOWN")
+        code = "MISSING_CLI" if raw_code == "NO_CLI" else (
+            raw_code if raw_code in ERROR_CATALOG else
+            ("AUTH_UNKNOWN" if auth.get("status") == "AUTH_UNKNOWN" else "NO_AUTH"))
+        detail = (
+            f"auth {auth.get('status')} ({raw_code}): "
+            f"{auth.get('message', 'sign-in is not verified')}; no GPU was started. "
+            "In a separate terminal run: colab usage; then retry: colabctl auth "
+            "(foreground fallback: colabctl auth --verify)"
+        )
+        for line in error_lines(code, detail):
+            print(line, file=sys.stderr, flush=True)
         return 2 if auth.get("status") == "AUTH_UNKNOWN" else 1
 
     budget_gate(cfg)
-    lock = acquire_lock()
-    try:
-        sess = Session(cfg)
-        sess.preflight()
-        start_balance = cu_balance()
-        info(f"balance before: {start_balance if start_balance is not None else 'n/a (free tier?)'}")
-
-        try:
-            sess.provision()
-            if start_balance is not None:
-                write_state("balance_at_start", start_balance)
-            write_state("started_at", int(time.time()))
-            sess.bootstrap()
-            tunnel_up(cfg, sess.poly_port)
-        except BaseException:
-            if sess.provisioned_here:
-                warn("the session is still RUNNING and billing")
-                warn("inspect with `colabctl logs`, then `colabctl down`")
-                if cfg_bool(cfg, "CLEANUP_ON_FAILURE"):
-                    warn("CLEANUP_ON_FAILURE is set; tearing down")
-                    try:
-                        colab(["stop", "-s", sess.name], check=False, timeout=300)
-                    except Exception:
-                        pass
-            raise
-
-        if not watch_pid():
-            start_supervisor()
-        render_clients(cfg, sess.profile, sess.tunnel_port, quiet=True)
-        info(f"ready: http://127.0.0.1:{sess.tunnel_port}/v1")
-        return 0
-    finally:
-        release_lock(lock)
+    opid = enqueue_lifecycle_request(
+        "start", {"yes": bool(getattr(args, "yes", False))}, source="cli")
+    json_events = bool(getattr(args, "json_events", False))
+    result = wait_for_operation_client(
+        opid, json_events=json_events, interrupt_mode="start")
+    if result is None:
+        print(f"[colabctl] ERROR: timed out waiting for operation {opid}",
+              file=sys.stderr, flush=True)
+        return 1
+    return render_operation_result(args, opid, result, start=True,
+                                   json_events=json_events)
 
 
 def acquire_lock():
@@ -909,14 +2630,56 @@ def watch_pid() -> "int | None":
     return pid if pid_alive(pid, "colabctl") else None
 
 
-def start_supervisor() -> None:
+def start_supervisor(track_pid: bool = True) -> int:
     log = state_path("watch.log")
-    with log.open("ab") as handle:
+    fd = os.open(str(log), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    os.chmod(log, 0o600)
+    with os.fdopen(fd, "ab") as handle:
         proc = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "watch"],
                                 stdout=handle, stderr=handle, stdin=subprocess.DEVNULL,
-                                start_new_session=True)
-    write_state("watch.pid", proc.pid)
-    info(f"supervisor started (pid {proc.pid})")
+                                start_new_session=True, close_fds=True)
+    if track_pid:
+        write_state("watch.pid", proc.pid)
+        info(f"supervisor started (pid {proc.pid})")
+    return proc.pid
+
+
+def write_supervisor_state(cfg: dict, started_at: int, last_activity_at: int,
+                           requests=None, phase: str = "supervising",
+                           pid: "int | None" = None) -> dict:
+    """Persist supervisor heartbeat + authoritative deadlines (mode 0600)."""
+    idle_min = cfg_int(cfg, "IDLE_MIN")
+    max_session = cfg_int(cfg, "MAX_SESSION_MIN")
+    now = time.time()
+    payload = {
+        "schema_version": SCHEMA_VERSION,
+        "pid": int(pid if pid is not None else os.getpid()),
+        "phase": phase,
+        "heartbeat_at": now,
+        "started_at": int(started_at),
+        "last_activity_at": int(last_activity_at),
+        "idle_deadline": int(last_activity_at) + int(idle_min) * 60,
+        "wall_deadline": (int(started_at) + int(max_session) * 60) if int(max_session) > 0 else None,
+        "idle_min": int(idle_min),
+        "max_session_min": int(max_session),
+        "requests": requests,
+        "estimate_source": "supervisor",
+    }
+    atomic_write_json(STATE / SUPERVISOR_HEARTBEAT_FILE, payload)
+    return payload
+
+
+def wait_supervisor_activation(pid: "int | None", timeout: float = 15.0,
+                               token=None) -> bool:
+    """Wait for activation: live pid AND initial state write with deadlines."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if token is not None:
+            token.check()
+        if pid and pid_alive(pid, "colabctl") and supervisor_is_active():
+            return True
+        time.sleep(0.2)
+    return False
 
 
 def paused() -> bool:
@@ -935,6 +2698,38 @@ def paused() -> bool:
         return False
 
 
+def supervisor_request_stop(source: str = "watch") -> int:
+    """Supervisor auto-stop is a thin client of the detached lifecycle worker."""
+    old_term = None
+    installed = False
+    if threading.current_thread() is threading.main_thread():
+        try:
+            old_term = signal.getsignal(signal.SIGTERM)
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            installed = True
+        except (ValueError, OSError):
+            pass
+    try:
+        opid = enqueue_lifecycle_request("stop", {"all": False}, source=source)
+        result = wait_for_operation_client(opid, interrupt_mode="stop")
+        if result is None:
+            return 1
+        return int(result.get("exit_code", 1))
+    except SystemExit as exc:
+        try:
+            return int(exc.code or 1)
+        except (TypeError, ValueError):
+            return 1
+    except Exception:
+        return 1
+    finally:
+        if installed and old_term is not None:
+            try:
+                signal.signal(signal.SIGTERM, old_term)
+            except (ValueError, OSError):
+                pass
+
+
 def cmd_watch(args) -> int:
     if args.action == "pause":
         minutes = args.minutes or 180
@@ -950,6 +2745,10 @@ def cmd_watch(args) -> int:
             return 0
         os.kill(pid, signal.SIGTERM)
         clear_state("watch.pid")
+        try:
+            (STATE / SUPERVISOR_HEARTBEAT_FILE).unlink(missing_ok=True)
+        except OSError:
+            pass
         info(f"supervisor stopped (pid {pid})")
         return 0
 
@@ -967,6 +2766,9 @@ def cmd_watch(args) -> int:
 
     last_count = None
     last_change = time.time()
+    started = session_started_at() or int(last_change)
+    write_supervisor_state(cfg, started, int(last_change), requests=None,
+                           phase="activating", pid=os.getpid())
     unreachable_since = None
     info(f"supervisor: idle>{idle_min}m, unreachable>{unreachable_stop}m, poll {poll}s")
 
@@ -981,15 +2783,18 @@ def cmd_watch(args) -> int:
             spent, _soft, hard = budget_total(cfg)
             if spent >= hard:
                 info(f"hard budget reached: {spent} of {hard} CU; stopping the session")
-                return cmd_down(argparse.Namespace(all=False))
+                return supervisor_request_stop("watch_budget")
             started = session_started_at()
             if started and max_session > 0 and (now - started) / 60.0 >= max_session:
                 info(f"session reached its {max_session}m wall cap; stopping")
-                return cmd_down(argparse.Namespace(all=False))
+                return supervisor_request_stop("watch_wall")
 
             snap = http_json(f"http://127.0.0.1:{tunnel_port}/metrics", timeout=30)
 
             if snap is None:
+                write_supervisor_state(
+                    cfg, session_started_at() or started, int(last_change),
+                    requests=last_count, phase="degraded", pid=os.getpid())
                 # A missing /metrics never means "stop": the tunnel may be down
                 # because the user opened a shell. Only a long silence is fatal.
                 if tunnel_retry_at <= now:
@@ -999,7 +2804,7 @@ def cmd_watch(args) -> int:
                     unreachable_since = now
                 elif not paused() and (now - unreachable_since) / 60.0 >= unreachable_stop:
                     info(f"engine unreachable for {unreachable_stop}m; stopping")
-                    return cmd_down(argparse.Namespace())
+                    return supervisor_request_stop("watch_unreachable")
                 time.sleep(poll)
                 continue
 
@@ -1032,10 +2837,17 @@ def cmd_watch(args) -> int:
                 # `watch pause` suppresses restart-noise only. It must NOT extend
                 # the idle timeout: a paused sweep that dies still bills.
                 info(f"idle {(now - last_change) / 60.0:.0f}m with no new requests; stopping")
-                return cmd_down(argparse.Namespace())
+                return supervisor_request_stop("watch_idle")
+            write_supervisor_state(
+                cfg, session_started_at() or started, int(last_change),
+                requests=count, phase="supervising", pid=os.getpid())
             time.sleep(poll)
     finally:
         clear_state("watch.pid")
+        try:
+            (STATE / SUPERVISOR_HEARTBEAT_FILE).unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 # ───────────────────────────────────────────────────────────────────────────
@@ -1087,13 +2899,25 @@ def gather_telemetry(session: str, started: int) -> dict:
     return out
 
 
-def _cmd_down(args) -> tuple:
-    cfg = load_cfg()
-    lock = acquire_lock()
+def _cmd_down(args, lock_held: bool = False, cfg: "dict | None" = None,
+              emit=None) -> tuple:
+    cfg = cfg or load_cfg()
+    lock = None if lock_held else acquire_lock()
     had_state = bool(session_started_at())
     stop_requested = False
     stop_errors: list = []
+
+    def _emit(phase: str, message: str, data: "dict | None" = None) -> None:
+        if emit is None:
+            return
+        try:
+            emit(phase, message, data=data or {})
+        except Exception:
+            pass
+
     try:
+        _emit("stopping", "stop requested; closing tunnel and preparing teardown",
+              {"all": bool(getattr(args, "all", False))})
         pid = watch_pid()
         if pid and pid != os.getpid():
             try:
@@ -1109,15 +2933,27 @@ def _cmd_down(args) -> tuple:
         if getattr(args, "all", False):
             listing = sessions_snapshot()
             names = listing["names"]
+            pre_assignments = active_assignments()
             if not listing["ok"]:
                 warn(listing["error"] or "could not list sessions before stop")
-            if (not listing["ok"]) or names:
+            # Assignment lag can leave Active assignments > 0 after sessions
+            # list is empty; `down --all` deliberately forces stop --all when
+            # assignments are nonzero/unknown instead of trusting an empty list.
+            force_all = (not listing["ok"]) or bool(names) or pre_assignments != 0
+            if force_all:
                 if names:
                     info(f"stop requested: stopping ALL sessions: {', '.join(names)}")
+                elif pre_assignments not in (0, None):
+                    info(f"stop requested: stopping ALL sessions "
+                         f"({pre_assignments} active assignment(s))")
                 else:
-                    info("stop requested: stopping ALL sessions (listing unavailable)")
+                    info("stop requested: stopping ALL sessions (listing/assignments unavailable)")
                 proc = colab(["stop", "--all"], check=False, timeout=600)
                 stop_requested = True
+                if proc.returncode == 124:
+                    _emit("uncertain",
+                          "colab stop --all timed out; outcome uncertain, verifying assignments",
+                          {"uncertain": True, "action": "stop", "stop_requested": True})
                 if proc.returncode != 0:
                     detail = ((proc.stderr or proc.stdout or "").strip().splitlines() or [""])[-1]
                     stop_errors.append(
@@ -1135,6 +2971,10 @@ def _cmd_down(args) -> tuple:
             if target_present or not listing["ok"]:
                 proc = colab(["stop", "-s", session], check=False, timeout=300)
                 stop_requested = True
+                if proc.returncode == 124:
+                    _emit("uncertain",
+                          "colab stop timed out; outcome uncertain, verifying assignments",
+                          {"uncertain": True, "action": "stop", "stop_requested": True})
                 if proc.returncode != 0:
                     detail = ((proc.stderr or proc.stdout or "").strip().splitlines() or [""])[-1]
                     stop_errors.append(
@@ -1142,14 +2982,21 @@ def _cmd_down(args) -> tuple:
                         + (f": {detail[:200]}" if detail else "")
                     )
                 info(f"stop requested for session '{session}'; verifying teardown")
+                _emit("teardown_requested",
+                      f"stop requested for session '{session}'; verifying teardown",
+                      {"stop_requested": True, "session": session})
             else:
                 info("no live session to stop")
+                _emit("teardown_requested", "no live session to stop; verifying anyway",
+                      {"stop_requested": False, "session": session})
             others = [name for name in listing["names"] if name != session]
             if others:
                 warn(f"OTHER sessions are still running: {', '.join(others)}")
                 warn("they keep billing; use `colabctl down --all` to stop them")
 
         time.sleep(5)
+        _emit("teardown_verifying", "checking active assignments and sessions",
+              {"stop_requested": bool(stop_requested)})
         assignment_count = active_assignments()
         final_listing = sessions_snapshot()
         remaining_sessions = list(final_listing["names"])
@@ -1227,22 +3074,409 @@ def _cmd_down(args) -> tuple:
             "remaining_sessions": remaining_sessions,
             "verified": bool(verified),
             "error": error,
+            "schema_version": DOWN_SCHEMA_VERSION,
+            "command": "down",
+            "operation_id": getattr(args, "operation_id", None),
+            "code": "OK" if verified else "TEARDOWN_UNVERIFIED",
+            "message": ("STOP CONFIRMED: 0 active assignments, no sessions listed"
+                        if verified else
+                        f"TEARDOWN_UNVERIFIED: {error or 'teardown could not be verified'}"),
+            "error_info": None if verified else error_info(
+                "TEARDOWN_UNVERIFIED", error or ""),
         }
+        _emit("teardown_verified" if verified else "teardown_unverified",
+              payload["message"], payload)
         return payload, 0 if verified else 1
     finally:
         release_lock(lock)
 
 
 def cmd_down(args) -> int:
-    if getattr(args, "json", False):
-        real_stdout = sys.stdout
-        with contextlib.redirect_stdout(sys.stderr):
-            payload, code = _cmd_down(args)
-        real_stdout.write(json.dumps(payload, indent=1) + "\n")
-        real_stdout.flush()
-        return code
-    _, code = _cmd_down(args)
-    return code
+    # Thin client: ensure worker, enqueue Stop, tail the journal, exit with
+    # the operation's exit code (P2.8 / H1).  SIGINT lets teardown finish.
+    json_mode = bool(getattr(args, "json", False))
+    opid = enqueue_lifecycle_request(
+        "stop", {"all": bool(getattr(args, "all", False))}, source="cli")
+    result = wait_for_operation_client(
+        opid, event_stream=(sys.stderr if json_mode else sys.stdout),
+        interrupt_mode="stop")
+    return render_operation_result(args, opid, result, down=True)
+
+
+def record_uncertain_operation(operation_id: str, kind: str, detail: str = "",
+                               journal: "EventJournal | None" = None) -> dict:
+    """Durably record an uncertain in-flight remote outcome for reconciliation."""
+    journal = journal or EventJournal()
+    rec = journal.append(
+        operation_id, phase="uncertain",
+        message=f"remote {kind} outcome uncertain; reconciliation required",
+        error_code="UNCERTAIN_REMOTE", detail=detail,
+        data={"uncertain": True, "action": kind})
+    write_status_state("DEGRADED", operation_id, "UNCERTAIN_REMOTE",
+                       error_code="UNCERTAIN_REMOTE")
+    return rec
+
+
+def _handle_start_failure(cfg: dict, sess: Session, ctx: OperationContext,
+                          exc: ColabctlError, remote_active: bool,
+                          uncertain: bool = False) -> dict:
+    code = getattr(exc, "error_code", "INTERNAL")
+    detail = getattr(exc, "detail", str(exc))
+    exit_code = int(getattr(exc, "exit_code", 1) or 1)
+    data = {
+        "provisioned": bool(remote_active),
+        "billing_may_be_active": bool(remote_active),
+        "uncertain": bool(uncertain),
+    }
+    message = detail
+    if uncertain:
+        ctx.emit("uncertain",
+                 f"remote Colab outcome uncertain ({detail}); reconciling before finishing",
+                 data={"uncertain": True})
+    if remote_active or uncertain:
+        if uncertain or cfg_bool(cfg, "CLEANUP_ON_FAILURE"):
+            ctx.emit("stopping",
+                     "running verified teardown to reconcile the failure")
+            payload, _ = _cmd_down(
+                argparse.Namespace(all=False, operation_id=ctx.operation_id),
+                lock_held=True, cfg=cfg, emit=ctx.emit)
+            data["teardown"] = payload
+            data["verified"] = bool(payload.get("verified"))
+            data["teardown_verified"] = bool(payload.get("verified"))
+            if payload.get("verified"):
+                if uncertain:
+                    data["reconciled"] = True
+                    ctx.emit("reconciled",
+                             "verified teardown reconciled the uncertain remote operation",
+                             data={"reconciled": True, "verified": True})
+                message = detail + "; verified teardown completed"
+            else:
+                code = "TEARDOWN_UNVERIFIED"
+                message = detail + "; TEARDOWN_UNVERIFIED; billing may still be active"
+        else:
+            ctx.emit("warning",
+                     "the session is still RUNNING and billing; inspect with `colabctl logs`, then `colabctl down`",
+                     data={"billing_may_be_active": True})
+            message = (detail + "; the session is still RUNNING and billing -- "
+                       "run `colabctl down` once you have the log")
+            data["billing_may_be_active"] = True
+    return {
+        "exit_code": exit_code,
+        "phase": "failed",
+        "message": message,
+        "error_code": code,
+        "detail": detail,
+        "data": data,
+    }
+
+
+def execute_start_operation(cfg: dict, request: dict,
+                            ctx: OperationContext) -> dict:
+    """Worker-side Start execution with safe checkpoints and verified cleanup."""
+    ctx.emit("preflight", "checking auth, budget and local prerequisites")
+    auth = auth_probe()
+    if auth.get("status") != "authenticated":
+        raw_code = auth.get("code", "AUTH_UNKNOWN")
+        code = "MISSING_CLI" if raw_code == "NO_CLI" else (
+            raw_code if raw_code in ERROR_CATALOG else
+            ("AUTH_UNKNOWN" if auth.get("status") == "AUTH_UNKNOWN" else "NO_AUTH"))
+        fail(code, auth.get("message", "sign-in is not verified"))
+    budget_gate(cfg)
+    remote_active = False
+    provision_attempted = False
+    uncertain = False
+    sess = None
+    try:
+        sess = Session(cfg, cancel=ctx.token)
+        ctx.token.check()
+        sess.preflight()
+        ctx.emit("preflight", "local preflight passed")
+        start_balance = cu_balance()
+        ctx.emit("balance", f"balance before: {start_balance if start_balance is not None else 'n/a (free tier?)'}")
+        ctx.token.check()
+        watchdog_pid = spawn_startup_watchdog(ctx.operation_id, os.getpid())
+        ctx.emit("watchdog",
+                 f"startup watchdog started (pid {watchdog_pid})",
+                 data={"watchdog": True})
+        provision_attempted = True
+        ctx.emit("provisioning", f"provisioning session '{sess.name}'")
+        sess.provision()
+        remote_active = bool(sess.provisioned_here or sess.reused_existing)
+        ctx.emit("provisioned", "session provisioned", data={"provisioned": remote_active})
+        if start_balance is not None:
+            write_state("balance_at_start", start_balance)
+        write_state("started_at", int(time.time()))
+        ctx.token.check()
+        ctx.emit("bootstrapping",
+                 "starting remote bring-up (downloads the model; this is the long part)")
+        sess.bootstrap()
+        ctx.token.check()
+        ctx.emit("tunnel", "opening and verifying the ssh tunnel")
+        tunnel_up(cfg, sess.poly_port)
+        ctx.token.check()
+        supervisor_pid = watch_pid()
+        if not supervisor_pid:
+            supervisor_pid = start_supervisor()
+        else:
+            info(f"supervisor already running (pid {supervisor_pid})")
+        ctx.emit("supervisor",
+                 f"waiting for supervisor activation (pid {supervisor_pid})",
+                 data={"supervisor_pid": supervisor_pid})
+        if not wait_supervisor_activation(supervisor_pid, timeout=15.0,
+                                          token=ctx.token):
+            fail("SUPERVISOR_ACTIVATION",
+                 "supervisor did not activate (needs live pid + initial state write with deadlines)")
+        render_clients(cfg, sess.profile, sess.tunnel_port, quiet=True)
+        url = f"http://127.0.0.1:{sess.tunnel_port}/v1"
+        info(f"ready: {url}")
+        return {
+            "exit_code": 0,
+            "phase": "completed",
+            "message": f"ready: {url}",
+            "data": {
+                "url": url,
+                "tunnel_port": sess.tunnel_port,
+                "profile": sess.profile,
+                "supervisor_pid": supervisor_pid,
+                "verified": True,
+                "stop_requested": False,
+                "assignment_count": None,
+                "remaining_sessions": [],
+            },
+        }
+    except OperationCancelled as exc:
+        ctx.emit("cancelling",
+                 f"Start cancelled at a safe checkpoint ({exc.reason}); checking teardown")
+        data = {"cancelled": True, "reason": exc.reason,
+                "provisioned": bool(remote_active)}
+        if remote_active:
+            payload, _ = _cmd_down(
+                argparse.Namespace(all=False, operation_id=ctx.operation_id),
+                lock_held=True, cfg=cfg, emit=ctx.emit)
+            data["teardown"] = payload
+            data["verified"] = bool(payload.get("verified"))
+            data["teardown_verified"] = bool(payload.get("verified"))
+            data["stop_requested"] = bool(payload.get("stop_requested"))
+            data["assignment_count"] = payload.get("assignment_count")
+            data["remaining_sessions"] = payload.get("remaining_sessions")
+            if not payload.get("verified"):
+                message = "Start cancelled; TEARDOWN_UNVERIFIED (billing may still be active)"
+            else:
+                message = "Start cancelled; verified teardown completed"
+        else:
+            data["verified"] = True
+            data["teardown_verified"] = None
+            message = "Start cancelled before provisioning; no GPU was started"
+        return {"exit_code": 130, "phase": "cancelled", "message": message,
+                "error_code": "OPERATION_CANCELLED", "detail": exc.reason,
+                "data": data}
+    except ColabctlError as exc:
+        if provision_attempted and exc.error_code in ("OPERATION_TIMEOUT", "UNCERTAIN_REMOTE") \
+                and not remote_active:
+            uncertain = True
+        return _handle_start_failure(cfg, sess, ctx, exc, remote_active,
+                                     uncertain=uncertain)
+    except BaseException as exc:
+        common = ColabctlError("INTERNAL", f"unexpected error ({type(exc).__name__})")
+        if provision_attempted and not remote_active:
+            uncertain = True
+        return _handle_start_failure(cfg, sess, ctx, common, remote_active,
+                                     uncertain=uncertain)
+
+
+def execute_stop_operation(cfg: dict, request: dict,
+                           ctx: OperationContext) -> dict:
+    """Worker-side Stop execution using the shared verified teardown core."""
+    args_all = bool((request.get("args") or {}).get("all", False))
+    ctx.emit("stopping", "stop operation executing; verified teardown is authoritative",
+             data={"action": "stop"})
+    payload, code = _cmd_down(
+        argparse.Namespace(all=args_all, operation_id=ctx.operation_id),
+        lock_held=True, cfg=cfg, emit=ctx.emit)
+    verified = bool(payload.get("verified"))
+    message = payload.get("message") or (
+        "STOP CONFIRMED: 0 active assignments, no sessions listed"
+        if verified else "TEARDOWN_UNVERIFIED")
+    return {
+        "exit_code": int(code),
+        "phase": "completed" if int(code) == 0 and verified else "failed",
+        "message": message,
+        "error_code": None if verified else "TEARDOWN_UNVERIFIED",
+        "detail": payload.get("error") or message,
+        "data": dict(payload),
+    }
+
+
+def _print_error_dict(err: "dict | None", stream=None) -> None:
+    if not isinstance(err, dict):
+        return
+    stream = stream or sys.stderr
+    code = err.get("code", "INTERNAL")
+    print(f"[colabctl] ERROR [{code}]: {err.get('what_happened', '')}", file=stream, flush=True)
+    print(f"What happened: {err.get('what_happened', '')}", file=stream, flush=True)
+    print(f"What it means: {err.get('what_it_means', '')}", file=stream, flush=True)
+    print(f"What to do: {err.get('what_to_do', '')}", file=stream, flush=True)
+
+
+def wait_for_operation_client(operation_id: str, *, after_seq: int = 0,
+                              json_events: bool = False,
+                              event_stream=None,
+                              interrupt_mode: str = "none",
+                              timeout: "float | None" = None) -> "dict | None":
+    """Tail the journal for one operation until its terminal event.
+
+    Thin clients never hold the lifecycle lock.  On Start SIGINT, enqueue a
+    cancel and report exit 130 + operation ID; on Stop SIGINT, let verified
+    teardown finish.
+    """
+    journal = EventJournal()
+    deadline = time.time() + (CLIENT_WAIT_TIMEOUT if timeout is None else float(timeout))
+    last_seq = int(after_seq)
+    interrupted = False
+    cancel_sent = False
+
+    def handle_sigint(_signum, _frame):
+        nonlocal interrupted, cancel_sent
+        if interrupt_mode == "start":
+            interrupted = True
+            if not cancel_sent:
+                cancel_sent = True
+                try:
+                    enqueue_cancel(operation_id, "sigint")
+                except Exception:
+                    pass
+                print(
+                    f"[colabctl] interrupted: cancel requested for {operation_id}; "
+                    "exit 130. The detached worker continues safe cancellation and verified teardown.",
+                    file=sys.stderr, flush=True)
+        elif interrupt_mode == "stop":
+            if not cancel_sent:
+                cancel_sent = True
+                print("[colabctl] interrupt ignored: verified teardown is in progress; "
+                      "letting it finish.", file=sys.stderr, flush=True)
+        else:
+            interrupted = True
+
+    old_handler = None
+    install_handler = (threading.current_thread() is threading.main_thread() and
+                       interrupt_mode in ("start", "stop"))
+    if install_handler:
+        try:
+            old_handler = signal.getsignal(signal.SIGINT)
+            signal.signal(signal.SIGINT, handle_sigint)
+        except (ValueError, OSError):
+            old_handler = None
+            install_handler = False
+    try:
+        while time.time() < deadline:
+            for ev in journal.read_events(operation_id=operation_id,
+                                          after_seq=last_seq):
+                last_seq = max(last_seq, int(ev.get("seq", 0)))
+                if json_events:
+                    sys.stdout.write(json.dumps(ev, sort_keys=True) + "\n")
+                    sys.stdout.flush()
+                elif event_stream is not None and not ev.get("terminal"):
+                    msg = ev.get("message")
+                    if msg:
+                        print(f"[colabctl] {msg}", file=event_stream, flush=True)
+                if ev.get("terminal"):
+                    if interrupted and interrupt_mode == "start":
+                        return {
+                            "exit_code": 130, "phase": "cancelled",
+                            "message": "interrupted; cancel requested",
+                            "client_interrupted": True,
+                            "operation_id": operation_id,
+                        }
+                    return ev
+            if interrupted and interrupt_mode == "start":
+                return {
+                    "exit_code": 130, "phase": "cancelled",
+                    "message": "interrupted; cancel requested",
+                    "client_interrupted": True,
+                    "operation_id": operation_id,
+                }
+            time.sleep(CLIENT_POLL_INTERVAL)
+        return None
+    finally:
+        if install_handler and old_handler is not None:
+            try:
+                signal.signal(signal.SIGINT, old_handler)
+            except (ValueError, OSError):
+                pass
+
+
+def render_operation_result(args, operation_id: str, result: "dict | None", *,
+                            start: bool = False, down: bool = False,
+                            json_events: bool = False) -> int:
+    if result is None:
+        print(f"[colabctl] ERROR: timed out waiting for operation {operation_id}",
+              file=sys.stderr, flush=True)
+        return 1
+    if result.get("client_interrupted"):
+        if json_events:
+            payload = {
+                "schema_version": EVENT_SCHEMA_VERSION,
+                "operation_id": operation_id,
+                "phase": "cancelled",
+                "terminal": True,
+                "exit_code": 130,
+                "message": result.get("message") or "interrupted; cancel requested",
+                "client_interrupted": True,
+            }
+            sys.stdout.write(json.dumps(payload, sort_keys=True) + "\n")
+            sys.stdout.flush()
+        return 130
+    exit_code = int(result.get("exit_code", 1))
+    if start:
+        if json_events:
+            return exit_code
+        message = result.get("message") or ""
+        if exit_code == 0:
+            print(f"[colabctl] {message}", flush=True)
+        else:
+            _print_error_dict(result.get("error"), sys.stderr)
+            if message and not result.get("error"):
+                print(f"[colabctl] ERROR: {message}", file=sys.stderr, flush=True)
+        return exit_code
+    if down:
+        data = result.get("data") if isinstance(result.get("data"), dict) else {}
+        if not data:
+            # reconstruct minimal payload from terminal event
+            data = {
+                "schema_version": DOWN_SCHEMA_VERSION,
+                "command": "down",
+                "operation_id": operation_id,
+                "stop_requested": bool((result.get("data") or {}).get("stop_requested", False))
+                if isinstance(result.get("data"), dict) else False,
+                "assignment_count": None,
+                "remaining_sessions": [],
+                "verified": bool(exit_code == 0),
+                "error": result.get("message") if exit_code else None,
+                "code": "OK" if exit_code == 0 else "TEARDOWN_UNVERIFIED",
+                "message": result.get("message"),
+                "error_info": result.get("error"),
+            }
+        # Ensure the operation id is present even for older records.
+        data.setdefault("operation_id", operation_id)
+        if getattr(args, "json", False):
+            msg = data.get("message") or result.get("message")
+            if msg:
+                print(f"[colabctl] {msg}", file=sys.stderr, flush=True)
+            sys.stdout.write(json.dumps(data, indent=1, sort_keys=True) + "\n")
+            sys.stdout.flush()
+        else:
+            if exit_code == 0:
+                print(f"[colabctl] {data.get('message') or result.get('message')}",
+                      flush=True)
+            else:
+                err = data.get("error_info") or result.get("error")
+                if isinstance(err, dict):
+                    _print_error_dict(err, sys.stderr)
+                else:
+                    print(f"[colabctl] ERROR: {data.get('message') or result.get('message')}",
+                          file=sys.stderr, flush=True)
+        return exit_code
+    return exit_code
 
 
 def record_session(cfg: dict, profile: dict) -> None:
@@ -1340,7 +3574,10 @@ def ledger_cu() -> float:
     return round(sum(r.get("cu_used") or 0 for r in read_ledger()), 2)
 
 
-def current_cu(cfg: dict) -> float:
+_UNSET = object()
+
+
+def current_cu(cfg: dict, live_balance=_UNSET) -> float:
     """Accrued units for the session in progress.
 
     Uses the live balance delta when it is available: a global median rate
@@ -1353,7 +3590,7 @@ def current_cu(cfg: dict) -> float:
         return 0.0
 
     start_bal = read_state("balance_at_start")
-    live_bal = cu_balance()
+    live_bal = cu_balance() if live_balance is _UNSET else live_balance
     if start_bal is not None and live_bal is not None:
         try:
             return round(max(float(start_bal) - float(live_bal), 0.0), 2)
@@ -1380,8 +3617,9 @@ def budget_gate(cfg: dict) -> None:
     """Refuse to start a session that would blow the hard budget."""
     spent, soft, hard = budget_total(cfg)
     if spent >= hard:
-        die(f"hard budget reached: {spent} of {hard} CU already spent. "
-            f"See `colabctl cost`; raise CU_BUDGET_HARD deliberately to override.")
+        fail("BUDGET_REACHED",
+             f"hard budget reached: {spent} of {hard} CU already spent. "
+             f"See `colabctl cost`; raise CU_BUDGET_HARD deliberately to override.")
     if spent >= soft:
         warn(f"spent {spent} CU, past the soft budget of {soft} (hard stop {hard})")
 
@@ -1423,11 +3661,90 @@ def cmd_cost(args) -> int:
     if args.json:
         payload = {"records": rows}
         started = session_started_at()
+        live_balance = None
+        accrued = 0.0
         if started:
-            payload["current"] = {"started_at": started,
-                                  "hours": round((time.time() - started) / 3600.0, 3),
-                                  "balance": cu_balance()}
-        print(json.dumps(payload, indent=1))
+            live_balance = cu_balance()
+            hours = round((time.time() - started) / 3600.0, 3)
+            accrued = current_cu(cfg, live_balance=live_balance)
+            payload["current"] = {
+                "started_at": started,
+                "hours": hours,
+                "balance": live_balance,
+                "accrued_cu": accrued,
+                "estimated_cu": accrued,
+                "estimate_source": (
+                    "balance_delta"
+                    if read_state("balance_at_start") is not None and live_balance is not None
+                    else ("rate_estimate" if started else "none")
+                ),
+            }
+        soft = cfg_int(cfg, "CU_BUDGET_SOFT")
+        hard = cfg_int(cfg, "CU_BUDGET_HARD")
+        ledger_value = ledger_cu()
+        spent = round(ledger_value + accrued, 2)
+        plan, _gpu = effective_plan(cfg)
+        free = plan == "free"
+        budget_state = "over_hard" if spent >= hard else (
+            "past_soft" if spent >= soft else "ok")
+        if free:
+            effective_caps = {
+                "soft": None, "hard": None, "metering": "none",
+                "source": "free_no_metering",
+            }
+            next_action = {
+                "code": "none",
+                "text": "Free plan: no CU metering; stop when done and verify teardown.",
+            }
+        else:
+            effective_caps = {
+                "soft": soft, "hard": hard, "metering": "compute_units",
+                "source": "local_cumulative_stop_threshold",
+                "note": "Local cumulative stop threshold, not a guaranteed account cap; polling/settlement delay can overshoot.",
+            }
+            if spent >= hard:
+                next_action = {
+                    "code": "hard_limit_reached",
+                    "text": "Hard local threshold reached; new starts are blocked. Inspect cost and raise CU_BUDGET_HARD deliberately or use Free.",
+                }
+            elif started:
+                next_action = {
+                    "code": "monitor",
+                    "text": "Session active; stop with `colabctl stop` and verify teardown when finished.",
+                }
+            elif spent >= soft:
+                next_action = {
+                    "code": "soft_limit_reached",
+                    "text": "Past the soft budget; finish soon or stop the session.",
+                }
+            else:
+                next_action = {"code": "none", "text": "Within budget."}
+        payload.update({
+            "schema_version": COST_SCHEMA_VERSION,
+            "command": "cost",
+            "budget": {
+                "soft": soft,
+                "hard": hard,
+                "spent": spent,
+                "ledger_cu": ledger_value,
+                "current_session_cu": accrued,
+                "remaining_soft": round(max(soft - spent, 0.0), 2),
+                "remaining_hard": round(max(hard - spent, 0.0), 2),
+                "state": budget_state,
+                "metering": "none" if free else "compute_units",
+                "metering_text": "no CU metering" if free else "compute units metered by Colab",
+                "note": "Hard values are local cumulative stop thresholds with possible polling/settlement overshoot, not guaranteed account caps.",
+            },
+            "accrued_cu": accrued,
+            "estimated_cu": accrued,
+            "soft_total": soft,
+            "hard_total": hard,
+            "effective_caps": effective_caps,
+            "next_action": next_action,
+            "plan": {"key": plan, "free": free,
+                     "metering": "none" if free else "compute_units"},
+        })
+        print(json.dumps(payload, indent=1, sort_keys=True))
         return 0
 
     if args.session:
@@ -1527,7 +3844,313 @@ def config_url(cfg: dict) -> str:
     return f"http://127.0.0.1:{cfg_int(cfg, 'TUNNEL_PORT')}"
 
 
+def _status_probe_live(cfg: dict) -> dict:
+    """Collect live status pieces once; no state mutation except reads."""
+    session = cfg_str(cfg, "COLAB_SESSION")
+    live = bool(session_exists(session))
+    tpid = tunnel_pid(cfg)
+    snap = http_json(f"{config_url(cfg)}/metrics")
+    engine = None
+    if snap is not None:
+        e = snap.get("engine", {}) or {}
+        hw = snap.get("hardware", {}) or {}
+        st = snap.get("live", {}) or {}
+        totals = snap.get("totals", {}) or {}
+        vram = (hw.get("gpu_mem_used") or 0) // (1024 * 1024)
+        total = (hw.get("gpu_mem_total") or 0) // (1024 * 1024)
+        engine = {
+            "reachable": True,
+            "state": st.get("state"),
+            "context": e.get("max_context"),
+            "requests": totals.get("requests"),
+            "vram_used_mib": vram,
+            "vram_total_mib": total,
+            "experts_resident": e.get("expert_slots"),
+            "experts_total": e.get("experts"),
+            "gpu_temp_c": hw.get("gpu_temp"),
+            "gpu_power_w": hw.get("gpu_power"),
+        }
+    balance = cu_balance()
+    assignments = active_assignments() if balance is not None else None
+    return {
+        "session": {"name": session, "live": live},
+        "tunnel": {"up": bool(tpid), "pid": tpid},
+        "engine": engine,
+        "balance": balance,
+        "assignments": assignments,
+    }
+
+
+def _read_profile_state() -> "dict | None":
+    raw = read_state("profile")
+    if not raw:
+        return None
+    try:
+        value = json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def build_status_document(cfg: dict, probes: dict, poll_meta: "dict | None" = None) -> dict:
+    status_state = read_status_state()
+    session = probes.get("session", {})
+    live = bool(session.get("live"))
+    engine = probes.get("engine")
+    supervisor = read_supervisor_state()
+    sup_active = supervisor_is_active()
+    tpid = probes.get("tunnel", {}).get("pid")
+    started = session_started_at()
+    marker = read_json_file(STATE / "teardown_unverified")
+    if not isinstance(marker, dict):
+        marker = None
+
+    reason = status_state.get("reason")
+    operation_id = status_state.get("operation_id")
+    error_code = None
+    state = None
+    persisted = status_state.get("state")
+    if marker:
+        state = "ERROR"
+        reason = "TEARDOWN_UNVERIFIED"
+        error_code = "TEARDOWN_UNVERIFIED"
+    elif persisted in ("STARTING", "STOPPING"):
+        state = persisted
+    elif persisted == "ERROR":
+        state = "ERROR"
+        error_code = status_state.get("error_code") or classify_error_message(str(reason or ""))
+        if error_code == "INTERNAL" and not status_state.get("error_code"):
+            error_code = None
+    elif live:
+        if engine is None or not sup_active:
+            state = "DEGRADED"
+            parts = []
+            if engine is None:
+                parts.append("ENGINE_UNREACHABLE")
+            if not sup_active:
+                parts.append("SUPERVISOR_INACTIVE")
+            reason = ",".join(parts)
+        else:
+            state = "READY"
+            reason = status_state.get("reason") or "SUPERVISED"
+    elif started is not None:
+        state = "ERROR"
+        reason = "STALE_SESSION"
+        error_code = "STALE_SESSION"
+    else:
+        state = "STOPPED"
+        reason = status_state.get("reason") if persisted == "STOPPED" else None
+        if persisted != "STOPPED":
+            operation_id = None
+
+    deadlines = deadline_snapshot(cfg)
+    plan, gpu = effective_plan(cfg)
+    free = plan == "free"
+    unknown_fields = list(deadlines["unknown_fields"])
+    if probes.get("balance") is None:
+        unknown_fields.append("balance")
+    if probes.get("assignments") is None:
+        unknown_fields.append("assignments")
+    if not live:
+        unknown_fields.append("live_session")
+    errors = [error_info(error_code)] if error_code else []
+    doc = {
+        "schema_version": STATUS_SCHEMA_VERSION,
+        "command": "status",
+        "checked_at": int(time.time()),
+        "state": state,
+        "reason": reason,
+        "operation_id": operation_id,
+        "session": session,
+        "tunnel": probes.get("tunnel", {"up": False, "pid": None}),
+        "engine": engine,
+        "supervisor": {
+            "active": bool(sup_active),
+            "pid": watch_pid(),
+            "heartbeat_at": supervisor.get("heartbeat_at"),
+            "started_at": supervisor.get("started_at"),
+            "wall_deadline": supervisor.get("wall_deadline"),
+            "state_present": bool(supervisor),
+        },
+        "profile": _read_profile_state(),
+        "plan": {
+            "key": plan,
+            "gpu": gpu,
+            "free": free,
+            "metering": "none" if free else "compute_units",
+            "metering_text": "no CU metering" if free else "compute units metered by Colab",
+        },
+        "balance": probes.get("balance"),
+        "assignments": probes.get("assignments"),
+        "started_at": deadlines["started_at"],
+        "last_activity_at": deadlines["last_activity_at"],
+        "idle_deadline": deadlines["idle_deadline"],
+        "wall_deadline": deadlines["wall_deadline"],
+        "estimate_source": deadlines["estimate_source"],
+        "time_left": deadlines["time_left"],
+        "unknown_fields": sorted(set(unknown_fields)),
+        "deadline_semantics": {
+            "authoritative_source": "supervisor persisted state",
+            "missing_or_stale": "reported null/unknown, never inferred from IDLE_MIN alone",
+        },
+        "errors": errors,
+        "poll": poll_meta or {"coalesced": False, "source": "live"},
+    }
+    return doc
+
+
+def _status_cache_path() -> Path:
+    return STATE / "status_cache.json"
+
+
+def _status_lock_path() -> Path:
+    return STATE / "status_poll.lock"
+
+
+def _read_status_cache() -> "dict | None":
+    data = read_json_file(_status_cache_path())
+    return data if isinstance(data, dict) else None
+
+
+def _acquire_status_poll_lock():
+    ensure_state_dir()
+    path = _status_lock_path()
+    fd = os.open(str(path), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+    handle = os.fdopen(fd, "r+")
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return handle
+    except BlockingIOError:
+        handle.close()
+        return None
+
+
+def collect_status_document(cfg: dict, coalesce: bool = True) -> dict:
+    """Collect a versioned status document, coalescing overlapping polls.
+
+    A slow live probe holds a nonblocking file lock; a concurrent poll returns
+    the latest cached snapshot (or an honest unknown/coalesced doc) instead of
+    starting another slow Colab call.
+    """
+    if not coalesce:
+        probes = _status_probe_live(cfg)
+        return build_status_document(cfg, probes,
+                                     {"coalesced": False, "source": "live"})
+    lock = _acquire_status_poll_lock()
+    if lock is None:
+        cached = _read_status_cache()
+        if cached is not None:
+            cached = json.loads(json.dumps(cached))
+            cached["poll"] = {"coalesced": True, "source": "cache"}
+            return cached
+        # No cache yet: return honest offline/unknown state without a slow probe.
+        doc = build_status_document(
+            cfg,
+            {"session": {"name": cfg_str(cfg, "COLAB_SESSION"), "live": False},
+             "tunnel": {"up": bool(tunnel_pid(cfg)), "pid": tunnel_pid(cfg)},
+             "engine": None, "balance": None, "assignments": None},
+            {"coalesced": True, "source": "unavailable"})
+        if not (STATE / "teardown_unverified").exists():
+            doc["state"] = "DEGRADED"
+            doc["reason"] = "STATUS_POLL_UNAVAILABLE"
+            doc["errors"] = []
+        doc["unknown_fields"] = sorted(set(doc["unknown_fields"]) | {"live_probe"})
+        return doc
+    try:
+        probes = _status_probe_live(cfg)
+        doc = build_status_document(cfg, probes,
+                                    {"coalesced": False, "source": "live"})
+        try:
+            atomic_write_json(_status_cache_path(), doc)
+        except OSError:
+            pass
+        return doc
+    finally:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+        finally:
+            lock.close()
+
+
+def _fmt_ts(value) -> str:
+    if value is None:
+        return "unknown"
+    try:
+        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(value)))
+    except (TypeError, ValueError, OSError):
+        return "unknown"
+
+
+def format_status_plain(doc: dict) -> str:
+    lines = [
+        f"State: {doc.get('state')}",
+        f"Reason: {doc.get('reason') or 'none'}",
+        f"Operation ID: {doc.get('operation_id') or 'none'}",
+        f"Session: {doc.get('session', {}).get('name')} "
+        f"({'running' if doc.get('session', {}).get('live') else 'not running'})",
+        f"Tunnel: {'up (pid ' + str(doc.get('tunnel', {}).get('pid')) + ')' if doc.get('tunnel', {}).get('up') else 'down'}",
+    ]
+    eng = doc.get("engine")
+    if not eng:
+        lines.append("Engine: unreachable")
+    else:
+        lines.append(
+            f"Engine: {eng.get('state')}  ctx={eng.get('context')}  "
+            f"requests={eng.get('requests')}")
+        lines.append(f"VRAM: {eng.get('vram_used_mib')} / {eng.get('vram_total_mib')} MiB "
+                     f"({pct(eng.get('vram_used_mib'), eng.get('vram_total_mib'))})")
+        lines.append(f"Experts: {eng.get('experts_resident')} / {eng.get('experts_total')} "
+                     f"({pct(eng.get('experts_resident'), eng.get('experts_total'))})")
+        lines.append(f"GPU: {eng.get('gpu_temp_c')}C  {eng.get('gpu_power_w')}W")
+    sup = doc.get("supervisor", {})
+    lines.append(f"Supervisor: {'active pid ' + str(sup.get('pid')) if sup.get('active') else 'inactive'}"
+                 + ("" if sup.get("active") else " (activation requires live pid + state write)"))
+    prof = doc.get("profile")
+    lines.append(f"Profile: {json.dumps(prof, sort_keys=True) if prof else 'unknown'}")
+    if doc.get("plan", {}).get("free"):
+        lines.append("Spend: no CU metering (Free plan)")
+    elif doc.get("balance") is not None:
+        lines.append(f"Balance: {doc.get('balance')} CU  "
+                     f"(assignments: {doc.get('assignments') if doc.get('assignments') is not None else 'unknown'})")
+    else:
+        lines.append("Balance: unknown")
+    lines.append(f"Started: {_fmt_ts(doc.get('started_at'))}")
+    lines.append(f"Last activity: {_fmt_ts(doc.get('last_activity_at'))}")
+    lines.append(f"Idle deadline: {_fmt_ts(doc.get('idle_deadline'))}")
+    lines.append(f"Wall deadline: {_fmt_ts(doc.get('wall_deadline'))}")
+    tl = doc.get("time_left", {})
+    if tl.get("known"):
+        lines.append(f"Time left: {tl.get('seconds')}s ({tl.get('source')})")
+    else:
+        lines.append("Time left: unknown")
+    lines.append(f"Estimate source: {doc.get('estimate_source')}")
+    if doc.get("unknown_fields"):
+        lines.append("Unknown fields: " + ", ".join(doc["unknown_fields"]))
+    for err in doc.get("errors", []):
+        lines.append(f"Error: {err.get('code')}: {err.get('what_happened')}")
+        lines.append(f"  What to do: {err.get('what_to_do')}")
+    return "\n".join(lines) + "\n"
+
+
+def cmd_status_structured(args) -> int:
+    cfg = load_cfg()
+    doc = collect_status_document(cfg)
+    if getattr(args, "json", False):
+        sys.stdout.write(json.dumps(doc, indent=1, sort_keys=True) + "\n")
+        sys.stdout.flush()
+        return 0
+    sys.stdout.write(format_status_plain(doc))
+    sys.stdout.flush()
+    return 0 if doc.get("session", {}).get("live") else 1
+
+
 def cmd_status(args) -> int:
+    if getattr(args, "plain", False) or getattr(args, "json", False):
+        return cmd_status_structured(args)
     cfg = load_cfg()
     session = cfg_str(cfg, "COLAB_SESSION")
     live = session_exists(session)
@@ -1868,6 +4491,240 @@ def cmd_models(args) -> int:
         print()
     print("Verify against a live install:")
     print("    colabctl shell 'python3 terminal/setup.py --help' | grep -- --model")
+    return 0
+
+
+_DIAGNOSE_CONFIG_KEYS = (
+    "TIER", "COLAB_GPU", "COLAB_HIGH_MEM", "POLY_FAMILY", "POLY_MODEL",
+    "POLY_CONTEXT", "POLY_KV", "POLY_PORT", "FREE_FAMILY", "FREE_MODEL",
+    "FREE_CONTEXT", "IDLE_MIN", "MAX_SESSION_MIN", "WATCH_POLL",
+    "UNREACHABLE_STOP_MIN", "HEALTH_TIMEOUT", "CU_BUDGET_SOFT",
+    "CU_BUDGET_HARD", "CLEANUP_ON_FAILURE", "AUTO_KEYGEN", "RENDER_CLIENTS",
+)
+_DIAGNOSE_SENSITIVE_STATE_NAMES = {
+    "remote.env", "balance_at_start", "status_cache.json", "colab.env",
+    "colab.env.bak",
+}
+
+
+def _diagnose_safe_state_name(name: str) -> bool:
+    low = name.lower()
+    if low in _DIAGNOSE_SENSITIVE_STATE_NAMES:
+        return False
+    if "balance" in low or "identity" in low or low.endswith((".key", ".pem")) or \
+            low.startswith("id_") or "secret" in low or "token" in low:
+        return False
+    return True
+
+
+def _diagnose_journal_events(limit: int = 30) -> list:
+    ldir = STATE / "lifecycle"
+    paths = [ldir / f"journal.jsonl.{i}" for i in range(JOURNAL_KEEP_ROTATED, 0, -1)]
+    paths.append(ldir / "journal.jsonl")
+    events = []
+    for path in paths:
+        if not path.exists():
+            continue
+        try:
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        for raw in lines:
+            if len(raw) > 65536:
+                continue
+            try:
+                rec = json.loads(raw)
+            except (json.JSONDecodeError, TypeError):
+                continue
+            if not isinstance(rec, dict):
+                continue
+            safe = {
+                "seq": rec.get("seq"),
+                "operation_id": rec.get("operation_id"),
+                "phase": rec.get("phase"),
+                "at": rec.get("at"),
+                "terminal": bool(rec.get("terminal")),
+                "exit_code": rec.get("exit_code"),
+                "message": redact_text(rec.get("message") or ""),
+                "error_code": (rec.get("error") or {}).get("code")
+                if isinstance(rec.get("error"), dict) else rec.get("error_code"),
+                "data": redact_text(json.dumps(rec.get("data") or {}, sort_keys=True)),
+            }
+            events.append(safe)
+    return events[-limit:]
+
+
+def _diagnose_log_tails(limit: int = 20) -> dict:
+    out = {}
+    for label, path in (("watch.log", STATE / "watch.log"),
+                        ("worker.log", STATE / "lifecycle" / "worker.log")):
+        if not path.exists() or not path.is_file():
+            continue
+        try:
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        safe_lines = []
+        for line in lines[-limit:]:
+            safe_lines.append(redact_text(line[:400]))
+        out[label] = safe_lines
+    return out
+
+
+def build_diagnose_bundle(live: bool = False) -> dict:
+    """Whitelist-based, redacted diagnostic bundle; offline unless live=True.
+
+    Never reads state/remote.env, balance files, identities, raw colab.env or
+    prompts.  All free-form content goes through generic redaction.
+    """
+    defaults = parse_env(ENV_EXAMPLE) if ENV_EXAMPLE.exists() else {}
+    env_values = {}
+    syntax_errors = []
+    if ENV_FILE.exists():
+        try:
+            env_values, syntax_errors = parse_env_text(
+                ENV_FILE.read_text(encoding="utf-8", errors="replace"), strict=True)
+        except OSError:
+            syntax_errors = ["could not read config file"]
+    merged = dict(defaults)
+    merged.update(env_values)
+    settings = {}
+    for key in _DIAGNOSE_CONFIG_KEYS:
+        value = merged.get(key)
+        if value is None:
+            continue
+        if key in ("HF_TOKEN", "TUNNEL_IDENTITY"):
+            continue
+        settings[key] = redact_text(str(value))
+    unknown = sorted(k for k in env_values if k not in defaults) if defaults else []
+    state_files = []
+    if STATE.is_dir():
+        for path in sorted(STATE.iterdir()):
+            if path.is_dir() or not _diagnose_safe_state_name(path.name):
+                continue
+            try:
+                st = path.stat()
+                mode = st.st_mode & 0o777
+                size = st.st_size
+            except OSError:
+                continue
+            state_files.append({"name": path.name, "mode": oct(mode), "size": size})
+    status_doc = read_status_state()
+    supervisor_doc = read_supervisor_state()
+    marker = read_json_file(STATE / "teardown_unverified")
+    if not isinstance(marker, dict):
+        marker = None
+    try:
+        uname = platform.uname()
+        os_name = uname.system
+        os_release = uname.release
+        machine = uname.machine
+    except Exception:
+        os_name, os_release, machine = sys.platform, "", ""
+    bundle = {
+        "schema_version": DIAGNOSE_SCHEMA_VERSION,
+        "command": "diagnose",
+        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "live": bool(live),
+        "colabctl": {
+            "version": VERSION,
+            "python": platform.python_version(),
+            "platform": sys.platform,
+            "os": {"system": os_name, "release": os_release, "machine": machine},
+        },
+        "tools": {
+            name: bool(have(name))
+            for name in ("colab", "ssh", "ssh-keygen", "uv", "git")
+        },
+        "config": {
+            "file": "colab.env",
+            "exists": ENV_FILE.exists(),
+            "mode_0600": (ENV_FILE.stat().st_mode & 0o077) == 0
+            if ENV_FILE.exists() else None,
+            "syntax_errors": [redact_text(e) for e in syntax_errors],
+            "unknown_key_count": len(unknown),
+            "safe_settings": settings,
+        },
+        "state": {
+            "files": state_files,
+            "status": {
+                "state": status_doc.get("state"),
+                "operation_id": status_doc.get("operation_id"),
+                "reason": redact_text(status_doc.get("reason") or ""),
+                "updated_at": status_doc.get("updated_at"),
+            },
+            "supervisor": {
+                "pid": supervisor_doc.get("pid"),
+                "phase": supervisor_doc.get("phase"),
+                "heartbeat_at": supervisor_doc.get("heartbeat_at"),
+                "started_at": supervisor_doc.get("started_at"),
+                "idle_deadline": supervisor_doc.get("idle_deadline"),
+                "wall_deadline": supervisor_doc.get("wall_deadline"),
+                "supervisor_active": bool(supervisor_is_active()),
+            },
+            "teardown_unverified": {
+                "present": bool(marker),
+                "at": marker.get("at") if marker else None,
+                "error": redact_text(marker.get("error") or "") if marker else None,
+            },
+            "journal_tail": _diagnose_journal_events(),
+        },
+        "log_tail": _diagnose_log_tails(),
+        "excluded": [
+            "state/remote.env", "balance files", "identities", "raw config",
+            "prompts", "model output", "secrets/tokens",
+        ],
+    }
+    if live:
+        try:
+            auth = auth_probe()
+            bundle["auth"] = {
+                "status": auth.get("status"),
+                "code": auth.get("code"),
+                "checked": bool(auth.get("checked")),
+                "message": redact_text(auth.get("message") or ""),
+            }
+        except Exception as exc:
+            bundle["auth"] = {"status": "AUTH_UNKNOWN", "code": "AUTH_UNKNOWN",
+                              "checked": False,
+                              "message": f"probe failed ({type(exc).__name__})"}
+    text = redact_text(json.dumps(bundle, indent=1, sort_keys=True))
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        return {"schema_version": DIAGNOSE_SCHEMA_VERSION, "command": "diagnose",
+                "error": "diagnostic serialization failed safely"}
+
+
+def cmd_diagnose(args) -> int:
+    bundle = build_diagnose_bundle(live=bool(getattr(args, "live", False)))
+    text = json.dumps(bundle, indent=1, sort_keys=True) + "\n"
+    output = getattr(args, "output", None)
+    if output:
+        try:
+            atomic_write_text(Path(output).expanduser(), text, mode=0o600)
+        except OSError as exc:
+            fail("CONFIG_IO", f"could not write diagnostic bundle ({type(exc).__name__})")
+    if getattr(args, "json", False):
+        sys.stdout.write(text)
+        return 0
+    sys.stdout.write("Diagnostic bundle (offline; redacted; whitelist-based)\n")
+    sys.stdout.write(f"colabctl {bundle.get('colabctl', {}).get('version')} on "
+                     f"{bundle.get('colabctl', {}).get('platform')}\n")
+    cfg_info = bundle.get("config", {})
+    sys.stdout.write(f"config: exists={cfg_info.get('exists')} "
+                     f"mode_0600={cfg_info.get('mode_0600')} "
+                     f"syntax_errors={len(cfg_info.get('syntax_errors') or [])} "
+                     f"unknown_keys={cfg_info.get('unknown_key_count')}\n")
+    st = bundle.get("state", {})
+    sys.stdout.write(f"lifecycle state: {st.get('status', {}).get('state')} "
+                     f"reason={st.get('status', {}).get('reason') or 'none'}\n")
+    sys.stdout.write(f"supervisor active: {st.get('supervisor', {}).get('supervisor_active')}\n")
+    sys.stdout.write(f"journal events included: {len(st.get('journal_tail') or [])}\n")
+    if output:
+        sys.stdout.write(f"wrote redacted bundle: {Path(output).expanduser()}\n")
+    else:
+        sys.stdout.write("Use --json for the full redacted bundle or --output FILE to save it.\n")
     return 0
 
 
@@ -2270,6 +5127,62 @@ def cmd_selftest(args) -> int:
         status, code, _ = sw.classify_auth_output(1, "", "network timeout")
         check("auth probe classifies unknown", status == "AUTH_UNKNOWN")
 
+        # --- Phase 2 pure checks: status, errors, diagnostics, PID, teardown
+        status_doc = {
+            "state": "STOPPED", "reason": "none", "operation_id": None,
+            "session": {"name": "qwen4-t4", "live": False},
+            "tunnel": {"up": False, "pid": None}, "engine": None,
+            "supervisor": {"active": False, "pid": None},
+            "profile": None, "plan": {"free": True},
+            "balance": None, "assignments": None,
+            "started_at": None, "last_activity_at": None,
+            "idle_deadline": None, "wall_deadline": None,
+            "estimate_source": "unavailable",
+            "time_left": {"seconds": None, "source": "unknown", "known": False},
+            "unknown_fields": ["idle_deadline", "wall_deadline"],
+            "errors": [],
+        }
+        plain_status = format_status_plain(status_doc)
+        check("status formatting unknown semantics",
+              "State: STOPPED" in plain_status and
+              "Idle deadline: unknown" in plain_status and
+              "no CU metering" in plain_status)
+        check("status model has six states",
+              set(STATES) == {"STOPPED", "STARTING", "READY", "DEGRADED",
+                              "STOPPING", "ERROR"})
+        for code, label in (("MISSING_CLI", "command not found: colab"),
+                            ("NO_AUTH", "oauth sign-in"),
+                            ("PORT_BUSY", "port busy"),
+                            ("TEARDOWN_UNVERIFIED", "TEARDOWN_UNVERIFIED")):
+            info = error_info(code)
+            check(f"error mapping {code}",
+                  info["code"] == code and bool(info["what_to_do"]) and
+                  classify_error_message(label) == code)
+        redacted = redact_text(
+            _s("Bearer ", "secretvalue", " https://x.test/a?token=", "abc123",
+               " ", _s("/ho", "me/alice/file")))
+        check("diagnostics redaction tokens/paths/query",
+              "secretvalue" not in redacted and "abc123" not in redacted and
+              "/home/alice" not in redacted and "<redacted>" in redacted)
+        check("PID identity matches exact script token",
+              _argv_matches_identity(
+                  ["/usr/bin/python3", "-B", "/opt/app/colabctl", "watch"],
+                  "colabctl") and
+              not _argv_matches_identity(
+                  ["/usr/bin/python3", "/tmp/my-colabctl-helper"],
+                  "colabctl") and
+              _valid_pid("12345") == 12345 and
+              _valid_pid("12;rm") is None and
+              _valid_pid(0) is None)
+        parsed_names, parsed_malformed = parse_sessions_output(
+            "[qwen4-t4] ep-1 | Hardware: T4 | Variant: GPU\n"
+            "[?] orphan | Hardware: CPU | Variant: DEFAULT\n")
+        check("teardown parsing exact names and orphan",
+              parsed_names == ["qwen4-t4", "?"] and not parsed_malformed)
+        bad_names, bad_malformed = parse_sessions_output("[unclosed\n")
+        check("teardown parsing fails closed on malformed",
+              not bad_names and len(bad_malformed) == 1)
+
         import io as _io
         with tempfile.TemporaryDirectory() as tmp:
             review_dir = Path(tmp) / "review"
@@ -2345,6 +5258,42 @@ def cmd_selftest(args) -> int:
 # main
 # ───────────────────────────────────────────────────────────────────────────
 
+def cmd_lifecycle_worker(args) -> int:
+    sys.dont_write_bytecode = True
+    try:
+        if os.getsid(0) != os.getpid():
+            os.setsid()
+    except OSError:
+        pass
+    try:
+        if threading.current_thread() is threading.main_thread():
+            signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    except (ValueError, OSError):
+        pass
+    worker = LifecycleWorker()
+    try:
+        return worker.run()
+    except BaseException as exc:
+        print(f"[colabctl] lifecycle worker error: {redact_text(type(exc).__name__)}",
+              file=sys.stderr, flush=True)
+        return 1
+
+
+def cmd_lifecycle_watchdog(args) -> int:
+    sys.dont_write_bytecode = True
+    try:
+        if threading.current_thread() is threading.main_thread():
+            signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    except (ValueError, OSError):
+        pass
+    try:
+        return run_startup_watchdog(args.operation_id, int(args.worker_pid))
+    except BaseException as exc:
+        print(f"[colabctl] watchdog error: {redact_text(type(exc).__name__)}",
+              file=sys.stderr, flush=True)
+        return 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="colabctl",
@@ -2360,6 +5309,8 @@ def build_parser() -> argparse.ArgumentParser:
         up_p = sub.add_parser(name, help=help_text)
         up_p.add_argument("--yes", action="store_true",
                           help="explicitly approve a paid start in noninteractive mode")
+        up_p.add_argument("--json-events", dest="json_events", action="store_true",
+                          help="emit versioned lifecycle journal events as JSON lines on stdout")
         up_p.set_defaults(func=cmd_up)
 
     for name, help_text in (
@@ -2420,13 +5371,35 @@ def build_parser() -> argparse.ArgumentParser:
                         help="explicit user-triggered foreground `colab usage` with inherited TTY")
     auth_p.set_defaults(func=cmd_auth)
 
-    sub.add_parser("status", help="session, health, VRAM, residency").set_defaults(func=cmd_status)
+    status_p = sub.add_parser("status", help="session, health, VRAM, residency")
+    status_group = status_p.add_mutually_exclusive_group()
+    status_group.add_argument("--plain", action="store_true",
+                              help="plain-language status with deadlines/unknown semantics")
+    status_group.add_argument("--json", action="store_true",
+                              help="versioned machine-readable status on stdout (exit 0 even when STOPPED)")
+    status_p.set_defaults(func=cmd_status)
     sub.add_parser("metrics", help="/metrics summary").set_defaults(func=cmd_metrics)
     sub.add_parser("clients", help="render client configs from clients/").set_defaults(func=cmd_clients)
+    diagnose_p = sub.add_parser(
+        "diagnose", help="offline-by-default whitelist-based redacted diagnostic bundle")
+    diagnose_p.add_argument("--json", action="store_true",
+                            help="emit the redacted diagnostic bundle as JSON")
+    diagnose_p.add_argument("--live", action="store_true",
+                            help="also run the read-only non-interactive auth probe")
+    diagnose_p.add_argument("--output", metavar="FILE",
+                            help="write the redacted bundle atomically (mode 0600)")
+    diagnose_p.set_defaults(func=cmd_diagnose)
     sub.add_parser("doctor", help="preflight checks").set_defaults(func=cmd_doctor)
     sub.add_parser("lint", help="scan tracked files for secrets").set_defaults(func=cmd_lint)
     sub.add_parser("selftest", help="offline tests of the pure functions").set_defaults(func=cmd_selftest)
     sub.add_parser("logs", help="tail the remote logs").set_defaults(func=cmd_logs)
+
+    worker_p = sub.add_parser("_lifecycle-worker", help=argparse.SUPPRESS)
+    worker_p.set_defaults(func=cmd_lifecycle_worker)
+    wd_p = sub.add_parser("_lifecycle-watchdog", help=argparse.SUPPRESS)
+    wd_p.add_argument("operation_id")
+    wd_p.add_argument("worker_pid", type=int)
+    wd_p.set_defaults(func=cmd_lifecycle_watchdog)
 
     cost = sub.add_parser("cost", help="current session and history")
     cost.add_argument("--month", help="YYYY-MM")
