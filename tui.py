@@ -933,6 +933,7 @@ class ChatClient:
         self.max_response_chars = int(max_response_chars)
         self.clock = clock or time.monotonic
         self._conn = None
+        self._sock = None
         self._closed = False
         self._lock = threading.Lock()
 
@@ -940,15 +941,21 @@ class ChatClient:
         with self._lock:
             self._closed = True
             conn = self._conn
+            sock = self._sock or (getattr(conn, "sock", None) if conn else None)
             self._conn = None
-        if conn is not None:
-            for target in (conn, getattr(conn, "sock", None)):
-                if target is None:
-                    continue
-                try:
-                    target.close()
-                except Exception:
-                    pass
+            self._sock = None
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except Exception:
+                pass
+        for target in (sock, conn):
+            if target is None:
+                continue
+            try:
+                target.close()
+            except Exception:
+                pass
 
     def stream_chat(self, body: bytes, cancel_event, on_delta,
                     on_warning=None) -> dict:
@@ -996,6 +1003,7 @@ class ChatClient:
                 raise ChatCancelled("chat cancelled")
             self._conn = conn
         resp = None
+        sock = None
         decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         line_buf = ""
         deadline = self.clock() + self.timeout
@@ -1082,6 +1090,16 @@ class ChatClient:
                     raise ChatCancelled("chat cancelled")
                 raise ChatError(f"could not connect to endpoint ({type(exc).__name__})",
                                 "CONNECT_FAILED")
+            sock = getattr(conn, "sock", None)
+            with self._lock:
+                if self._closed:
+                    try:
+                        if sock is not None:
+                            sock.close()
+                    except Exception:
+                        pass
+                    raise ChatCancelled("chat cancelled")
+                self._sock = sock
             headers = {
                 "Content-Type": "application/json",
                 "Accept": "text/event-stream",
@@ -1093,10 +1111,10 @@ class ChatClient:
                     raise ChatCancelled("chat cancelled")
                 if self.clock() > deadline:
                     raise ChatError("chat request timed out", "CHAT_TIMEOUT")
-                if conn.sock is not None:
+                if sock is not None:
                     try:
-                        conn.sock.settimeout(CHAT_CONNECT_TIMEOUT if not sent
-                                             else CHAT_SOCKET_POLL)
+                        sock.settimeout(CHAT_CONNECT_TIMEOUT if not sent
+                                        else CHAT_SOCKET_POLL)
                     except OSError:
                         pass
                 try:
@@ -1104,11 +1122,6 @@ class ChatClient:
                         conn.request("POST", "/v1/chat/completions", body=body,
                                      headers=headers)
                         sent = True
-                        if conn.sock is not None:
-                            try:
-                                conn.sock.settimeout(CHAT_SOCKET_POLL)
-                            except OSError:
-                                pass
                     resp = conn.getresponse()
                 except socket.timeout:
                     # Response headers may take longer than the poll interval
@@ -1120,9 +1133,13 @@ class ChatClient:
                         raise ChatCancelled("chat cancelled")
                     raise ChatError(f"upstream request failed ({type(exc).__name__})",
                                     "UPSTREAM_ERROR")
-            if conn.sock is not None:
+            if sock is not None:
                 try:
-                    conn.sock.settimeout(CHAT_SOCKET_POLL)
+                    # Wait up to the request deadline for the first/next SSE
+                    # bytes. Cancellation calls shutdown()+close() from the UI
+                    # thread; do not reuse a socket timeout (Python's buffered
+                    # socket reader becomes unusable after a timeout).
+                    sock.settimeout(max(0.1, deadline - self.clock()))
                 except OSError:
                     pass
             status = int(resp.status)
@@ -1155,9 +1172,14 @@ class ChatClient:
                     disconnected = True
                     break
                 try:
-                    chunk = resp.read(1024)
+                    if hasattr(resp, "read1"):
+                        chunk = resp.read1(1024)
+                    else:
+                        chunk = resp.read(1024)
                 except socket.timeout:
-                    continue
+                    warn("chat stream timed out; response may be incomplete")
+                    disconnected = True
+                    break
                 except getattr(http.client, "IncompleteRead", Exception) as exc:
                     partial = getattr(exc, "partial", b"") or b""
                     if partial:
@@ -1210,6 +1232,9 @@ class ChatClient:
                 "content_type": content_type,
             }
         finally:
+            with self._lock:
+                if self._sock is sock:
+                    self._sock = None
             if resp is not None:
                 try:
                     resp.close()

@@ -790,6 +790,59 @@ class ChatTests(TuiBase):
         finally:
             server.stop()
 
+    def test_chat_waits_for_slow_first_token_after_headers(self):
+        # Regression: after a socket timeout the buffered socket reader is
+        # unusable; real prefills can take >0.25s after HTTP 200 headers.
+        server = fakes.FakeChatServer(mode="ok", chunks=["slow ", "ok"],
+                                      initial_delay=0.6)
+        try:
+            app = self._chat_app(server)
+            app.open_chat()
+            app.submit_chat("Say ok")
+            self.assertTrue(app.pump_until(lambda: not app.chat_in_progress, 3.0))
+            text = "".join(app.chat_scrollback)
+            self.assertIn("slow ok", text)
+            self.assertNotIn("upstream disconnected", text)
+            self.assertNotIn("stream warning", text)
+            self.assertIn("first token", app.chat_stats)
+            self.assertNotIn("incomplete stream", app.chat_stats)
+        finally:
+            server.stop()
+
+    def test_chat_streams_incrementally_not_only_at_eof(self):
+        release = threading.Event()
+        server = fakes.FakeChatServer(mode="ok", chunks=["first ", "second"],
+                                      gate_after_first=release)
+        try:
+            deltas = []
+            first_seen = threading.Event()
+            result = {}
+
+            def on_delta(text):
+                deltas.append(text)
+                if len(deltas) == 1:
+                    first_seen.set()
+
+            def run():
+                client = tui.ChatClient(server.endpoint)
+                result["meta"] = client.stream_chat(
+                    tui.build_chat_request("m", [{"role": "user", "content": "hi"}]),
+                    threading.Event(), on_delta)
+
+            worker = threading.Thread(target=run, daemon=True)
+            worker.start()
+            # The first token must arrive while the server is still holding the
+            # second token/EOF; a read() that waits for 1024 bytes/EOF fails here.
+            self.assertTrue(first_seen.wait(timeout=2.0))
+            release.set()
+            worker.join(timeout=2.0)
+            self.assertFalse(worker.is_alive())
+            self.assertEqual("".join(deltas), "first second")
+            self.assertFalse(result["meta"]["disconnected"])
+        finally:
+            release.set()
+            server.stop()
+
     def test_chat_control_sequence_payload_sanitized(self):
         server = fakes.FakeChatServer(
             mode="ok", chunks=["\x1b[31mred\x1b]52;c;BAD\x07\rnext\u202e"])

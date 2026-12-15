@@ -249,11 +249,14 @@ class FakeChatServer:
 
     def __init__(self, mode: str = "ok", chunks=None, delay: float = 0.0,
                  content: str = "hello world", include_done: bool = True,
-                 header_delay: float = 0.0):
+                 header_delay: float = 0.0, initial_delay: float = 0.0,
+                 gate_after_first=None):
         self.mode = mode
         self.chunks = list(chunks) if chunks is not None else [content]
         self.delay = float(delay)
         self.header_delay = float(header_delay)
+        self.initial_delay = float(initial_delay)
+        self.gate_after_first = gate_after_first
         self.include_done = bool(include_done)
         self.requests = []
         self.connection_count = 0
@@ -381,6 +384,8 @@ class FakeChatServer:
                              b"Content-Type: text/event-stream\r\n"
                              b"Cache-Control: no-cache\r\n"
                              b"Connection: close\r\n\r\n")
+            if self.initial_delay:
+                time.sleep(self.initial_delay)
             if self.mode == "hang":
                 self._send(conn, self._sse(self.chunks[0] if self.chunks else "partial"))
                 conn.settimeout(0.1)
@@ -421,11 +426,13 @@ class FakeChatServer:
                 if self.include_done:
                     self._send(conn, b"data: [DONE]\n\n")
             else:
-                for token in self.chunks:
+                for idx, token in enumerate(self.chunks):
                     if self._stop.is_set():
                         break
                     if not self._send(conn, self._sse(token)):
                         break
+                    if idx == 0 and self.gate_after_first is not None:
+                        self.gate_after_first.wait(timeout=3.0)
                     if self.delay:
                         time.sleep(self.delay)
                 if self.include_done:
