@@ -830,7 +830,10 @@ Screens/actions:
   when the hard limit is reached). Free-shaped profiles show no local CU
   soft/hard limits at all (account-dependent metering) and display an
   essential warning that Google Colab may stop the Free-shaped VM without
-  warning. `6 Review & apply` shows the pending
+  warning. Home/Start configured-model display and `Model ID` use the
+  Free-shaped `FREE_*` values (falling back to `POLY_*`) while stopped and
+  the live status profile while running, so applied Settings are reflected
+  immediately. `6 Review & apply` shows the pending
   `colab.env` diff and actions `1/y Apply`, `2/b Back` (keep pending changes),
   and `3/n Cancel` (discard all changes and return home); `Esc` cancels the
   whole settings flow and discards changes on any settings screen, and `b`

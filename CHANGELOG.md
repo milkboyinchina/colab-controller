@@ -115,6 +115,15 @@ own additive `schema_version`.
   warning when the session approaches (>=80%) or crosses the soft limit and
   when the hard limit is reached; CU budget screens explain scope/rules and
   keep the custom input.
+- Fixed TUI home/Start configured-model display and `Model ID` fallback for
+  Free-shaped profiles: when no live status profile is present they now read
+  `FREE_FAMILY`/`FREE_MODEL`/`FREE_CONTEXT` (with `POLY_*` fallback) instead
+  of always reading `POLY_*`, so applying Free-shaped Settings (for example
+  inkling + abliterated overlay) shows `inkling / UD-Q2_K_XL (configured)` and
+  the matching Model ID rather than stale `qwen4` values; live status profile
+  remains authoritative while running. Backing out of Settings with no pending
+  changes now reports `Settings closed; no pending changes.` instead of
+  claiming cancellation.
 - Free-shaped profiles no longer show local CU soft/hard limits or hard-stop
   remainders in the TUI home/settings/cost output: free-shaped has no local CU
   budget gate, limits are `None`/`account_dependent` in `cost --json`, and the

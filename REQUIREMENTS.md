@@ -748,8 +748,12 @@ UI `tui.py` / `colabctl app`.
   limit and when the hard limit is reached. Free-shaped profiles show no local
   CU soft/hard limits (account-dependent metering) and show an essential
   Google Colab may-stop-the-VM-without-warning alert on home, Settings budget
-  and Start confirmation. Settings are allowed only when status is loaded and
-  the session is stopped/not live (or failed with no live session).
+  and Start confirmation. Home/Start configured-model display and `Model ID`
+  fallback use `FREE_FAMILY`/`FREE_MODEL`/`FREE_CONTEXT` for Free-shaped and
+  `POLY_*` for paid (with fallback to the other prefix), while a live status
+  profile remains authoritative; closing Settings with no pending changes
+  reports no pending changes. Settings are allowed only when status is loaded
+  and the session is stopped/not live (or failed with no live session).
   Review shows pending `colab.env` changes and overlay checksum/Gemma-4 KV
   caveats; `1/y` applies via fixed-argv `colabctl config apply --json` with
   validated JSON on stdin (allowlisted non-secret keys including safe

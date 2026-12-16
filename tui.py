@@ -2538,32 +2538,59 @@ class TuiApp:
                 "gpu": gpu, "free": free,
                 "metering": "none" if free else "compute_units"}
 
+    def _configured_profile(self):
+        settings = (self.config_doc or {}).get("settings")
+        if not isinstance(settings, dict):
+            return None
+        tier = str(settings.get("TIER") or "").strip().lower()
+        free = tier == "free" or bool(self.current_plan().get("free"))
+        prefixes = ("FREE", "POLY") if free else ("POLY", "FREE")
+
+        def pick(suffix: str) -> str:
+            for prefix in prefixes:
+                value = settings.get(f"{prefix}_{suffix}")
+                if value not in (None, ""):
+                    return str(value).strip()
+            return ""
+
+        family = pick("FAMILY")
+        model = pick("MODEL")
+        context = pick("CONTEXT")
+        if not family and not model:
+            return None
+        return family or "?", model or "?", context
+
     def profile_text(self) -> str:
         profile = (self.status_doc or {}).get("profile")
+        state, _reason = self.status_summary()
+        live_state = state not in ("STOPPED", "ERROR", "UNKNOWN", "STARTING")
+        if isinstance(profile, dict) and profile and live_state:
+            return (f"{_safe(profile.get('family') or '?', 60)} / "
+                    f"{_safe(profile.get('model') or '?', 100)} "
+                    f"(ctx {_safe(profile.get('context') or '?', 40)})")
+        configured = self._configured_profile()
+        if configured is not None:
+            family, model, _context = configured
+            return (f"{_safe(family, 60)} / {_safe(model, 100)} "
+                    "(configured)")
         if isinstance(profile, dict) and profile:
             return (f"{_safe(profile.get('family') or '?', 60)} / "
                     f"{_safe(profile.get('model') or '?', 100)} "
                     f"(ctx {_safe(profile.get('context') or '?', 40)})")
-        settings = (self.config_doc or {}).get("settings")
-        if isinstance(settings, dict):
-            return (f"{_safe(settings.get('POLY_FAMILY') or '?', 60)} / "
-                    f"{_safe(settings.get('POLY_MODEL') or '?', 100)} (configured)")
         return "unknown"
 
     def model_id(self) -> str:
         """Return the served model id clients should use at /v1."""
         profile = (self.status_doc or {}).get("profile")
+        state, _reason = self.status_summary()
+        live_state = state not in ("STOPPED", "ERROR", "UNKNOWN", "STARTING")
+        if isinstance(profile, dict) and profile.get("model") and live_state:
+            return _safe(profile.get("model"), 120)
+        configured = self._configured_profile()
+        if configured is not None and configured[1]:
+            return _safe(configured[1], 120)
         if isinstance(profile, dict) and profile.get("model"):
             return _safe(profile.get("model"), 120)
-        settings = (self.config_doc or {}).get("settings")
-        settings = settings if isinstance(settings, dict) else {}
-        keys = (("FREE_MODEL", "POLY_MODEL")
-                if self.current_plan().get("free")
-                else ("POLY_MODEL", "FREE_MODEL"))
-        for key in keys:
-            value = settings.get(key)
-            if value:
-                return _safe(value, 120)
         return "unknown"
 
     def status_summary(self) -> tuple:
@@ -3082,6 +3109,9 @@ class TuiApp:
             self._set_notice("Settings are being applied; wait for completion.",
                              "warning")
             return
+        had_pending = False
+        if self.settings_draft and self.settings_original:
+            had_pending = bool(self.settings_diff())
         self.settings_draft = None
         self.settings_original = None
         self.settings_family = None
@@ -3090,7 +3120,9 @@ class TuiApp:
         self.screen = "home"
         self.input_buffer = ""
         self.line_buffer = ""
-        self._set_notice("Settings cancelled; no changes applied.", "info")
+        self._set_notice(
+            "Settings cancelled; no changes applied." if had_pending
+            else "Settings closed; no pending changes.", "info")
         self._dirty = True
 
     def _settings_back(self) -> None:

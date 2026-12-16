@@ -1318,6 +1318,69 @@ class SettingsActionTests(TuiBase):
         review = app.render()
         self.assertIn("Gemma 4 requires POLY_KV=int8 or int8k", review)
 
+    def test_home_and_start_show_configured_free_profile_not_poly_fallback(self):
+        runner = fakes.ScriptedRunner(dict(self.default_responses))
+        runner.responses[("config", "--json")] = config_doc(
+            tier="free", COLAB_GPU="T4",
+            FREE_FAMILY="inkling", FREE_MODEL="UD-Q2_K_XL",
+            FREE_CONTEXT="65536",
+            OVERRIDE_HF_REPO="SC117/Inkling-2-Mini-abliterated-FIT-GGUF",
+            OVERRIDE_VARIANT="FIT-BALANCED-9G-IQ2_XXS",
+            IDLE_MIN="15", MAX_SESSION_MIN="60")
+        runner.responses[("status", "--json")] = status_doc(
+            state="STOPPED", live=False, free=True)
+        runner.responses[("cost", "--json")] = cost_doc(free=True)
+        app = self.make_app(runner=runner)
+        self.refresh(app)
+        self.assertEqual(app.profile_text(), "inkling / UD-Q2_K_XL (configured)")
+        self.assertEqual(app.model_id(), "UD-Q2_K_XL")
+        text = app.render()
+        self.assertIn("Model:        inkling / UD-Q2_K_XL (configured)", text)
+        self.assertNotIn("qwen4 / UD-Q2_K_XL (configured)", text)
+        self.assertIn("Plan:         Free-shaped", text)
+        self.assertIn("Model ID:     UD-Q2_K_XL", text)
+        # Reopening already-applied Settings and backing out reports no
+        # pending changes rather than claiming cancellation/applying nothing.
+        app.handle_input_chunk("7")
+        self.assertEqual(app.screen, "settings")
+        self.assertIn("Pending:      none", app.render())
+        app.handle_input_chunk("b")
+        self.assertEqual(app.screen, "home")
+        self.assertIn("Settings closed; no pending changes.", app.notice)
+        self.assertIn("inkling / UD-Q2_K_XL (configured)", app.render())
+        app.handle_input_chunk("1")
+        self.assertEqual(app.screen, "confirm_start")
+        confirm = app.render()
+        self.assertIn("inkling / UD-Q2_K_XL (configured)", confirm)
+        self.assertNotIn("qwen4 / UD-Q2_K_XL (configured)", confirm)
+        app.handle_input_chunk("n")
+        self.assertEqual(app.screen, "home")
+
+        # A different Free-shaped model updates both Model ID and configured
+        # model display (never falling back to POLY_* qwen4 values).
+        lfm_runner = fakes.ScriptedRunner(dict(self.default_responses))
+        lfm_runner.responses[("config", "--json")] = config_doc(
+            tier="free", COLAB_GPU="T4",
+            FREE_FAMILY="lfm25", FREE_MODEL="UD-Q3_K_XL",
+            FREE_CONTEXT="32768")
+        lfm_runner.responses[("status", "--json")] = status_doc(
+            state="STOPPED", live=False, free=True)
+        lfm_runner.responses[("cost", "--json")] = cost_doc(free=True)
+        lfm = self.make_app(runner=lfm_runner)
+        self.refresh(lfm)
+        self.assertEqual(lfm.profile_text(), "lfm25 / UD-Q3_K_XL (configured)")
+        self.assertEqual(lfm.model_id(), "UD-Q3_K_XL")
+        text = lfm.render()
+        self.assertIn("Model:        lfm25 / UD-Q3_K_XL (configured)", text)
+        self.assertIn("Model ID:     UD-Q3_K_XL", text)
+        self.assertNotIn("qwen4 / UD-Q2_K_XL", text)
+
+        # While live, the running status profile remains authoritative.
+        lfm.status_doc = status_doc(state="READY", live=True, free=True)
+        self.assertEqual(lfm.profile_text(),
+                         "qwen4 / UD-Q2_K_XL (ctx 65536)")
+        self.assertEqual(lfm.model_id(), "UD-Q2_K_XL")
+
     def test_settings_blocked_while_starting_or_stopping(self):
         app = self.make_app()
         self.refresh(app)
