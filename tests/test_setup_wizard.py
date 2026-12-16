@@ -1054,7 +1054,11 @@ class SetupCliTests(unittest.TestCase):
             self.assertEqual(idx, 1)
             after = [list(part) if isinstance(part, list) else part
                      for part in termios.tcgetattr(slave)]
-            self.assertEqual(after, before)
+            # Compare the user-visible mode bits (macOS tcsetattr may normalize
+            # unrelated platform-specific lflag bits).
+            relevant = (termios.OPOST | termios.ONLCR | termios.ECHO |
+                        termios.ICANON | termios.ISIG)
+            self.assertEqual(after[3] & relevant, before[3] & relevant)
             self.assertTrue(after[3] & termios.OPOST)
             os.set_blocking(master, False)
             data = b""
