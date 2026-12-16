@@ -157,6 +157,7 @@ The recommended path for a medium-low technical user is the terminal UI,
    `TEARDOWN_UNVERIFIED` / “billing may still be active” and tells you to run
    `./colabctl down --all` and check `colab usage` / `colab sessions`.
 
+> [!CAUTION]
 > **Closing the terminal or quitting the TUI does not stop the Colab session or
 > its billing.** A persistent warning says so. Deliberate quit (`q`/Ctrl-C)
 > asks for confirmation: **keep running and exit** is the default; **Stop**
@@ -455,6 +456,7 @@ OpenAI-compatible client at the rendered URL. When you are done:
 ./colabctl down              # stops the session, verifies the meter, records cost
 ```
 
+> [!CAUTION]
 > **If anything goes wrong — a failed or interrupted `up`, a closed terminal, a
 > client that hangs — the VM may still be billing.** Run
 > `./colabctl down --all`, then confirm with `colab usage` (0 active
