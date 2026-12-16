@@ -6,6 +6,14 @@ own additive `schema_version`.
 
 ## [Unreleased]
 
+### Changed
+
+- `colabctl setup` now explains **idle cap** (stop after this many minutes with
+  no requests) and **wall cap** (maximum session duration, even while requests
+  keep arriving) at the interactive prompts and in the review screen, and shows
+  how to change them later with `colabctl config set IDLE_MIN=... MAX_SESSION_MIN=...`
+  or by editing `colab.env`; README documents both limits together.
+
 ### Documentation
 
 - Refreshed public documentation after the `v3.0.0` release: removed stale

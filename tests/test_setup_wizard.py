@@ -587,6 +587,12 @@ class SetupCliTests(unittest.TestCase):
         self.assertIn("TIER: auto -> pro", out)
         self.assertIn("CU_BUDGET_HARD: 40 -> 10", out)
         self.assertIn("Not a guaranteed account cap".lower(), out.lower())
+        self.assertIn("Idle cap: stop the session after this many minutes with no requests.", out)
+        self.assertIn("Wall cap: maximum session duration in minutes, even while requests keep arriving.", out)
+        self.assertIn("Idle cap:      30 min (stop after no requests)", out)
+        self.assertIn("Wall cap:      180 min (maximum session duration)", out)
+        self.assertIn("Change caps later: ./colabctl config set "
+                      "IDLE_MIN=45 MAX_SESSION_MIN=120", out)
 
         answers = ["2", "1", "", "", "n", "y"]
         code, out, err = self.run_cli(
@@ -604,6 +610,9 @@ class SetupCliTests(unittest.TestCase):
         self.assertTrue(bak.exists())
         self.assertEqual(bak.read_bytes(), original)
         self.assertEqual(out.count("TIER: auto -> pro"), 1)
+        self.assertIn("Setup complete.", out)
+        self.assertIn("Change idle/wall caps later with", out)
+        self.assertIn("config set IDLE_MIN=45 MAX_SESSION_MIN=120", out)
 
     def test_apply_yes_offline_json_and_files(self):
         code, out, err = self.run_cli(

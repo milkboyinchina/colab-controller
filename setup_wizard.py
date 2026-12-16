@@ -1434,6 +1434,8 @@ def collect_selection(paths, cfg, args, detection: dict, interactive: bool = Tru
 
     if interactive:
         if idle_arg is None:
+            print("  Idle cap: stop the session after this many minutes with no requests.",
+                  file=out)
             ans = _choose(f"Idle cap in minutes (default {defaults['idle_min']}): ",
                           str(defaults["idle_min"]), reader, out)
             try:
@@ -1441,6 +1443,8 @@ def collect_selection(paths, cfg, args, detection: dict, interactive: bool = Tru
             except ValueError as exc:
                 raise SetupError("idle cap must be an integer") from exc
         if wall_arg is None:
+            print("  Wall cap: maximum session duration in minutes, even while requests keep arriving.",
+                  file=out)
             ans = _choose(f"Wall cap in minutes (default {defaults['max_session_min']}): ",
                           str(defaults["max_session_min"]), reader, out)
             try:
@@ -1637,8 +1641,10 @@ def render_review_lines(review: dict, detection: dict,
     profile = review["profile"]
     lines.append(f"  Profile:       {profile['tier']} / {profile['family']} / "
                  f"{profile['model']} ctx={profile['context']}")
-    lines.append(f"  Idle cap:      {review['idle_cap_min']} min")
-    lines.append(f"  Wall cap:      {review['wall_cap_min']} min")
+    lines.append(f"  Idle cap:      {review['idle_cap_min']} min (stop after no requests)")
+    lines.append(f"  Wall cap:      {review['wall_cap_min']} min (maximum session duration)")
+    lines.append("  Change caps later: ./colabctl config set IDLE_MIN=45 MAX_SESSION_MIN=120")
+    lines.append("                     (example values; applies to the next session)")
     for line in review["budget"]["lines"]:
         lines.append(f"  {line}")
     lines.append(f"  Spend:         {review['spend']['headline']}")
@@ -2046,6 +2052,9 @@ def run_setup(paths: Paths, args, stdin=None, stdout=None, stderr=None,
                                "then `./colabctl auth` (foreground fallback: "
                                "`./colabctl auth --verify`).")
             print(f"\nSetup complete. {next_action}", file=out)
+            print("Change idle/wall caps later with `./colabctl config set "
+                  "IDLE_MIN=45 MAX_SESSION_MIN=120` (example values; applies "
+                  "to the next session), or edit colab.env directly.", file=out)
 
         payload = {
             "schema_version": SCHEMA_VERSION,

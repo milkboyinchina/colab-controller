@@ -728,9 +728,15 @@ to run `colabctl down --all`; the last line of a clean teardown is
 supervisor stops a running session the moment it is crossed. `doctor` and `cost`
 both print the standing, so an unattended session cannot quietly overspend.
 
-**A session also has a wall cap** — `MAX_SESSION_MIN`, default 180. The supervisor
-stops it even if requests keep arriving, so a hung client or a stalled sweep cannot
-bill indefinitely. Per-test timeouts belong in the sweep itself.
+**Sessions also have idle and wall caps.** `IDLE_MIN` (default 30) stops the
+session after that many minutes with no requests; `MAX_SESSION_MIN` (default
+180) is the absolute maximum session duration, even if requests keep arriving.
+The supervisor stops on whichever limit is reached first, so a stranded client
+or a stalled sweep cannot bill indefinitely. Per-test timeouts belong in the
+sweeps themselves. Change the caps later with
+`./colabctl config set IDLE_MIN=45 MAX_SESSION_MIN=120` (example values; edits
+only those allowlisted keys in `colab.env` and keeps a mode-0600 backup), or
+edit `colab.env` directly. Changes apply to the next session/supervisor start.
 
 ## Troubleshooting
 
