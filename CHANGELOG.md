@@ -8,6 +8,16 @@ own additive `schema_version`.
 
 ### Added
 
+- TUI endpoint copy fallback: when OSC 52 is off/unsupported, the copy action
+  NOTICE now includes `Raw endpoint text to copy: <validated URL>` so the user
+  can copy it directly instead of only being told to select text manually.
+- Documentation restructure: trimmed `README.md` from ~1,200 lines to a
+  ~300-line quick-start/overview document and moved details into
+  `docs/INSTALL.md` (prerequisites, Colab CLI, release/checksum, launchers,
+  WSL2), `docs/OPERATIONS.md` (advanced CLI, config bounds, lifecycle/status
+  contracts, TUI controls, cost/budgets/caps, troubleshooting/OOM, access) and
+  `docs/DEVELOPMENT.md` (gates, private-data scanner, lint notes, publishing,
+  file map).
 - Neutral default Colab session name: `colab.env.example` now defaults
   `COLAB_SESSION=colab-gpu` instead of model-specific `qwen4-t4` (existing
   configs keep their value until changed). TUI Settings `7` → `1 Account type

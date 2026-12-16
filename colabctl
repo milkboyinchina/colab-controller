@@ -5828,7 +5828,7 @@ def install_launcher(platform_name=None, env=None, colabctl_path=None,
     if platform_name == "wsl2":
         raise LauncherError(
             "WSL2 launchers are not installed; run `./colabctl app` from a "
-            "WSL terminal (Windows Terminal WSL profile). See README.md "
+            "WSL terminal (Windows Terminal WSL profile). See docs/INSTALL.md "
             "WSL2 notes.")
     if platform_name == "unsupported":
         raise LauncherError(

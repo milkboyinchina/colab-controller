@@ -4709,8 +4709,8 @@ class TuiApp:
                       "OSC 52 clipboard is opt-in and currently off (set "
                       "COLABCTL_OSC52=1 in a supported terminal)")
             self._set_notice(
-                f"Copy not sent: {reason}. Select the endpoint text manually with "
-                "your terminal's mouse/keyboard.", "info")
+                f"Copy not sent: {reason}. Raw endpoint text to copy: {endpoint}",
+                "info")
             return
         self.terminal.write(seq)
         self._set_notice("Copied validated loopback endpoint via OSC 52.", "info")

@@ -96,8 +96,9 @@ Then continue to §2.
   `select`/timeout polling; a tiny terminal shows a readable minimum-size
   fallback (≥40×10 cells). OSC 52 endpoint copy is opt-in
   (`COLABCTL_OSC52=1/true/yes/on`), only for a validated loopback endpoint, and
-  disabled for `dumb`/empty `TERM`; manual selection instructions are always
-  shown. Optional terminal bell/chime notification is opt-in
+  disabled for `dumb`/empty `TERM`; if copy is not sent, the NOTICE provides
+  the raw validated endpoint text to copy manually. Optional terminal
+  bell/chime notification is opt-in
   (`COLABCTL_BELL=1/true/yes/on`), disabled for `dumb`/plain/non-ANSI output,
   and uses a short cooldown.
 - No HTTP server, listening socket, browser automation or external assets are
@@ -753,7 +754,9 @@ UI `tui.py` / `colabctl app`.
   verified teardown completes; navigation keys are ignored there. OSC 52 copy is
   explicit-only, requires `COLABCTL_OSC52=1/true/yes/on`, a known non-dumb
   `TERM`, and a validated `http://127.0.0.1:<port>/v1` endpoint; it never
-  copies model/log/status text. The Settings action (`7`) opens native
+  copies model/log/status text. When copy is not sent (opt-in off/unknown
+  terminal), the NOTICE shows `Raw endpoint text to copy: <validated URL>`.
+  The Settings action (`7`) opens native
   sectioned TUI screens for account/plan/GPU, model family/model/overlay,
   context, CU budget and idle/wall caps, styled like the rest of the TUI.
   Account/GPU also displays the Colab CLI session name and offers `4 Change

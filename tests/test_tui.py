@@ -1574,6 +1574,10 @@ class AuthAndOsc52Tests(TuiBase):
         self.assertNotIn("\x1b]52", self.terminal.text())
         app.copy_endpoint()
         self.assertIn("opt-in", app.notice)
+        self.assertIn("Raw endpoint text to copy: http://127.0.0.1:18081/v1",
+                      app.notice)
+        self.assertIn("Raw endpoint text to copy: http://127.0.0.1:18081/v1",
+                      app.render().replace("\n", " "))
         self.assertNotIn("\x1b]52", self.terminal.text())
 
         # Untrusted endpoint-ish/control text in status/profile is sanitized.
