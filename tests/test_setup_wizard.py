@@ -1266,6 +1266,35 @@ class ConfigCliTests(unittest.TestCase):
         self.assertEqual((self.root / "colab.env.bak").stat().st_mode & 0o777,
                          0o600)
 
+        overlay_payload = json.dumps({"updates": {
+            "OVERRIDE_HF_REPO": "SC117/Inkling-2-Mini-abliterated-FIT-GGUF",
+            "OVERRIDE_VARIANT": "unsloth/UD-Q2_K_XL",
+            "OVERRIDE_SHA256": "A" * 64,
+            "OVERRIDE_ALLOW_UNVERIFIED": "false",
+            "KEEP_ORIGINAL": "false",
+        }})
+        with mock.patch.object(self.mod.sys, "stdin",
+                               io.StringIO(overlay_payload)):
+            code, out, err = self.run_main(["config", "apply", "--json"])
+        self.assertEqual(code, 0, err)
+        result = json.loads(out)
+        self.assertIn("OVERRIDE_HF_REPO", result["keys"])
+        values = sw.parse_env_text(
+            self.mod.ENV_FILE.read_text(encoding="utf-8"))[0]
+        self.assertEqual(
+            values["OVERRIDE_HF_REPO"],
+            "SC117/Inkling-2-Mini-abliterated-FIT-GGUF")
+        self.assertEqual(values["OVERRIDE_VARIANT"], "unsloth/UD-Q2_K_XL")
+        self.assertEqual(values["OVERRIDE_SHA256"], "a" * 64)
+        self.assertEqual(values["OVERRIDE_ALLOW_UNVERIFIED"], "false")
+        self.assertEqual(values["KEEP_ORIGINAL"], "false")
+
+        # OVERRIDE_* remains deliberately outside `config set`.
+        code, out, err = self.run_main(
+            ["config", "set", "OVERRIDE_HF_REPO=owner/repo"])
+        self.assertNotEqual(code, 0)
+        self.assertIn("not allowlisted", err)
+
         bad_payloads = [
             "{not-json",
             json.dumps({}),
@@ -1277,6 +1306,12 @@ class ConfigCliTests(unittest.TestCase):
                                     "POLY_MODEL": "UD-IQ3_XXS"}}),
             json.dumps({"updates": {"IDLE_MIN": "600",
                                     "MAX_SESSION_MIN": "300"}}),
+            json.dumps({"updates": {"OVERRIDE_HF_REPO": "not-a-repo"}}),
+            json.dumps({"updates": {"OVERRIDE_HF_REPO": "https://x/y"}}),
+            json.dumps({"updates": {"OVERRIDE_VARIANT": "bad variant"}}),
+            json.dumps({"updates": {"OVERRIDE_VARIANT": "../evil"}}),
+            json.dumps({"updates": {"OVERRIDE_SHA256": "xyz"}}),
+            json.dumps({"updates": {"OVERRIDE_ALLOW_UNVERIFIED": "maybe"}}),
         ]
         for bad in bad_payloads:
             with self.subTest(bad=bad[:60]):

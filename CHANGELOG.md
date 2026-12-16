@@ -72,18 +72,36 @@ own additive `schema_version`.
 - TUI home screen action `7 Settings (plan/GPU/model/limits)` now opens
   native sectioned Settings screens styled like the rest of the TUI (no
   foreground setup wizard) for account type (Free-shaped/Paid T4/L4), model
-  family/model, context, CU budget and idle/wall caps. Review shows the
-  pending `colab.env` diff; `1/y` applies via fixed-argv
+  family/model/overlay, context, CU budget and idle/wall caps. Review shows
+  the pending `colab.env` diff; `1/y` applies via fixed-argv
   `colabctl config apply --json` (validated allowlisted JSON updates on
   stdin, backup kept), `2/b` returns to settings keeping pending changes,
   `3/n` cancels/discards all changes and returns home, and `Esc` cancels the
   whole settings flow from any settings screen. Settings are disabled while
   live/starting/stopping or status is not loaded; apply returns home and
   reloads config/status/cost/auth.
+- TUI Settings model picker now matches `MODELS.md`: every `KNOWN_MODELS`
+  family/tier is listed with concise size/status notes and `n`/`p`
+  pagination on short terminals, plus the curated uncensored/abliterated
+  overlay catalog (`u`), a custom Hugging Face GGUF overlay text entry (`c`,
+  `owner/repo [variant] [sha256]` on the current base), and `0` clear overlay.
+  Free-plan overlay groups use free-compatible base models; review surfaces
+  checksum and Gemma 4 KV caveats, and selecting an official model or changing
+  plan clears the overlay. `OVERRIDE_*` values are applied only through the
+  validated `config apply --json` allowlist (`config set` still excludes them).
+- TUI Settings Context, CU budget and Idle/wall caps screens now have
+  `Custom` text-entry options (`5`/`3`/`5`) sharing the `ACTION INPUT` box:
+  caps accept `idle=45m wall=3h` or `45m 3h` with `m`/`h`/`d` durations and
+  bounds idle 0-10080, wall 1-10080, idle <= wall; context accepts
+  1024-1048576 tokens (or `96K`); budget accepts `soft=15 hard=30` or `15 30`
+  with soft <= hard. Empty Enter backs out; `Esc` still discards all changes.
 - Added `colabctl config apply --json`, which reads
   `{"updates": {KEY: VALUE, ...}}` from stdin (bounded), accepts only
-  allowlisted non-secret config keys, validates values/cross-field
-  constraints and atomically updates `colab.env` with a mode-0600 backup.
+  allowlisted non-secret config keys (including safe `OVERRIDE_HF_REPO`,
+  `OVERRIDE_VARIANT`, `OVERRIDE_SHA256`, `OVERRIDE_ALLOW_UNVERIFIED` and
+  `KEEP_ORIGINAL` overlay keys for TUI Settings; secrets remain excluded),
+  validates values/cross-field constraints and atomically updates `colab.env`
+  with a mode-0600 backup.
 - Setup wizard TTY menus now include an `── INPUT ──` hint section
   (`Up/Down or j/k move · 1-9 jump · Enter select · Esc cancel`) and plain
   fallback output includes an explicit `INPUT: type a number ... and press

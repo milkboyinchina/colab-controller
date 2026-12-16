@@ -141,14 +141,194 @@ TUI_FREE_MODELS = {
     "lfm25": ["UD-Q3_K_XL"],
 }
 TUI_FAMILY_NOTES = {
-    "qwen4": "35B-A3B MoE (paid; ~20 GB RAM floor)",
-    "qwen4-gsq": "qwen4 weights, ISTA GSQ-RCO builds",
-    "tiel": "35B-A3B coding MoE",
-    "qwen36": "35B-A3B mature fallback",
-    "inkling": "24 layers / small Free-shaped default",
-    "lfm25": "24B-A2B; fits 15 GiB T4 by upstream estimate",
-    "gemma4": "4B active; heavier FLOPs/token",
-    "ornith": "MoE with APEX tier names",
+    "qwen4": "Qwen4-35B-A3B; paid High-RAM; ~20 GB RAM floor",
+    "qwen4-gsq": "qwen4 GSQ-RCO builds; paid High-RAM",
+    "tiel": "Tiel Coder 35B-A3B; paid",
+    "qwen36": "Qwen3.6-35B-A3B; paid; mature fallback",
+    "inkling": "Inkling 2 Mini; Free-shaped default or paid",
+    "lfm25": "LFM2.5-24B-A2B; Free-shaped or paid; LFM licence cap",
+    "gemma4": "Gemma 4 26B-A4B; paid; KV must be int8/int8k",
+    "ornith": "Ornith 1.5 35B-A3B; paid; APEX tiers",
+}
+# Concise model notes from MODELS.md (sizes/status shown in the picker).
+TUI_MODEL_DETAILS = {
+    ("qwen4", "UD-Q2_K_XL"): "27.7 GB · measured",
+    ("qwen4", "UD-IQ2_XS"): "24.5 GB · measured",
+    ("qwen4", "UD-Q3_K_XL"): "30.9 GB · measured",
+    ("qwen4", "UD-IQ4_XS"): "32.0 GB · measured",
+    ("qwen4", "UD-Q4_K_XL"): "36.2 GB · measured",
+    ("qwen4", "UD-Q6_K_XL"): "52.2 GB · unmeasured",
+    ("qwen4", "UD-Q8_K_XL"): "62.3 GB · unmeasured · may exceed RAM",
+    ("qwen4-gsq", "IQ2_S"): "35.1 GB · unmeasured",
+    ("qwen4-gsq", "Q2_K_XL"): "36.2 GB · unmeasured",
+    ("qwen4-gsq", "IQ3_XXS"): "37.3 GB · unmeasured",
+    ("qwen4-gsq", "IQ3_S"): "38.4 GB · unmeasured",
+    ("tiel", "UD-IQ3_XXS"): "14 GB · measured",
+    ("tiel", "UD-Q3_K_XL"): "~17.2 GB · unmeasured",
+    ("tiel", "UD-Q4_K_XL"): "~22.7 GB · unmeasured",
+    ("qwen36", "UD-IQ2_XS"): "~13 GB · unmeasured",
+    ("qwen36", "UD-Q2_K_XL"): "~12.6 GB · unmeasured · tight on free T4",
+    ("qwen36", "UD-Q3_K_XL"): "~17 GB · unmeasured",
+    ("qwen36", "UD-Q4_K_XL"): "~23 GB · unmeasured",
+    ("inkling", "UD-Q2_K_XL"): "9.7 GB · measured",
+    ("inkling", "IQ3_S"): "12.0 GB · upstream-estimated",
+    ("inkling", "UD-Q3_K_XL"): "14.2 GB · unmeasured",
+    ("inkling", "UD-Q4_K_XL"): "18.2 GB · unmeasured",
+    ("lfm25", "UD-Q4_K_XL"): "14.9 GB · unmeasured",
+    ("lfm25", "UD-Q3_K_XL"): "10.9 GB · upstream-estimated",
+    ("lfm25", "QAD-Q4_0"): "13.6 GB · unmeasured",
+    ("lfm25", "UD-Q6_K_XL"): "21.9 GB · unmeasured",
+    ("lfm25", "Q8_0"): "25.5 GB · unmeasured",
+    ("gemma4", "UD-Q4_K_XL"): "~16 GB · unmeasured · KV caveat",
+    ("ornith", "APEX-I-COMPACT"): "17.4 GB · unmeasured",
+    ("ornith", "APEX-I-MINI"): "14.4 GB · unmeasured",
+    ("ornith", "APEX-I-QUALITY"): "23.7 GB · unmeasured",
+}
+# Uncensored / abliterated overlay catalog from MODELS.md. Each entry names
+# its closest compatible base family/model; free=True entries also work on the
+# Free-shaped profile using free_family/free_model when provided.
+TUI_OVERLAY_GROUPS = {
+    "qwen4": {
+        "title": "qwen4 / qwen4-gsq — paid High-RAM T4/L4",
+        "entries": [
+            {
+                "repo": "SC117/Qwen4-35B-A3B-abliterated-GSQ-RCO-GGUF",
+                "variant": "IQ2_S", "family": "qwen4-gsq",
+                "model": "IQ2_S", "context": 65536, "free": False,
+                "note": "GSQ-RCO shard 1; RAM floor ~16 GB; unmeasured",
+            },
+            {
+                "repo": "huihui-ai/Huihui-Qwen4-35B-A3B-abliterated-GGUF",
+                "variant": "unsloth/UD-Q2_K_XL", "family": "qwen4",
+                "model": "UD-Q2_K_XL", "context": 65536, "free": False,
+                "note": "Unsloth Dynamic; keeps base PLE shard; unmeasured",
+            },
+        ],
+    },
+    "inkling": {
+        "title": "inkling — Free-shaped T4 or paid",
+        "entries": [
+            {
+                "repo": "SC117/Inkling-2-Mini-abliterated-FIT-GGUF",
+                "variant": "FIT-BALANCED-9G-IQ2_XXS", "family": "inkling",
+                "model": "UD-Q2_K_XL", "context": 32768, "free": True,
+                "note": "Closest size to Free default; unmeasured; larger files paid T4",
+            },
+            {
+                "repo": "jimbothigpen/Inkling-2-Mini-Caveling-Abliterated-GSQ-RCO-GGUF",
+                "variant": "Q2_K_XL", "family": "inkling",
+                "model": "UD-Q2_K_XL", "context": 32768, "free": True,
+                "note": "GSQ-RCO quant; Free T4 candidate; unmeasured",
+            },
+            {
+                "repo": "huihui-ai/Huihui-Inkling-2-Mini-abliterated-GGUF",
+                "variant": "UD-Q2_K_XL", "family": "inkling",
+                "model": "UD-Q2_K_XL", "context": 32768, "free": True,
+                "note": "Same quant name as Free default; unmeasured",
+            },
+            {
+                "repo": "orcarouter/Inkling-2-Mini-abliterated-GGUF",
+                "variant": "Mix-12G", "family": "inkling",
+                "model": "UD-Q2_K_XL", "context": 32768, "free": True,
+                "note": "Mix-12G; Free T4 fit unmeasured",
+            },
+        ],
+    },
+    "lfm25": {
+        "title": "lfm25 — Free-shaped T4 or paid",
+        "entries": [
+            {
+                "repo": "AtomicChat/LFM2.5-24B-A2B-Uncensored-GGUF",
+                "variant": "Q4_K_M", "family": "lfm25",
+                "model": "UD-Q4_K_XL", "free_model": "UD-Q3_K_XL",
+                "context": 32768, "free": True,
+                "note": "Q4_K_M; Free T4 fit unmeasured",
+            },
+            {
+                "repo": "OS-Software/LFM2.5-24B-A2B-Uncensored-Heretic-GGUF",
+                "variant": "QAD-Q2_K_L", "family": "lfm25",
+                "model": "UD-Q4_K_XL", "free_model": "UD-Q3_K_XL",
+                "context": 32768, "free": True,
+                "note": "QAD-Q2_K_L smaller than Free base; unmeasured",
+            },
+            {
+                "repo": "mradermacher/LFM2.5-24B-A2B-uncensored-GGUF",
+                "variant": "Q3_K_M", "family": "lfm25",
+                "model": "UD-Q4_K_XL", "free_model": "UD-Q3_K_XL",
+                "context": 32768, "free": True,
+                "note": "Q3_K_M uncensored quant; unmeasured",
+            },
+        ],
+    },
+    "qwen36": {
+        "title": "qwen36 — paid T4/L4",
+        "entries": [
+            {
+                "repo": "HauhauCS/Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive",
+                "variant": "IQ2_M", "family": "qwen36",
+                "model": "UD-Q2_K_XL", "context": 65536, "free": False,
+                "note": "IQ2_M; paid T4; unmeasured",
+            },
+            {
+                "repo": "llmfan46/Qwen3.6-35B-A3B-uncensored-heretic-Native-MTP-Preserved-GGUF",
+                "variant": "Q4_K_M", "family": "qwen36",
+                "model": "UD-Q2_K_XL", "context": 65536, "free": False,
+                "note": "Native MTP preserved; unmeasured",
+            },
+            {
+                "repo": "huihui-ai/Huihui-Qwen3.6-35B-A3B-abliterated-MTP-GGUF",
+                "variant": "Q2_K", "family": "qwen36",
+                "model": "UD-Q2_K_XL", "context": 65536, "free": False,
+                "note": "Abliterated with MTP; unmeasured",
+            },
+            {
+                "repo": "SC117/Qwen3.6-35B-A3B-uncensored-heretic-Native-MTP-Preserved-APEX-GGUF",
+                "variant": "APEX-I-MINI", "family": "qwen36",
+                "model": "UD-Q2_K_XL", "context": 65536, "free": False,
+                "note": "APEX quant with native MTP; unmeasured",
+            },
+        ],
+    },
+    "ornith": {
+        "title": "ornith — paid T4/L4",
+        "entries": [
+            {
+                "repo": "gbuzhf/Ornith-1.5-35B-A3B-Abliterated-MTP-UD-APEX-GGUF",
+                "variant": "MTPv2-APEX-I-Mini", "family": "ornith",
+                "model": "APEX-I-MINI", "context": 65536, "free": False,
+                "note": "MTP-preserving abliterated; unmeasured",
+            },
+            {
+                "repo": "PocketAiHub/Ornith-1.5-35B-A3B-Abliterated-GGUF",
+                "variant": "Q4_K_M", "family": "ornith",
+                "model": "APEX-I-COMPACT", "context": 65536, "free": False,
+                "note": "Q4_K_M; draft/MTP support unverified",
+            },
+            {
+                "repo": "mradermacher/Ornith-1.5-35B-A3B-abliterated-GGUF",
+                "variant": "Q4_K_M", "family": "ornith",
+                "model": "APEX-I-COMPACT", "context": 65536, "free": False,
+                "note": "Q4_K_M; unmeasured",
+            },
+        ],
+    },
+    "gemma4": {
+        "title": "gemma4 — paid T4/L4 (KV int8 caveat)",
+        "entries": [
+            {
+                "repo": "HauhauCS/Gemma4-26B-A4B-QAT-Uncensored-HauhauCS-Balanced-MTP",
+                "variant": "QAT-Uncensored", "family": "gemma4",
+                "model": "UD-Q4_K_XL", "context": 65536, "free": False,
+                "note": "Needs POLY_KV=int8/int8k; unmeasured",
+            },
+            {
+                "repo": "HauhauCS/Gemma4-26B-A4B-Uncensored-HauhauCS-Balanced",
+                "variant": "Q4_K_M", "family": "gemma4",
+                "model": "UD-Q4_K_XL", "context": 65536, "free": False,
+                "note": "Needs POLY_KV=int8/int8k; unmeasured",
+            },
+        ],
+    },
 }
 TUI_CONTEXT_PRESETS = [
     (32768, "32K (32,768 tokens)"),
@@ -177,6 +357,155 @@ def _tui_int(value, default: int) -> int:
             return int(float(str(value).strip()))
         except (TypeError, ValueError):
             return int(default)
+
+
+def _tui_bool(value, default: bool = False) -> bool:
+    if value is None or value == "":
+        return bool(default)
+    if isinstance(value, bool):
+        return value
+    low = str(value).strip().lower()
+    if low in ("1", "true", "yes", "on"):
+        return True
+    if low in ("0", "false", "no", "off"):
+        return False
+    return bool(default)
+
+
+_TUI_DURATION_PART_RE = re.compile(r"(\d+(?:\.\d+)?)\s*([A-Za-z]+)")
+_TUI_DURATION_FULL_RE = re.compile(r"(?:\s*\d+(?:\.\d+)?\s*[A-Za-z]+\s*)+")
+_TUI_DURATION_UNIT_SECONDS = {
+    "s": 1.0, "sec": 1.0, "secs": 1.0, "second": 1.0, "seconds": 1.0,
+    "m": 60.0, "min": 60.0, "mins": 60.0, "minute": 60.0, "minutes": 60.0,
+    "h": 3600.0, "hr": 3600.0, "hrs": 3600.0, "hour": 3600.0, "hours": 3600.0,
+    "d": 86400.0, "day": 86400.0, "days": 86400.0,
+}
+
+
+def _tui_parse_minutes(value) -> int:
+    text = str(value).strip()
+    if re.fullmatch(r"[+-]?\d+", text):
+        return int(text)
+    if not text or not _TUI_DURATION_FULL_RE.fullmatch(text):
+        raise ValueError("expected minutes or a duration like 1h, 90m or 1h30m")
+    total_seconds = 0.0
+    for number, suffix in _TUI_DURATION_PART_RE.findall(text):
+        factor = _TUI_DURATION_UNIT_SECONDS.get(suffix.lower())
+        if factor is None:
+            raise ValueError(f"unknown duration unit: {suffix!r}")
+        total_seconds += float(number) * factor
+    total_minutes = total_seconds / 60.0
+    if abs(total_minutes - round(total_minutes)) > 1e-9:
+        raise ValueError("duration must be a whole number of minutes")
+    return int(round(total_minutes))
+
+
+def _tui_parse_caps_input(text) -> tuple:
+    raw = str(text).strip()
+    if not raw:
+        raise ValueError("enter both idle and wall caps")
+    normalized = re.sub(r"[=:,/;]+", " ", raw.lower())
+    tokens = normalized.split()
+    idle_keys = {"idle", "idle_min", "idlemin", "id"}
+    wall_keys = {"wall", "wall_min", "wallmin", "max", "max_session",
+                 "max_session_min", "maxsession", "maxsessionmin"}
+    idle_raw = wall_raw = None
+    if len(tokens) == 2 and tokens[0] not in idle_keys | wall_keys \
+            and tokens[1] not in idle_keys | wall_keys:
+        idle_raw, wall_raw = tokens
+    elif len(tokens) == 4:
+        pairs = [(tokens[0], tokens[1]), (tokens[2], tokens[3])]
+        for key, val in pairs:
+            if key in idle_keys and idle_raw is None:
+                idle_raw = val
+            elif key in wall_keys and wall_raw is None:
+                wall_raw = val
+            else:
+                raise ValueError("use idle=<duration> wall=<duration> or two durations")
+    else:
+        raise ValueError("enter idle and wall caps like idle=45m wall=3h or 45m 3h")
+    if idle_raw is None or wall_raw is None:
+        raise ValueError("provide both idle and wall caps")
+    try:
+        idle = _tui_parse_minutes(idle_raw)
+        wall = _tui_parse_minutes(wall_raw)
+    except ValueError as exc:
+        raise ValueError(str(exc))
+    if not 0 <= idle <= 10080:
+        raise ValueError("idle cap must be 0-10080 minutes (7 days); 0 disables idle stop")
+    if not 1 <= wall <= 10080:
+        raise ValueError("wall cap must be 1-10080 minutes (7 days)")
+    if idle > 0 and idle > wall:
+        raise ValueError("idle cap must not exceed wall cap when idle stop is enabled")
+    return idle, wall
+
+
+def _tui_parse_context_input(text) -> int:
+    raw = str(text).strip().lower().replace(",", "")
+    match = re.fullmatch(r"(\d+)\s*k", raw)
+    if match:
+        value = int(match.group(1)) * 1024
+    elif re.fullmatch(r"\d+", raw):
+        value = int(raw)
+    else:
+        raise ValueError("enter a token count like 98304 or 96K")
+    if not 1024 <= value <= 1048576:
+        raise ValueError("context must be 1024-1048576 tokens")
+    return value
+
+
+def _tui_parse_budget_input(text) -> tuple:
+    raw = str(text).strip()
+    if not raw:
+        raise ValueError("enter both soft and hard CU budget values")
+    tokens = re.sub(r"[=:,/;]+", " ", raw.lower()).split()
+    soft_keys = {"soft", "cu_budget_soft", "soft_budget"}
+    hard_keys = {"hard", "cu_budget_hard", "hard_budget"}
+    soft_raw = hard_raw = None
+    if len(tokens) == 2 and tokens[0] not in soft_keys | hard_keys \
+            and tokens[1] not in soft_keys | hard_keys:
+        soft_raw, hard_raw = tokens
+    elif len(tokens) == 4:
+        for key, val in ((tokens[0], tokens[1]), (tokens[2], tokens[3])):
+            if key in soft_keys and soft_raw is None:
+                soft_raw = val
+            elif key in hard_keys and hard_raw is None:
+                hard_raw = val
+            else:
+                raise ValueError("use soft=<cu> hard=<cu> or two integers")
+    else:
+        raise ValueError("enter soft and hard CU budget like soft=15 hard=30 or 15 30")
+    if soft_raw is None or hard_raw is None:
+        raise ValueError("provide both soft and hard CU budget values")
+    if not re.fullmatch(r"\d+", soft_raw) or not re.fullmatch(r"\d+", hard_raw):
+        raise ValueError("soft and hard CU budget must be whole numbers")
+    soft, hard = int(soft_raw), int(hard_raw)
+    if soft < 0 or hard < 1:
+        raise ValueError("soft must be >= 0 and hard must be >= 1")
+    if soft > hard:
+        raise ValueError("soft CU budget must not exceed hard CU budget")
+    return soft, hard
+
+
+def _tui_parse_overlay_input(text) -> tuple:
+    parts = str(text).strip().split()
+    if not 1 <= len(parts) <= 3:
+        raise ValueError("enter owner/repo [variant] [sha256]")
+    repo, variant, sha = parts[0], "", ""
+    if len(parts) >= 2:
+        variant = parts[1]
+    if len(parts) == 3:
+        sha = parts[2]
+    if (len(repo) > 200 or ".." in repo or not re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}/[A-Za-z0-9][A-Za-z0-9._-]{0,99}",
+            repo)):
+        raise ValueError("repo must be a Hugging Face id like owner/repo")
+    if variant and (len(variant) > 200 or ".." in variant or not re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9._/+-]*", variant)):
+        raise ValueError("variant must be a safe path prefix or filename selector")
+    if sha and not re.fullmatch(r"[0-9a-fA-F]{64}", sha):
+        raise ValueError("sha256 must be 64 hex characters or omitted")
+    return repo, variant, sha.lower()
 
 
 def _tui_default_context(family: str, model: str, gpu: str) -> int:
@@ -1542,6 +1871,8 @@ class TuiApp:
         self.settings_draft = None
         self.settings_original = None
         self.settings_family = None
+        self.settings_page = 0
+        self.settings_overlay_group = None
         self.settings_apply_in_progress = False
         self.active_operation_id = None
         self.operation_progress = deque(maxlen=MAX_PROGRESS_LINES)
@@ -1897,6 +2228,8 @@ class TuiApp:
             self.settings_draft = None
             self.settings_original = None
             self.settings_family = None
+            self.settings_page = 0
+            self.settings_overlay_group = None
             self.screen = "home"
             self._set_notice(
                 f"Settings saved ({keys_text}); applies to the next Start.",
@@ -2379,6 +2712,12 @@ class TuiApp:
             "hard": hard,
             "idle_min": idle_min,
             "max_session_min": max_min,
+            "override_repo": str(settings.get("OVERRIDE_HF_REPO") or "").strip(),
+            "override_variant": str(settings.get("OVERRIDE_VARIANT") or "").strip(),
+            "override_sha256": str(settings.get("OVERRIDE_SHA256") or "").strip().lower(),
+            "override_allow_unverified": _tui_bool(
+                settings.get("OVERRIDE_ALLOW_UNVERIFIED"), False),
+            "keep_original": _tui_bool(settings.get("KEEP_ORIGINAL"), True),
         }
 
     def _settings_old_map(self) -> dict:
@@ -2437,6 +2776,11 @@ class TuiApp:
             "CU_BUDGET_HARD": str(orig["hard"]),
             "IDLE_MIN": str(orig["idle_min"]),
             "MAX_SESSION_MIN": str(orig["max_session_min"]),
+            "OVERRIDE_HF_REPO": orig.get("override_repo", ""),
+            "OVERRIDE_VARIANT": orig.get("override_variant", ""),
+            "OVERRIDE_SHA256": orig.get("override_sha256", ""),
+            "OVERRIDE_ALLOW_UNVERIFIED": (
+                "true" if orig.get("override_allow_unverified") else "false"),
         }
 
     def _settings_new_map(self, draft: dict) -> dict:
@@ -2450,6 +2794,11 @@ class TuiApp:
             f"{prefix}_CONTEXT": str(draft["context"]),
             "IDLE_MIN": str(draft["idle_min"]),
             "MAX_SESSION_MIN": str(draft["max_session_min"]),
+            "OVERRIDE_HF_REPO": draft.get("override_repo", ""),
+            "OVERRIDE_VARIANT": draft.get("override_variant", ""),
+            "OVERRIDE_SHA256": draft.get("override_sha256", ""),
+            "OVERRIDE_ALLOW_UNVERIFIED": (
+                "true" if draft.get("override_allow_unverified") else "false"),
         }
         if draft["plan"] != "free":
             result["CU_BUDGET_SOFT"] = str(draft["soft"])
@@ -2480,6 +2829,8 @@ class TuiApp:
         self.settings_draft = None
         self.settings_original = None
         self.settings_family = None
+        self.settings_page = 0
+        self.settings_overlay_group = None
         self.screen = "home"
         self.input_buffer = ""
         self.line_buffer = ""
@@ -2490,12 +2841,27 @@ class TuiApp:
         if self.screen == "settings":
             self._settings_cancel()
             return
-        if self.screen == "settings_model":
-            self.screen = "settings_family"
-        elif self.screen in ("settings_account", "settings_family",
-                             "settings_context", "settings_budget",
-                             "settings_caps", "settings_review"):
-            self.screen = "settings"
+        targets = {
+            "settings_model": "settings_family",
+            "settings_overlay_groups": "settings_family",
+            "settings_overlay_repo": "settings_overlay_groups",
+            "settings_overlay_custom": "settings_family",
+            "settings_caps_custom": "settings_caps",
+            "settings_context_custom": "settings_context",
+            "settings_budget_custom": "settings_budget",
+            "settings_account": "settings",
+            "settings_family": "settings",
+            "settings_context": "settings",
+            "settings_budget": "settings",
+            "settings_caps": "settings",
+            "settings_review": "settings",
+        }
+        target = targets.get(self.screen)
+        if target:
+            self.screen = target
+        self.settings_page = 0
+        self.input_buffer = ""
+        self.line_buffer = ""
         self._dirty = True
 
     def _settings_choose_plan(self, plan_key: str) -> None:
@@ -2504,16 +2870,28 @@ class TuiApp:
         if draft["plan"] == plan_key:
             self._settings_notify_draft(f"Account remains {info['label']}.")
             return
+        had_overlay = bool(
+            draft.get("override_repo") or draft.get("override_variant") or
+            draft.get("override_sha256") or draft.get("override_allow_unverified"))
         draft.update({
             "plan": plan_key, "tier": info["tier"], "gpu": info["gpu"],
             "family": info["default_family"],
             "model": info["default_model"],
             "context": info["default_context"],
+            "override_repo": "",
+            "override_variant": "",
+            "override_sha256": "",
+            "override_allow_unverified": False,
         })
-        self._settings_notify_draft(
+        self.settings_page = 0
+        self.settings_overlay_group = None
+        message = (
             f"Account set to {info['label']}; default model "
             f"{info['default_family']}/{info['default_model']}. "
             "Choose 6 Review & apply to save.")
+        if had_overlay:
+            message += " Existing overlay was cleared."
+        self._settings_notify_draft(message)
 
     def _settings_families(self) -> list:
         plan_key = (self.settings_draft or {}).get("plan", "paid-t4")
@@ -2528,12 +2906,145 @@ class TuiApp:
             return list(TUI_FREE_MODELS.get(family, []))
         return list(TUI_MODEL_FAMILIES.get(family, []))
 
+    def _settings_overlay_groups(self) -> list:
+        free = (self.settings_draft or {}).get("plan", "paid-t4") == "free"
+        groups = []
+        for key, group in TUI_OVERLAY_GROUPS.items():
+            entries = [entry for entry in group["entries"]
+                       if (not free or entry.get("free"))]
+            if entries:
+                groups.append((key, group["title"], entries))
+        return groups
+
+    def _settings_overlay_group_entries(self, group_key: str) -> list:
+        group = TUI_OVERLAY_GROUPS.get(group_key)
+        if not group:
+            return []
+        free = (self.settings_draft or {}).get("plan", "paid-t4") == "free"
+        return [entry for entry in group["entries"]
+                if (not free or entry.get("free"))]
+
+    def _settings_overlay_base(self, entry: dict) -> tuple:
+        free = (self.settings_draft or {}).get("plan", "paid-t4") == "free"
+        if free and entry.get("free"):
+            family = entry.get("free_family", entry["family"])
+            model = entry.get("free_model", entry["model"])
+        else:
+            family, model = entry["family"], entry["model"]
+        return family, model, int(entry.get("context", 65536))
+
+    def _settings_choose_overlay(self, entry: dict) -> None:
+        draft = self.settings_draft
+        free = draft["plan"] == "free"
+        if free and not entry.get("free"):
+            self._set_notice(
+                "This overlay requires a paid plan; switch 1 Account type / GPU "
+                "first.", "warning")
+            return
+        family, model, context = self._settings_overlay_base(entry)
+        if family not in self._settings_families() or \
+                model not in self._settings_models(family):
+            self._set_notice(
+                f"Overlay base {family}/{model} is not available for this plan.",
+                "warning")
+            return
+        draft.update({
+            "family": family, "model": model, "context": context,
+            "override_repo": entry["repo"],
+            "override_variant": entry["variant"],
+            "override_sha256": "",
+            "override_allow_unverified": False,
+        })
+        self.settings_page = 0
+        self.settings_overlay_group = None
+        self._settings_notify_draft(
+            f"Overlay set: {entry['repo']} "
+            f"[{entry['variant']}] on {family}/{model} @ {context}. "
+            "Unmeasured; choose 6 Review & apply to save.")
+
+    def _settings_clear_overlay(self) -> None:
+        draft = self.settings_draft
+        active = bool(
+            draft.get("override_repo") or draft.get("override_variant") or
+            draft.get("override_sha256") or draft.get("override_allow_unverified"))
+        if not active:
+            self.settings_overlay_group = None
+            self._settings_notify_draft(
+                "No overlay is set; the official base model is used.")
+            return
+        draft.update({
+            "override_repo": "",
+            "override_variant": "",
+            "override_sha256": "",
+            "override_allow_unverified": False,
+        })
+        self.settings_overlay_group = None
+        self._settings_notify_draft(
+            "Overlay cleared; official base weights will be used on the next "
+            "Start. Choose 6 Review & apply to save.")
+
+    def _settings_open_text_screen(self, screen: str, notice: str) -> None:
+        self.screen = screen
+        self.settings_page = 0
+        self.input_buffer = ""
+        self.line_buffer = ""
+        self._set_notice(notice, "info")
+        self._dirty = True
+
+    def _settings_text_submit(self, raw: str) -> None:
+        text = str(raw).strip()
+        draft = self.settings_draft
+        if self.screen == "settings_caps_custom":
+            try:
+                idle, wall = _tui_parse_caps_input(text)
+            except ValueError as exc:
+                self._set_notice(f"Caps not changed: {exc}.", "warning")
+                return
+            self._settings_choose_caps(idle, wall)
+            return
+        if self.screen == "settings_context_custom":
+            try:
+                context = _tui_parse_context_input(text)
+            except ValueError as exc:
+                self._set_notice(f"Context not changed: {exc}.", "warning")
+                return
+            self._settings_choose_context(context)
+            return
+        if self.screen == "settings_budget_custom":
+            try:
+                soft, hard = _tui_parse_budget_input(text)
+            except ValueError as exc:
+                self._set_notice(f"CU budget not changed: {exc}.", "warning")
+                return
+            self._settings_choose_budget(soft, hard)
+            return
+        if self.screen == "settings_overlay_custom":
+            try:
+                repo, variant, sha = _tui_parse_overlay_input(text)
+            except ValueError as exc:
+                self._set_notice(f"Overlay not changed: {exc}.", "warning")
+                return
+            draft.update({
+                "override_repo": repo,
+                "override_variant": variant,
+                "override_sha256": sha,
+                "override_allow_unverified": False,
+            })
+            self.settings_page = 0
+            base = f"{draft['family']}/{draft['model']}"
+            label = f"{repo} [{variant}]" if variant else repo
+            self._settings_notify_draft(
+                f"Custom overlay set: {label} on base {base}. Unmeasured; "
+                "checksum must resolve (or set OVERRIDE_ALLOW_UNVERIFIED "
+                "manually in colab.env). Choose 6 Review & apply to save.")
+
     def _settings_choose_family(self, family: str) -> None:
         if family not in self._settings_families():
             self._set_notice(f"Family {family} is not available for this plan.",
                              "warning")
             return
         self.settings_family = family
+        self.settings_page = 0
         self.screen = "settings_model"
         self._set_notice(f"Choose a model for {family}.", "info")
 
@@ -2546,13 +3057,27 @@ class TuiApp:
             return
         draft = self.settings_draft
         same = (draft["family"] == family and draft["model"] == model)
+        had_overlay = bool(
+            draft.get("override_repo") or draft.get("override_variant") or
+            draft.get("override_sha256") or draft.get("override_allow_unverified"))
         draft["family"] = family
         draft["model"] = model
         if not same:
             draft["context"] = _tui_default_context(family, model, draft["gpu"])
-        self._settings_notify_draft(
+        if had_overlay:
+            draft.update({
+                "override_repo": "",
+                "override_variant": "",
+                "override_sha256": "",
+                "override_allow_unverified": False,
+            })
+        self.settings_page = 0
+        message = (
             f"Model set to {family}/{model} @ context {draft['context']}. "
             "Choose 6 Review & apply to save.")
+        if had_overlay:
+            message += " Overlay cleared (official base weights)."
+        self._settings_notify_draft(message)
 
     def _settings_choose_context(self, context: int) -> None:
         draft = self.settings_draft
@@ -2592,6 +3117,8 @@ class TuiApp:
         self.settings_draft = self._initial_settings_draft()
         self.settings_original = dict(self.settings_draft)
         self.settings_family = None
+        self.settings_page = 0
+        self.settings_overlay_group = None
         self.screen = "settings"
         self.input_buffer = ""
         self.line_buffer = ""
@@ -2637,11 +3164,45 @@ class TuiApp:
         self.worker_threads.append(thread)
         thread.start()
 
+    def _settings_model_page_size(self) -> int:
+        _cols, rows = self.terminal.size()
+        return max(2, min(8, int(rows) - 18))
+
+    def _settings_overlay_page_size(self) -> int:
+        _cols, rows = self.terminal.size()
+        return max(1, min(4, max(1, int(rows) - 16) // 3))
+
+    def _handle_settings_text_key(self, ch: str) -> None:
+        if ch in ("\r", "\n"):
+            text = self.input_buffer.strip()
+            self.input_buffer = ""
+            if not text:
+                self._settings_back()
+                return
+            self._settings_text_submit(text)
+            return
+        if ch in ("\x7f", "\b"):
+            self.input_buffer = self.input_buffer[:-1]
+            self._dirty = True
+            return
+        if ch == "\t":
+            return
+        if len(ch) == 1 and ord(ch) >= 0x20 and ch != "\x7f":
+            if len(self.input_buffer) < 400:
+                cleaned = sanitize_untrusted(ch, 4, 4)
+                if cleaned:
+                    self.input_buffer += cleaned
+            self._dirty = True
+
     def _handle_settings_key(self, ch: str) -> None:
         if self.settings_apply_in_progress:
             return
         if ch == "\x1b":
             self._settings_cancel()
+            return
+        if self.screen in ("settings_caps_custom", "settings_context_custom",
+                           "settings_budget_custom", "settings_overlay_custom"):
+            self._handle_settings_text_key(ch)
             return
         if ch in ("b", "B"):
             self._settings_back()
@@ -2662,6 +3223,7 @@ class TuiApp:
                 self._dirty = True
             elif ch == "2":
                 self.screen = "settings_family"
+                self.settings_page = 0
                 self._dirty = True
             elif ch == "3":
                 self.screen = "settings_context"
@@ -2689,6 +3251,25 @@ class TuiApp:
                 self._settings_choose_plan("paid-l4")
             return
         if self.screen == "settings_family":
+            draft = self.settings_draft or {}
+            if ch in ("u", "U"):
+                self.screen = "settings_overlay_groups"
+                self.settings_page = 0
+                self.settings_overlay_group = None
+                self._set_notice("Choose an uncensored / abliterated overlay "
+                                 "group.", "info")
+                self._dirty = True
+                return
+            if ch in ("c", "C"):
+                self._settings_open_text_screen(
+                    "settings_overlay_custom",
+                    f"Custom HF GGUF overlay on base "
+                    f"{draft.get('family', '?')}/{draft.get('model', '?')}. "
+                    "Enter owner/repo [variant] [sha256].")
+                return
+            if ch == "0":
+                self._settings_clear_overlay()
+                return
             families = self._settings_families()
             if ch.isdigit():
                 idx = int(ch) - 1
@@ -2698,33 +3279,102 @@ class TuiApp:
         if self.screen == "settings_model":
             family = self.settings_family or ""
             models = self._settings_models(family)
+            page_size = self._settings_model_page_size()
+            pages = max(1, (len(models) + page_size - 1) // page_size)
+            if ch in ("n", "N") and pages > 1:
+                self.settings_page = (self.settings_page + 1) % pages
+                self._dirty = True
+                return
+            if ch in ("p", "P") and pages > 1:
+                self.settings_page = (self.settings_page - 1) % pages
+                self._dirty = True
+                return
             if ch.isdigit():
                 idx = int(ch) - 1
                 if 0 <= idx < len(models):
                     self._settings_choose_model(models[idx])
             return
+        if self.screen == "settings_overlay_groups":
+            groups = self._settings_overlay_groups()
+            if ch.isdigit():
+                idx = int(ch) - 1
+                if 0 <= idx < len(groups):
+                    key, title, _entries = groups[idx]
+                    self.settings_overlay_group = key
+                    self.settings_page = 0
+                    self.screen = "settings_overlay_repo"
+                    self._set_notice(
+                        f"Choose an overlay for {title} (unmeasured).", "info")
+                    self._dirty = True
+            return
+        if self.screen == "settings_overlay_repo":
+            entries = self._settings_overlay_group_entries(
+                self.settings_overlay_group or "")
+            page_size = self._settings_overlay_page_size()
+            pages = max(1, (len(entries) + page_size - 1) // page_size)
+            if ch in ("n", "N") and pages > 1:
+                self.settings_page = (self.settings_page + 1) % pages
+                self._dirty = True
+                return
+            if ch in ("p", "P") and pages > 1:
+                self.settings_page = (self.settings_page - 1) % pages
+                self._dirty = True
+                return
+            if ch.isdigit():
+                idx = int(ch) - 1
+                if 0 <= idx < len(entries):
+                    self._settings_choose_overlay(entries[idx])
+            return
         if self.screen == "settings_context":
+            if ch in ("5", "c", "C"):
+                self._settings_open_text_screen(
+                    "settings_context_custom",
+                    "Enter a context token count 1024-1048576 (for example "
+                    "98304 or 96K).")
+                return
             if ch.isdigit() and 1 <= int(ch) <= len(TUI_CONTEXT_PRESETS):
                 self._settings_choose_context(
                     TUI_CONTEXT_PRESETS[int(ch) - 1][0])
             return
         if self.screen == "settings_budget":
+            if ch in ("3", "c", "C") and \
+                    (self.settings_draft or {}).get("plan") != "free":
+                self._settings_open_text_screen(
+                    "settings_budget_custom",
+                    "Enter soft/hard CU budget, for example soft=15 hard=30 "
+                    "or 15 30.")
+                return
             if ch.isdigit() and 1 <= int(ch) <= len(TUI_BUDGET_PRESETS):
                 _name, soft, hard, _label = TUI_BUDGET_PRESETS[int(ch) - 1]
                 self._settings_choose_budget(soft, hard)
             return
         if self.screen == "settings_caps":
+            if ch in ("5", "c", "C"):
+                self._settings_open_text_screen(
+                    "settings_caps_custom",
+                    "Enter idle and wall caps, for example idle=45m wall=3h "
+                    "or 45m 3h.")
+                return
             if ch.isdigit() and 1 <= int(ch) <= len(TUI_CAPS_PRESETS):
                 _name, idle_min, max_min, _label = TUI_CAPS_PRESETS[
                     int(ch) - 1]
                 self._settings_choose_caps(idle_min, max_min)
             return
 
-    def _handle_settings_line(self, lower: str) -> None:
+    def _handle_settings_line(self, raw: str) -> None:
         if self.settings_apply_in_progress:
             return
+        value = str(raw).strip()
+        lower = value.lower()
         if lower in ("esc", "escape", "cancel", "discard"):
             self._settings_cancel()
+            return
+        if self.screen in ("settings_caps_custom", "settings_context_custom",
+                           "settings_budget_custom", "settings_overlay_custom"):
+            if lower == "":
+                self._settings_back()
+                return
+            self._settings_text_submit(value)
             return
         if lower in ("", "b", "back"):
             self._settings_back()
@@ -2742,8 +3392,9 @@ class TuiApp:
         if self.screen == "settings":
             if lower in ("1", "account", "plan", "gpu"):
                 self.screen = "settings_account"
-            elif lower in ("2", "model"):
+            elif lower in ("2", "model", "overlay"):
                 self.screen = "settings_family"
+                self.settings_page = 0
             elif lower in ("3", "context"):
                 self.screen = "settings_context"
             elif lower in ("4", "budget"):
@@ -2769,6 +3420,27 @@ class TuiApp:
                                  "warning")
             return
         if self.screen == "settings_family":
+            draft = self.settings_draft or {}
+            if lower in ("u", "uncensored", "overlay", "overlays", "catalog"):
+                self.screen = "settings_overlay_groups"
+                self.settings_page = 0
+                self.settings_overlay_group = None
+                self._set_notice(
+                    "Choose an uncensored / abliterated overlay group.",
+                    "info")
+                return
+            if lower in ("c", "custom", "custom-overlay", "custom_overlay",
+                         "gguf"):
+                self._settings_open_text_screen(
+                    "settings_overlay_custom",
+                    f"Custom HF GGUF overlay on base "
+                    f"{draft.get('family', '?')}/{draft.get('model', '?')}. "
+                    "Enter owner/repo [variant] [sha256].")
+                return
+            if lower in ("0", "clear", "clear-overlay", "clear_overlay",
+                         "none", "official"):
+                self._settings_clear_overlay()
+                return
             families = self._settings_families()
             chosen = None
             if lower.isdigit() and 1 <= int(lower) <= len(families):
@@ -2779,12 +3451,20 @@ class TuiApp:
                 self._settings_choose_family(chosen)
             else:
                 self._set_notice(
-                    f"Choose a family number 1-{len(families)} or family id.",
-                    "warning")
+                    f"Choose a family 1-{len(families)}, u uncensored catalog, "
+                    "c custom overlay, or 0 clear overlay.", "warning")
             return
         if self.screen == "settings_model":
             family = self.settings_family or ""
             models = self._settings_models(family)
+            page_size = self._settings_model_page_size()
+            pages = max(1, (len(models) + page_size - 1) // page_size)
+            if lower in ("n", "next", "next-page", "next_page"):
+                self.settings_page = (self.settings_page + 1) % pages
+                return
+            if lower in ("p", "prev", "previous", "prev-page", "prev_page"):
+                self.settings_page = (self.settings_page - 1) % pages
+                return
             chosen = None
             if lower.isdigit() and 1 <= int(lower) <= len(models):
                 chosen = models[int(lower) - 1]
@@ -2798,34 +3478,120 @@ class TuiApp:
                 self._settings_choose_model(chosen)
             else:
                 self._set_notice(
-                    f"Choose a model number 1-{len(models)} for {family}.",
+                    f"Choose a model 1-{len(models)} for {family}"
+                    + (" (n/p for pages)." if pages > 1 else "."),
+                    "warning")
+            return
+        if self.screen == "settings_overlay_groups":
+            groups = self._settings_overlay_groups()
+            chosen = None
+            if lower.isdigit() and 1 <= int(lower) <= len(groups):
+                chosen = groups[int(lower) - 1]
+            else:
+                for group in groups:
+                    if lower == group[0].lower():
+                        chosen = group
+                        break
+            if chosen:
+                key, title, _entries = chosen
+                self.settings_overlay_group = key
+                self.settings_page = 0
+                self.screen = "settings_overlay_repo"
+                self._set_notice(
+                    f"Choose an overlay for {title} (unmeasured).", "info")
+            else:
+                self._set_notice(
+                    f"Choose an overlay group 1-{len(groups)}.", "warning")
+            return
+        if self.screen == "settings_overlay_repo":
+            entries = self._settings_overlay_group_entries(
+                self.settings_overlay_group or "")
+            page_size = self._settings_overlay_page_size()
+            pages = max(1, (len(entries) + page_size - 1) // page_size)
+            if lower in ("n", "next", "next-page", "next_page"):
+                self.settings_page = (self.settings_page + 1) % pages
+                return
+            if lower in ("p", "prev", "previous", "prev-page", "prev_page"):
+                self.settings_page = (self.settings_page - 1) % pages
+                return
+            chosen = None
+            if lower.isdigit() and 1 <= int(lower) <= len(entries):
+                chosen = entries[int(lower) - 1]
+            else:
+                for entry in entries:
+                    if lower in (entry["repo"].lower(),
+                                 entry["variant"].lower()):
+                        chosen = entry
+                        break
+            if chosen:
+                self._settings_choose_overlay(chosen)
+            else:
+                self._set_notice(
+                    f"Choose an overlay 1-{len(entries)}"
+                    + (" (n/p for pages)." if pages > 1 else "."),
                     "warning")
             return
         if self.screen == "settings_context":
+            if lower in ("5", "c", "custom", "custom-context",
+                         "custom_context"):
+                self._settings_open_text_screen(
+                    "settings_context_custom",
+                    "Enter a context token count 1024-1048576 (for example "
+                    "98304 or 96K).")
+                return
             chosen = None
-            if lower.isdigit():
-                num = int(lower)
-                if 1 <= num <= len(TUI_CONTEXT_PRESETS):
-                    chosen = TUI_CONTEXT_PRESETS[num - 1][0]
-                elif 1024 <= num <= 1048576:
-                    chosen = num
+            try:
+                if lower.isdigit():
+                    num = int(lower)
+                    if 1 <= num <= len(TUI_CONTEXT_PRESETS):
+                        chosen = TUI_CONTEXT_PRESETS[num - 1][0]
+                    elif 1024 <= num <= 1048576:
+                        chosen = num
+                elif lower.endswith("k") or "/" in lower:
+                    chosen = _tui_parse_context_input(value)
+            except ValueError:
+                chosen = None
             if chosen is not None:
                 self._settings_choose_context(chosen)
             else:
                 self._set_notice(
-                    f"Choose 1-{len(TUI_CONTEXT_PRESETS)} or a context 1024-1048576.",
-                    "warning")
+                    f"Choose 1-{len(TUI_CONTEXT_PRESETS)} or 5 Custom for a "
+                    "context 1024-1048576.", "warning")
             return
         if self.screen == "settings_budget":
+            if lower in ("3", "c", "custom", "custom-budget",
+                         "custom_budget") and \
+                    (self.settings_draft or {}).get("plan") != "free":
+                self._settings_open_text_screen(
+                    "settings_budget_custom",
+                    "Enter soft/hard CU budget, for example soft=15 hard=30 "
+                    "or 15 30.")
+                return
             mapping = {"1": (5, 10), "light": (5, 10),
                        "2": (20, 40), "standard": (20, 40)}
             values = mapping.get(lower)
             if values:
                 self._settings_choose_budget(values[0], values[1])
+                return
+            if (self.settings_draft or {}).get("plan") != "free":
+                try:
+                    soft, hard = _tui_parse_budget_input(value)
+                except ValueError as exc:
+                    self._set_notice(
+                        f"Choose 1 Light, 2 Standard, or 3 Custom: {exc}.",
+                        "warning")
+                    return
+                self._settings_choose_budget(soft, hard)
             else:
                 self._set_notice("Choose 1 Light or 2 Standard.", "warning")
             return
         if self.screen == "settings_caps":
+            if lower in ("5", "c", "custom", "custom-caps", "custom_caps"):
+                self._settings_open_text_screen(
+                    "settings_caps_custom",
+                    "Enter idle and wall caps, for example idle=45m wall=3h "
+                    "or 45m 3h.")
+                return
             mapping = {
                 "1": (15, 60), "short": (15, 60),
                 "2": (30, 180), "standard": (30, 180),
@@ -2835,10 +3601,15 @@ class TuiApp:
             values = mapping.get(lower)
             if values:
                 self._settings_choose_caps(values[0], values[1])
-            else:
+                return
+            try:
+                idle, wall = _tui_parse_caps_input(value)
+            except ValueError as exc:
                 self._set_notice(
-                    f"Choose 1-{len(TUI_CAPS_PRESETS)} for idle/wall caps.",
-                    "warning")
+                    f"Choose 1-{len(TUI_CAPS_PRESETS)}, 5 Custom, or enter "
+                    f"idle/wall caps: {exc}.", "warning")
+                return
+            self._settings_choose_caps(idle, wall)
             return
 
     def foreground_verify(self) -> None:
@@ -3267,7 +4038,7 @@ class TuiApp:
         if self.screen == "quitting_stop":
             return
         if self.screen.startswith("settings"):
-            self._handle_settings_line(lower)
+            self._handle_settings_line(line)
             self._dirty = True
             return
         if self.screen == "confirm_quit":
@@ -3375,18 +4146,19 @@ class TuiApp:
         return entries
 
     def _action_input_entries(self, cols: int, *, how_ansi: str,
-                              how_plain: str) -> list:
+                              how_plain: str, input_label: str = "Action",
+                              ansi_buffer: bool = False) -> list:
         entries = [self._section_entry("ACTION INPUT", cols, "essential")]
         if self.terminal.ansi:
             how = how_ansi
-            typed = ""
+            typed = _safe(self.input_buffer, 80) if ansi_buffer else ""
         else:
             how = how_plain
             typed = _safe(self.line_buffer, 80)
         entries += self._indented_entries(how, cols, indent=2,
                                           style="dim", group="essential")
         entries.append(("input",
-                        f"  Action: [ {typed if typed else '_'} ]",
+                        f"  {input_label}: [ {typed if typed else '_'} ]",
                         "essential"))
         return entries
 
@@ -3698,7 +4470,8 @@ class TuiApp:
         return entries
 
     def _settings_screen(self, title: str, body: list, cols: int, *,
-                         how_ansi: str, how_plain: str) -> list:
+                         how_ansi: str, how_plain: str,
+                         text_input: bool = False) -> list:
         entries = [
             ("title", "Colab Controller — Terminal UI", "normal"),
             ("warning", "[WARNING] " + BILLING_WARNING, "normal"),
@@ -3706,7 +4479,9 @@ class TuiApp:
         ]
         entries.extend(body)
         entries.extend(self._action_input_entries(
-            cols, how_ansi=how_ansi, how_plain=how_plain))
+            cols, how_ansi=how_ansi, how_plain=how_plain,
+            input_label="Input" if text_input else "Action",
+            ansi_buffer=text_input))
         entries.extend(self._notice_entries(cols))
         return entries
 
@@ -3747,6 +4522,17 @@ class TuiApp:
                 "Model:", f"{draft['family']} / {draft['model']} @ context "
                 f"{self._settings_context_text(draft['context'])}", cols,
                 group="essential")
+            if draft.get("override_repo"):
+                variant = draft.get("override_variant", "")
+                label = (f"{draft['override_repo']} [{variant}]" if variant
+                         else draft["override_repo"])
+                if draft.get("override_sha256"):
+                    label += f" · sha256 {draft['override_sha256'][:12]}…"
+                else:
+                    label += " · auto checksum"
+                body += self._field_entries(
+                    "Overlay:", f"{label} — uncensored/custom (unmeasured)",
+                    cols, group="essential")
             body += self._field_entries("Budget:", budget_text, cols,
                                         group="normal")
             body += self._field_entries("Caps:", f"idle {idle} · wall {wall}",
@@ -3757,7 +4543,7 @@ class TuiApp:
                 group="normal")
             body += self._settings_option_lines([
                 ("1 Account type / GPU", "4 CU budget"),
-                ("2 Model", "5 Idle / wall caps"),
+                ("2 Model / overlay", "5 Idle / wall caps"),
                 ("3 Context", "6 Review & apply changes"),
                 ("b / Esc Back to home (discard all changes)", ""),
             ], cols)
@@ -3790,6 +4576,7 @@ class TuiApp:
                            "or esc/cancel, then press Enter."))
         if self.screen == "settings_family":
             families = self._settings_families()
+            overlay_active = bool(draft.get("override_repo"))
             body = []
             body += self._field_entries(
                 "Account:", TUI_PLANS[draft["plan"]]["label"], cols,
@@ -3797,22 +4584,41 @@ class TuiApp:
             body += self._field_entries(
                 "Current:", f"{draft['family']} / {draft['model']}", cols,
                 group="normal")
+            if overlay_active:
+                variant = draft.get("override_variant", "")
+                overlay_label = draft["override_repo"] + (
+                    f" [{variant}]" if variant else "")
+                body += self._field_entries(
+                    "Overlay:", f"{overlay_label} (unmeasured)", cols,
+                    group="normal")
             for idx, family in enumerate(families, 1):
                 note = TUI_FAMILY_NOTES.get(family, "")
                 body += self._indented_entries(
                     f"{idx} {family}" + (f" — {note}" if note else ""),
                     cols, indent=2, group="essential")
-            body.append(("", "  b Back to settings   Esc Cancel all changes",
-                         "essential"))
+            body += self._settings_option_lines([
+                ("u Uncensored / abliterated catalog",
+                 "c Custom HF GGUF overlay"),
+                ("0 Clear overlay" + (" (active)" if overlay_active
+                                      else " (none set)"),
+                 "b Back to settings · Esc Cancel all"),
+            ], cols)
             return self._settings_screen(
                 "SETTINGS — MODEL FAMILY", body, cols,
-                how_ansi=("How: type a family number; b = back; Esc = cancel "
-                          "all changes."),
-                how_plain=("How: type a family number (or family id), b/back, "
-                           "or esc/cancel, then press Enter."))
+                how_ansi=("How: type 1-8 for family; u = uncensored catalog; "
+                          "c = custom overlay; 0 = clear overlay; b = back; "
+                          "Esc = cancel all changes."),
+                how_plain=("How: type a family number/id, u/uncensored, "
+                           "c/custom, 0/clear, b/back, or esc/cancel, then "
+                           "press Enter."))
         if self.screen == "settings_model":
             family = self.settings_family or draft["family"]
             models = self._settings_models(family)
+            page_size = self._settings_model_page_size()
+            pages = max(1, (len(models) + page_size - 1) // page_size)
+            page = max(0, min(self.settings_page, pages - 1))
+            start = page * page_size
+            visible = models[start:start + page_size]
             body = []
             body += self._field_entries(
                 "Account:", TUI_PLANS[draft["plan"]]["label"], cols,
@@ -3824,21 +4630,38 @@ class TuiApp:
                     "Current:", f"{draft['model']} @ context "
                     f"{self._settings_context_text(draft['context'])}", cols,
                     group="normal")
-            for idx, model in enumerate(models, 1):
+            if draft.get("override_repo"):
+                body += self._field_entries(
+                    "Overlay:", f"{draft['override_repo']} (replaced when you "
+                    "choose an official model)", cols, group="normal")
+            for offset, model in enumerate(visible):
+                idx = start + offset + 1
                 ctx = _tui_default_context(family, model, draft["gpu"])
                 mark = (" [current]" if draft["family"] == family
                         and draft["model"] == model else "")
+                detail = TUI_MODEL_DETAILS.get((family, model), "")
+                line = (f"{idx} {family} / {model} @ "
+                        f"{self._settings_context_text(ctx)}{mark}")
+                if detail:
+                    line += f" — {detail}"
                 body += self._indented_entries(
-                    f"{idx} {family} / {model} @ {self._settings_context_text(ctx)}"
-                    f"{mark}", cols, indent=2, group="essential")
-            body.append(("", "  b Back to families   Esc Cancel all changes",
-                         "essential"))
+                    line, cols, indent=2, group="essential")
+            if pages > 1:
+                body += self._indented_entries(
+                    f"Page {page + 1}/{pages} — n next page · p previous page",
+                    cols, indent=2, style="dim", group="essential")
+            body.append(("", "  b Back to families · "
+                         + (f"Page {page + 1}/{pages} · " if pages > 1 else "")
+                         + "Esc Cancel all changes", "essential"))
+            page_help_ansi = " or n/p for pages" if pages > 1 else ""
+            page_help_plain = ", n/next or p/prev page" if pages > 1 else ""
             return self._settings_screen(
                 "SETTINGS — MODEL", body, cols,
-                how_ansi=("How: type a model number; b = back; Esc = cancel "
-                          "all changes."),
-                how_plain=("How: type a model number (or family/model id), "
-                           "b/back, or esc/cancel, then press Enter."))
+                how_ansi=(f"How: type a model number{page_help_ansi}; b = back; "
+                          "Esc = cancel all changes."),
+                how_plain=(f"How: type a model number{page_help_plain} (or "
+                           "family/model id), b/back, or esc/cancel, then "
+                           "press Enter."))
         if self.screen == "settings_context":
             body = []
             body += self._field_entries(
@@ -3851,12 +4674,15 @@ class TuiApp:
                 mark = " [current]" if int(ctx) == int(draft["context"]) else ""
                 body += self._indented_entries(
                     f"{idx} {label}{mark}", cols, indent=2, group="essential")
+            body += self._indented_entries(
+                "5 Custom — enter a token count 1024-1048576 (e.g. 98304 or 96K)",
+                cols, indent=2, group="essential")
             body.append(("", "  b Back to settings   Esc Cancel all changes",
                          "essential"))
             return self._settings_screen(
                 "SETTINGS — CONTEXT", body, cols,
-                how_ansi="How: type 1-4; b = back; Esc = cancel all changes.",
-                how_plain=("How: type 1-4 (or a token count 1024-1048576), "
+                how_ansi=("How: type 1-5; b = back; Esc = cancel all changes."),
+                how_plain=("How: type 1-5 (or a token count like 98304/96K), "
                            "b/back, or esc/cancel, then press Enter."))
         if self.screen == "settings_budget":
             body = []
@@ -3879,15 +4705,18 @@ class TuiApp:
                     body += self._indented_entries(
                         f"{idx} {label}{mark}", cols, indent=2,
                         group="essential")
+                body += self._indented_entries(
+                    "3 Custom — enter soft/hard CU budget (e.g. soft=15 hard=30)",
+                    cols, indent=2, group="essential")
             body.append(("", "  b Back to settings   Esc Cancel all changes",
                          "essential"))
             return self._settings_screen(
                 "SETTINGS — CU BUDGET", body, cols,
-                how_ansi=("How: type 1-2; b = back; Esc = cancel all changes."
+                how_ansi=("How: type 1-3; b = back; Esc = cancel all changes."
                           if draft["plan"] != "free" else
                           "How: b = back; Esc = cancel all changes."),
-                how_plain=("How: type 1-2 (or light/standard), b/back, or "
-                           "esc/cancel, then press Enter."
+                how_plain=("How: type 1-3 (or light/standard, or soft=15 "
+                           "hard=30), b/back, or esc/cancel, then press Enter."
                            if draft["plan"] != "free" else
                            "How: type b/back or esc/cancel, then press Enter."))
         if self.screen == "settings_caps":
@@ -3902,13 +4731,171 @@ class TuiApp:
                         else "")
                 body += self._indented_entries(
                     f"{idx} {label}{mark}", cols, indent=2, group="essential")
+            body += self._indented_entries(
+                "5 Custom — enter idle/wall durations (e.g. idle=45m wall=3h "
+                "or 45m 3h)", cols, indent=2, group="essential")
             body.append(("", "  b Back to settings   Esc Cancel all changes",
                          "essential"))
             return self._settings_screen(
                 "SETTINGS — IDLE / WALL CAPS", body, cols,
-                how_ansi="How: type 1-4; b = back; Esc = cancel all changes.",
-                how_plain=("How: type 1-4 (or short/standard/long/no_idle), "
+                how_ansi=("How: type 1-5; b = back; Esc = cancel all changes."),
+                how_plain=("How: type 1-5 (or short/standard/long/no_idle or "
+                           "idle=45m wall=3h), b/back, or esc/cancel, then "
+                           "press Enter."))
+        if self.screen == "settings_caps_custom":
+            body = []
+            body += self._field_entries(
+                "Current:", f"idle {draft['idle_min']}m · wall "
+                f"{draft['max_session_min']}m", cols, group="normal")
+            body += self._field_entries(
+                "Format:", "idle=45m wall=3h (or 45m 3h); durations accept "
+                "m/h/d like 90m, 1h30m, 7d", cols, group="normal")
+            body += self._field_entries(
+                "Limits:", "idle 0-10080 min (0 disables idle stop); wall "
+                "1-10080 min; idle <= wall when enabled", cols, group="normal")
+            return self._settings_screen(
+                "SETTINGS — IDLE / WALL CAPS (CUSTOM)", body, cols,
+                how_ansi=("How: type idle/wall caps; Enter = apply; Backspace "
+                          "= edit; empty Enter = back; Esc = cancel all changes."),
+                how_plain=("How: type idle/wall caps then press Enter (empty "
+                           "Enter = back); Esc/cancel discards all changes."),
+                text_input=True)
+        if self.screen == "settings_context_custom":
+            body = []
+            body += self._field_entries(
+                "Model:", f"{draft['family']} / {draft['model']}", cols,
+                group="normal")
+            body += self._field_entries(
+                "Current:", self._settings_context_text(draft["context"]),
+                cols, group="normal")
+            body += self._field_entries(
+                "Format:", "token count 1024-1048576 (for example 98304 or 96K)",
+                cols, group="normal")
+            return self._settings_screen(
+                "SETTINGS — CONTEXT (CUSTOM)", body, cols,
+                how_ansi=("How: type a token count; Enter = apply; Backspace "
+                          "= edit; empty Enter = back; Esc = cancel all changes."),
+                how_plain=("How: type a token count then press Enter (empty "
+                           "Enter = back); Esc/cancel discards all changes."),
+                text_input=True)
+        if self.screen == "settings_budget_custom":
+            body = []
+            body += self._field_entries(
+                "Account:", TUI_PLANS[draft["plan"]]["label"], cols,
+                group="normal")
+            body += self._field_entries(
+                "Current:", f"{draft['soft']} CU soft / {draft['hard']} CU hard",
+                cols, group="normal")
+            body += self._field_entries(
+                "Format:", "soft=15 hard=30 (or 15 30); soft >= 0, hard >= 1, "
+                "soft <= hard; local stop thresholds only", cols,
+                group="normal")
+            return self._settings_screen(
+                "SETTINGS — CU BUDGET (CUSTOM)", body, cols,
+                how_ansi=("How: type soft/hard CU budget; Enter = apply; "
+                          "Backspace = edit; empty Enter = back; Esc = cancel "
+                          "all changes."),
+                how_plain=("How: type soft/hard CU budget then press Enter "
+                           "(empty Enter = back); Esc/cancel discards all "
+                           "changes."),
+                text_input=True)
+        if self.screen == "settings_overlay_groups":
+            groups = self._settings_overlay_groups()
+            body = []
+            body += self._field_entries(
+                "Account:", TUI_PLANS[draft["plan"]]["label"], cols,
+                group="normal")
+            if draft.get("override_repo"):
+                body += self._field_entries(
+                    "Overlay:", f"{draft['override_repo']} (active, unmeasured)",
+                    cols, group="normal")
+            for idx, (_key, title, entries) in enumerate(groups, 1):
+                body += self._indented_entries(
+                    f"{idx} {title} ({len(entries)} overlay"
+                    f"{'s' if len(entries) != 1 else ''})",
+                    cols, indent=2, group="essential")
+            body.append(("", "  Catalog: MODELS.md uncensored/abliterated list "
+                         "(all unmeasured)", "essential"))
+            body.append(("", "  b Back to families   Esc Cancel all changes",
+                         "essential"))
+            return self._settings_screen(
+                "SETTINGS — UNCENSORED / ABLITERATED OVERLAYS", body, cols,
+                how_ansi=("How: type a group number; b = back; Esc = cancel "
+                          "all changes."),
+                how_plain=("How: type a group number (or group id), b/back, "
+                           "or esc/cancel, then press Enter."))
+        if self.screen == "settings_overlay_repo":
+            group_key = self.settings_overlay_group or ""
+            group = TUI_OVERLAY_GROUPS.get(group_key) or {}
+            entries = self._settings_overlay_group_entries(group_key)
+            page_size = self._settings_overlay_page_size()
+            pages = max(1, (len(entries) + page_size - 1) // page_size)
+            page = max(0, min(self.settings_page, pages - 1))
+            start = page * page_size
+            visible = entries[start:start + page_size]
+            body = []
+            body += self._field_entries(
+                "Account:", TUI_PLANS[draft["plan"]]["label"], cols,
+                group="normal")
+            body += self._field_entries(
+                "Group:", group.get("title", group_key), cols, group="normal")
+            if draft.get("override_repo"):
+                body += self._field_entries(
+                    "Overlay:", f"{draft['override_repo']} (active, unmeasured)",
+                    cols, group="normal")
+            for offset, entry in enumerate(visible):
+                idx = start + offset + 1
+                family, model, ctx = self._settings_overlay_base(entry)
+                mark = (" [current]" if draft.get("override_repo") == entry["repo"]
+                        and draft.get("override_variant") == entry["variant"]
+                        else "")
+                body += self._indented_entries(
+                    f"{idx} {entry['repo']}{mark}", cols, indent=2,
+                    group="essential")
+                body += self._indented_entries(
+                    f"variant {entry['variant']} · base {family}/{model} @ "
+                    f"{self._settings_context_text(ctx)} — {entry.get('note', '')}",
+                    cols, indent=4, style="dim", group="normal")
+            if pages > 1:
+                body += self._indented_entries(
+                    f"Page {page + 1}/{pages} — n next page · p previous page",
+                    cols, indent=2, style="dim", group="essential")
+            body.append(("", "  b Back to groups · "
+                         + (f"Page {page + 1}/{pages} · " if pages > 1 else "")
+                         + "Esc Cancel all changes", "essential"))
+            page_help_ansi = " or n/p for pages" if pages > 1 else ""
+            page_help_plain = ", n/next or p/prev page" if pages > 1 else ""
+            return self._settings_screen(
+                "SETTINGS — UNCENSORED / ABLITERATED OVERLAY", body, cols,
+                how_ansi=(f"How: type an overlay number{page_help_ansi}; b = "
+                          "back; Esc = cancel all changes."),
+                how_plain=(f"How: type an overlay number{page_help_plain}, "
                            "b/back, or esc/cancel, then press Enter."))
+        if self.screen == "settings_overlay_custom":
+            body = []
+            body += self._field_entries(
+                "Account:", TUI_PLANS[draft["plan"]]["label"], cols,
+                group="normal")
+            body += self._field_entries(
+                "Base:", f"{draft['family']} / {draft['model']} @ "
+                f"{self._settings_context_text(draft['context'])}", cols,
+                group="normal")
+            body += self._field_entries(
+                "Format:", "owner/repo [variant] [sha256] — e.g. "
+                "some-org/some-GGUF Q4_K_M", cols, group="normal")
+            body += self._field_entries(
+                "Notes:", "same-architecture GGUF overlay; unmeasured; "
+                "checksum must resolve unless OVERRIDE_ALLOW_UNVERIFIED is set "
+                "manually; use 0 Clear overlay to remove", cols, group="normal")
+            return self._settings_screen(
+                "SETTINGS — CUSTOM HF GGUF OVERLAY", body, cols,
+                how_ansi=("How: type owner/repo [variant] [sha256]; Enter = "
+                          "apply; Backspace = edit; empty Enter = back; Esc = "
+                          "cancel all changes."),
+                how_plain=("How: type owner/repo [variant] [sha256] then press "
+                           "Enter (empty Enter = back); Esc/cancel discards all "
+                           "changes."),
+                text_input=True)
         # settings_review (and any future settings screen falls back here)
         diff = self.settings_diff()
         body = []
@@ -3919,6 +4906,13 @@ class TuiApp:
             "Model:", f"{draft['family']} / {draft['model']} @ context "
             f"{self._settings_context_text(draft['context'])}", cols,
             group="normal")
+        if draft.get("override_repo"):
+            variant = draft.get("override_variant", "")
+            label = (f"{draft['override_repo']} [{variant}]" if variant
+                     else draft["override_repo"])
+            body += self._field_entries(
+                "Overlay:", f"{label} (unmeasured uncensored/custom)",
+                cols, group="normal")
         if not diff:
             body += self._indented_entries(
                 "No pending changes. Return to settings with b.", cols,
@@ -3945,6 +4939,32 @@ class TuiApp:
                     "Warning: IDLE_MIN=0 disables idle stop; the wall cap or "
                     "manual Stop is the backstop.", cols, indent=2,
                     style="warn", group="normal")
+        if draft.get("override_repo"):
+            if draft["family"] == "gemma4":
+                body += self._indented_entries(
+                    "Warning: Gemma 4 requires POLY_KV=int8 or int8k in "
+                    "colab.env; the harness default q8_0 is not Gemma 4's KV "
+                    "format.", cols, indent=2, style="warn", group="normal")
+            if draft.get("override_sha256"):
+                body += self._indented_entries(
+                    "Overlay checksum pinned to OVERRIDE_SHA256; official base "
+                    "shard stays per KEEP_ORIGINAL.", cols, indent=2,
+                    style="dim", group="normal")
+            else:
+                body += self._indented_entries(
+                    "Overlay checksum resolves from SHA256SUMS.txt/SHA256SUMS "
+                    "or HF LFS metadata; bootstrap refuses if none is found.",
+                    cols, indent=2, style="dim", group="normal")
+            if draft.get("override_allow_unverified"):
+                body += self._indented_entries(
+                    "Warning: OVERRIDE_ALLOW_UNVERIFIED=true accepts "
+                    "unverified overlay files (risk).", cols, indent=2,
+                    style="warn", group="normal")
+        elif draft["family"] == "gemma4":
+            body += self._indented_entries(
+                "Warning: Gemma 4 requires POLY_KV=int8 or int8k in colab.env; "
+                "the harness default q8_0 is not Gemma 4's KV format.", cols,
+                indent=2, style="warn", group="normal")
         if self.settings_apply_in_progress:
             body.append(("warn", "  Applying settings to colab.env...",
                          "essential"))

@@ -373,8 +373,9 @@ an `INPUT` hint is shown) for the account/plan, paid GPU (T4 or L4 with
 `COLABCTL_PLAIN_MENU=1` falls back to numbered prompts with an explicit
 `INPUT: type a number ... and press Enter` line. The TUI also has its own
 native styled Settings screens (action `7 Settings (plan/GPU/model/limits)`)
-for changing the account type, model/context, CU budget and idle/wall caps
-when the session is stopped; see [Terminal UI](#terminal-ui-colabctl-app).
+for changing the account type, model/overlay/context, CU budget and idle/wall
+caps (including custom text entry) when the session is stopped; see
+[Terminal UI](#terminal-ui-colabctl-app).
 Setup keeps the previous file as
 `colab.env.bak` (mode 0600). `./colabctl setup --restore` restores that backup
 and refuses symlinks. Noninteractive flags: `--plan free|paid-t4|paid-l4`,
@@ -614,12 +615,15 @@ trunk overlay**:
    `--plan free --model inkling/UD-Q2_K_XL`).
 2. Point at the Hugging Face repository containing the ready-made GGUF
    (`owner/repo`); private/gated repositories need `HF_TOKEN` in `colab.env`.
-3. Edit `colab.env` directly — `OVERRIDE_*` keys are not in `config set`'s
-   allowlist — setting `OVERRIDE_HF_REPO`, `OVERRIDE_VARIANT` (path prefix or
-   filename/quant selector such as `Q4_K_M`), and optionally
-   `OVERRIDE_SHA256` (empty means resolve from `SHA256SUMS.txt`,
-   `SHA256SUMS`, or HF LFS metadata; unresolved checksums are refused; pin the
-   hash for uncurated repos whose files may change).
+3. Set the overlay either in TUI Settings (`7` → `2 Model / overlay` → `c`
+   Custom HF GGUF overlay, entering `owner/repo [variant] [sha256]`, then
+   `6 Review & apply`; `0` clears it) or by editing `colab.env` directly —
+   `OVERRIDE_*` keys remain outside `config set`'s allowlist — setting
+   `OVERRIDE_HF_REPO`, `OVERRIDE_VARIANT` (path prefix or filename/quant
+   selector such as `Q4_K_M`), and optionally `OVERRIDE_SHA256` (empty means
+   resolve from `SHA256SUMS.txt`, `SHA256SUMS`, or HF LFS metadata; unresolved
+   checksums are refused; pin the hash for uncurated repos whose files may
+   change).
 4. Run `./colabctl doctor` then `./colabctl start`. Bootstrap resolves the
    file, verifies SHA-256 before replacing anything, keeps the official file
    as `*.gguf.official`, and logs the result; check `./colabctl logs` if needed.
@@ -788,14 +792,30 @@ Screens/actions:
 - **Settings (action 7):** native TUI screens in the same sectioned
   style/`ACTION INPUT` box (no foreground setup wizard) for changing account
   type (Free-shaped vs Paid T4/L4), model family/model, context, CU budget
-  and idle/wall caps. `6 Review & apply` shows the pending `colab.env` diff
-  and actions `1/y Apply`, `2/b Back` (keep pending changes), and
-  `3/n Cancel` (discard all changes and return home); `Esc` cancels the whole
-  settings flow and discards changes on any settings screen, and `b` goes back
-  one level. Apply writes through fixed-argv `colabctl config apply --json`
-  (validated JSON on stdin, backup kept as `colab.env.bak`), then returns home
-  and reloads config/status/cost/auth. It is disabled while the session is
-  live, starting, stopping or status has not loaded yet.
+  and idle/wall caps. The model picker lists every family/tier in
+  [MODELS.md](MODELS.md) with its size and measured/upstream-estimated/
+  unmeasured note (paginated with `n`/`p` on short terminals); the family
+  screen also offers `u` for the curated uncensored/abliterated overlay
+  catalog from `MODELS.md`, `c` for a custom Hugging Face GGUF overlay
+  (`owner/repo [variant] [sha256]`, on the current base family/model), and
+  `0` to clear an active overlay. Overlay selections are unmeasured, clear
+  `OVERRIDE_SHA256`, set `OVERRIDE_ALLOW_UNVERIFIED=false`, and show
+  checksum/Gemma-4 KV caveats in review. Context, CU budget and idle/wall caps
+  screens have a `Custom` text-entry option (`5`/`3`/`5`); caps accept
+  `idle=45m wall=3h` or `45m 3h` (minutes or `m`/`h`/`d` durations, idle
+  `0-10080`, wall `1-10080`, idle <= wall when enabled); typed custom input
+  shares the `ACTION INPUT` box (`Input: [ ... ]`), empty Enter backs out and
+  `Esc` still discards all changes. `6 Review & apply` shows the pending
+  `colab.env` diff and actions `1/y Apply`, `2/b Back` (keep pending changes),
+  and `3/n Cancel` (discard all changes and return home); `Esc` cancels the
+  whole settings flow and discards changes on any settings screen, and `b`
+  goes back one level. Apply writes through fixed-argv
+  `colabctl config apply --json` (validated allowlisted non-secret JSON on
+  stdin, including safe `OVERRIDE_*`/`KEEP_ORIGINAL` overlay keys; backup kept
+  as `colab.env.bak`), then returns home and reloads config/status/cost/auth.
+  Manual upstream families outside `KNOWN_MODELS`, secrets and local GGUF
+  uploads stay manual `colab.env`/`colabctl shell` paths. It is disabled while
+  the session is live, starting, stopping or status has not loaded yet.
 - **Auth:** shows the exact separate-terminal command (`colab usage`), a
   **Retry** action that only re-runs the read-only `colabctl auth --json` probe,
   and an explicit **Foreground verify auth** action (`colabctl auth --verify`)

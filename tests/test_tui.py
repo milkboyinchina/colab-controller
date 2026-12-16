@@ -754,6 +754,366 @@ class SettingsActionTests(TuiBase):
         self.assertIsNone(app.settings_draft)
         self.assertIn("Settings cancelled", app.notice)
 
+    def test_settings_model_catalog_covers_known_models_and_overlays(self):
+        import setup_wizard as sw
+        for family, models in sw.KNOWN_MODELS.items():
+            self.assertIn(family, tui.TUI_MODEL_FAMILIES)
+            self.assertEqual(set(tui.TUI_MODEL_FAMILIES[family]), set(models))
+            for model in models:
+                self.assertIn((family, model), tui.TUI_MODEL_DETAILS)
+                detail = tui.TUI_MODEL_DETAILS[(family, model)]
+                self.assertRegex(detail, r"GB|unmeasured|measured")
+        self.assertEqual(
+            tui.TUI_MODEL_FAMILIES["qwen4"],
+            ["UD-Q2_K_XL", "UD-IQ2_XS", "UD-Q3_K_XL", "UD-IQ4_XS",
+             "UD-Q4_K_XL", "UD-Q6_K_XL", "UD-Q8_K_XL"])
+        repos = {
+            entry["repo"]
+            for group in tui.TUI_OVERLAY_GROUPS.values()
+            for entry in group["entries"]
+        }
+        for repo in (
+            "SC117/Qwen4-35B-A3B-abliterated-GSQ-RCO-GGUF",
+            "huihui-ai/Huihui-Qwen4-35B-A3B-abliterated-GGUF",
+            "SC117/Inkling-2-Mini-abliterated-FIT-GGUF",
+            "jimbothigpen/Inkling-2-Mini-Caveling-Abliterated-GSQ-RCO-GGUF",
+            "huihui-ai/Huihui-Inkling-2-Mini-abliterated-GGUF",
+            "orcarouter/Inkling-2-Mini-abliterated-GGUF",
+            "AtomicChat/LFM2.5-24B-A2B-Uncensored-GGUF",
+            "OS-Software/LFM2.5-24B-A2B-Uncensored-Heretic-GGUF",
+            "mradermacher/LFM2.5-24B-A2B-uncensored-GGUF",
+            "HauhauCS/Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive",
+            "llmfan46/Qwen3.6-35B-A3B-uncensored-heretic-Native-MTP-Preserved-GGUF",
+            "huihui-ai/Huihui-Qwen3.6-35B-A3B-abliterated-MTP-GGUF",
+            "SC117/Qwen3.6-35B-A3B-uncensored-heretic-Native-MTP-Preserved-APEX-GGUF",
+            "gbuzhf/Ornith-1.5-35B-A3B-Abliterated-MTP-UD-APEX-GGUF",
+            "PocketAiHub/Ornith-1.5-35B-A3B-Abliterated-GGUF",
+            "mradermacher/Ornith-1.5-35B-A3B-abliterated-GGUF",
+            "HauhauCS/Gemma4-26B-A4B-QAT-Uncensored-HauhauCS-Balanced-MTP",
+            "HauhauCS/Gemma4-26B-A4B-Uncensored-HauhauCS-Balanced",
+        ):
+            self.assertIn(repo, repos)
+
+    def test_settings_model_details_and_pagination(self):
+        term = fakes.FakeTerminal(ansi=False, size=(80, 24))
+        app, _runner = self._stopped_app(terminal=term)
+        app.handle_input_chunk("7\n2\n1\n")
+        self.assertEqual(app.screen, "settings_model")
+        text = app.render()
+        self.assertIn("1 qwen4 / UD-Q2_K_XL", text)
+        self.assertIn("27.7 GB · measured", text)
+        self.assertIn("Page 1/2", text)
+        self.assertNotIn("7 qwen4 / UD-Q8_K_XL", text)
+        app.handle_input_chunk("n\n")
+        text = app.render()
+        self.assertIn("Page 2/2", text)
+        self.assertIn("7 qwen4 / UD-Q8_K_XL", text)
+        self.assertIn("62.3 GB · unmeasured", text)
+        app.handle_input_chunk("p\n")
+        self.assertIn("1 qwen4 / UD-Q2_K_XL", app.render())
+        app.handle_input_chunk("7\n")
+        self.assertEqual(app.screen, "settings")
+        self.assertEqual(app.settings_draft["model"], "UD-Q8_K_XL")
+        self.assertEqual(app.settings_draft["context"], 32768)
+
+        # Every family/model from MODELS.md is reachable in the menus.
+        app.handle_input_chunk("2\n")
+        self.assertEqual(app.screen, "settings_family")
+        text = app.render()
+        for family in ("qwen4", "qwen4-gsq", "tiel", "qwen36", "inkling",
+                       "lfm25", "gemma4", "ornith"):
+            self.assertIn(family, text)
+        self.assertIn("u Uncensored / abliterated catalog", text)
+        self.assertIn("c Custom HF GGUF overlay", text)
+        self.assertIn("0 Clear overlay", text)
+        app.handle_input_chunk("2\n")
+        self.assertEqual(app.screen, "settings_model")
+        self.assertIn("qwen4-gsq / IQ2_S", app.render())
+        self.assertIn("35.1 GB · unmeasured", app.render())
+
+    def test_settings_caps_custom_input_ansi_and_plain(self):
+        app, _runner = self._stopped_app()
+        app.handle_input_chunk("7")
+        app.handle_input_chunk("5")
+        self.assertEqual(app.screen, "settings_caps")
+        self.assertIn("5 Custom", app.render())
+        app.handle_input_chunk("5")
+        self.assertEqual(app.screen, "settings_caps_custom")
+        self.assertIn("SETTINGS — IDLE / WALL CAPS (CUSTOM)", app.render())
+        self.assertIn("Input: [ _ ]", app.render())
+        app.handle_input_chunk("idle=45m wall=3h")
+        self.assertIn("Input: [ idle=45m wall=3h ]", app.render())
+        app.handle_input_chunk("\r")
+        self.assertEqual(app.screen, "settings")
+        self.assertEqual(app.settings_draft["idle_min"], 45)
+        self.assertEqual(app.settings_draft["max_session_min"], 180)
+        self.assertIn("Caps set to idle 45m / wall 180m", app.notice)
+
+        # Invalid custom input keeps the custom screen open with a warning.
+        app.handle_input_chunk("5")
+        app.handle_input_chunk("5")
+        app.handle_input_chunk("2h 30m\r")
+        self.assertEqual(app.screen, "settings_caps_custom")
+        self.assertIn("idle cap must not exceed wall cap", app.notice)
+        # Empty Enter goes back one level; Esc cancels/discards everything.
+        app.handle_input_chunk("\r")
+        self.assertEqual(app.screen, "settings_caps")
+        self.assertIsNotNone(app.settings_draft)
+        app.handle_input_chunk("5")
+        app.handle_input_chunk("\x1b")
+        self.assertEqual(app.screen, "home")
+        self.assertIsNone(app.settings_draft)
+        self.assertIn("Settings cancelled", app.notice)
+
+        term = fakes.FakeTerminal(ansi=False, size=(100, 40))
+        plain, _runner = self._stopped_app(terminal=term)
+        plain.handle_input_chunk("7\n5\n5\n")
+        self.assertEqual(plain.screen, "settings_caps_custom")
+        plain.handle_input_chunk("0 90m\n")
+        self.assertEqual(plain.screen, "settings")
+        self.assertEqual(plain.settings_draft["idle_min"], 0)
+        self.assertEqual(plain.settings_draft["max_session_min"], 90)
+        plain.handle_input_chunk("5\n")
+        self.assertEqual(plain.screen, "settings_caps")
+        plain.handle_input_chunk("45m 2h\n")
+        self.assertEqual(plain.screen, "settings")
+        self.assertEqual(plain.settings_draft["idle_min"], 45)
+        self.assertEqual(plain.settings_draft["max_session_min"], 120)
+        plain.handle_input_chunk("5\n5\n")
+        plain.handle_input_chunk("1h30m / 7d\n")
+        self.assertEqual(plain.settings_draft["idle_min"], 90)
+        self.assertEqual(plain.settings_draft["max_session_min"], 10080)
+
+        self.assertEqual(tui._tui_parse_caps_input("idle=1h30m wall=3h"),
+                         (90, 180))
+        self.assertEqual(tui._tui_parse_caps_input("0 / 2h"), (0, 120))
+        self.assertEqual(
+            tui._tui_parse_caps_input("wall_min=90m idle_min=30"), (30, 90))
+        for bad in ("", "idle=45m", "2h 30m", "5 8d", "abc 3h", "0 0"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    tui._tui_parse_caps_input(bad)
+
+    def test_settings_context_and_budget_custom_input(self):
+        app, _runner = self._stopped_app()
+        app.handle_input_chunk("7")
+        app.handle_input_chunk("3")
+        self.assertEqual(app.screen, "settings_context")
+        self.assertIn("5 Custom", app.render())
+        app.handle_input_chunk("5")
+        self.assertEqual(app.screen, "settings_context_custom")
+        app.handle_input_chunk("96K\r")
+        self.assertEqual(app.screen, "settings")
+        self.assertEqual(app.settings_draft["context"], 98304)
+        app.handle_input_chunk("3")
+        app.handle_input_chunk("5")
+        app.handle_input_chunk("512\r")  # below minimum
+        self.assertEqual(app.screen, "settings_context_custom")
+        self.assertIn("context must be 1024-1048576", app.notice)
+        app.handle_input_chunk("\x1b")
+        self.assertEqual(app.screen, "home")
+
+        app.handle_input_chunk("7")
+        app.handle_input_chunk("4")
+        self.assertEqual(app.screen, "settings_budget")
+        self.assertIn("3 Custom", app.render())
+        app.handle_input_chunk("3")
+        self.assertEqual(app.screen, "settings_budget_custom")
+        app.handle_input_chunk("soft=15 hard=30\r")
+        self.assertEqual(app.screen, "settings")
+        self.assertEqual(app.settings_draft["soft"], 15)
+        self.assertEqual(app.settings_draft["hard"], 30)
+        self.assertEqual(tui._tui_parse_budget_input("15 30"), (15, 30))
+        self.assertEqual(tui._tui_parse_budget_input("hard=40 soft=5"),
+                         (5, 40))
+        for bad in ("", "15", "30 15", "-1 10", "5 0", "a b"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    tui._tui_parse_budget_input(bad)
+
+    def test_settings_uncensored_overlay_catalog_apply_and_warnings(self):
+        app, runner = self._stopped_app()
+        runner.responses[("config", "apply", "--json")] = {
+            "schema_version": 1, "command": "config", "action": "apply",
+            "applied": True, "changed": True, "created": False,
+            "backup_created": True,
+            "keys": ["POLY_FAMILY", "POLY_MODEL", "POLY_CONTEXT",
+                     "OVERRIDE_HF_REPO", "OVERRIDE_VARIANT"],
+            "file": "colab.env",
+        }
+        app.handle_input_chunk("7")
+        app.handle_input_chunk("2")
+        self.assertIn("u Uncensored / abliterated catalog", app.render())
+        app.handle_input_chunk("u")
+        self.assertEqual(app.screen, "settings_overlay_groups")
+        text = app.render()
+        self.assertIn("qwen4 / qwen4-gsq", text)
+        self.assertIn("inkling", text)
+        self.assertIn("lfm25", text)
+        self.assertIn("qwen36", text)
+        self.assertIn("ornith", text)
+        self.assertIn("gemma4", text)
+        app.handle_input_chunk("2")  # inkling group
+        self.assertEqual(app.screen, "settings_overlay_repo")
+        text = app.render()
+        self.assertIn("SC117/Inkling-2-Mini-abliterated-FIT-GGUF", text)
+        self.assertIn("FIT-BALANCED-9G-IQ2_XXS", text)
+        self.assertIn("base inkling/UD-Q2_K_XL", text)
+        app.handle_input_chunk("1")
+        self.assertEqual(app.screen, "settings")
+        draft = app.settings_draft
+        self.assertEqual(draft["family"], "inkling")
+        self.assertEqual(draft["model"], "UD-Q2_K_XL")
+        self.assertEqual(draft["context"], 32768)
+        self.assertEqual(draft["override_repo"],
+                         "SC117/Inkling-2-Mini-abliterated-FIT-GGUF")
+        self.assertEqual(draft["override_variant"],
+                         "FIT-BALANCED-9G-IQ2_XXS")
+        self.assertEqual(draft["override_sha256"], "")
+        self.assertFalse(draft["override_allow_unverified"])
+        app.handle_input_chunk("6")
+        review = app.render()
+        self.assertIn("── SETTINGS — REVIEW & APPLY", review)
+        self.assertIn(
+            "OVERRIDE_HF_REPO: (unset) -> "
+            "SC117/Inkling-2-Mini-abliterated-FIT-GGUF", review)
+        self.assertIn(
+            "OVERRIDE_VARIANT: (unset) -> FIT-BALANCED-9G-IQ2_XXS", review)
+        self.assertIn("Overlay checksum resolves", review)
+        app.handle_input_chunk("y")
+        self.assertTrue(app.pump_until(
+            lambda: not app.settings_apply_in_progress and
+            app.screen == "home"))
+        payloads = [json.loads(text) for args, text in runner.json_inputs
+                    if args == ("config", "apply", "--json")]
+        self.assertEqual(len(payloads), 1)
+        updates = payloads[0]["updates"]
+        self.assertEqual(updates["POLY_FAMILY"], "inkling")
+        self.assertIn(updates.get("POLY_MODEL", "UD-Q2_K_XL"),
+                      ("UD-Q2_K_XL",))
+        self.assertEqual(updates["POLY_CONTEXT"], "32768")
+        self.assertEqual(updates["OVERRIDE_HF_REPO"],
+                         "SC117/Inkling-2-Mini-abliterated-FIT-GGUF")
+        self.assertEqual(updates["OVERRIDE_VARIANT"],
+                         "FIT-BALANCED-9G-IQ2_XXS")
+
+    def test_settings_custom_overlay_and_clear_existing_overlay(self):
+        app, _runner = self._stopped_app()
+        app.handle_input_chunk("7")
+        app.handle_input_chunk("2")
+        app.handle_input_chunk("c")
+        self.assertEqual(app.screen, "settings_overlay_custom")
+        self.assertIn("SETTINGS — CUSTOM HF GGUF OVERLAY", app.render())
+        app.handle_input_chunk("owner/repo Q4_K_M\r")
+        self.assertEqual(app.screen, "settings")
+        draft = app.settings_draft
+        self.assertEqual(draft["override_repo"], "owner/repo")
+        self.assertEqual(draft["override_variant"], "Q4_K_M")
+        self.assertEqual(draft["override_sha256"], "")
+        self.assertFalse(draft["override_allow_unverified"])
+        app.handle_input_chunk("2")
+        app.handle_input_chunk("c")
+        app.handle_input_chunk("not-a-repo\r")
+        self.assertEqual(app.screen, "settings_overlay_custom")
+        self.assertIn("Overlay not changed", app.notice)
+        app.handle_input_chunk("\x1b")
+        self.assertEqual(app.screen, "home")
+        self.assertIsNone(app.settings_draft)
+
+        self.assertEqual(
+            tui._tui_parse_overlay_input("Owner/Repo Q4_K_M " + "A" * 64),
+            ("Owner/Repo", "Q4_K_M", "a" * 64))
+        for bad in ("", "one", "a/b/c", "owner/repo bad..variant",
+                    "owner/repo Q4_K_M nothex", "owner/repo a b c"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    tui._tui_parse_overlay_input(bad)
+
+        runner = fakes.ScriptedRunner(dict(self.default_responses))
+        runner.responses[("config", "--json")] = config_doc(
+            OVERRIDE_HF_REPO="old/repo",
+            OVERRIDE_VARIANT="Q4_K_M",
+            OVERRIDE_SHA256="a" * 64,
+            OVERRIDE_ALLOW_UNVERIFIED="true",
+            KEEP_ORIGINAL="false")
+        runner.responses[("status", "--json")] = status_doc(
+            state="STOPPED", live=False)
+        old = self.make_app(runner=runner)
+        self.refresh(old)
+        old.handle_input_chunk("7")
+        self.assertIn("old/repo", old.render())
+        self.assertEqual(old.settings_draft["override_repo"], "old/repo")
+        self.assertEqual(old.settings_draft["override_sha256"], "a" * 64)
+        self.assertTrue(old.settings_draft["override_allow_unverified"])
+        old.handle_input_chunk("2")
+        self.assertIn("0 Clear overlay (active)", old.render())
+        old.handle_input_chunk("0")
+        self.assertEqual(old.screen, "settings")
+        self.assertEqual(old.settings_draft["override_repo"], "")
+        self.assertEqual(old.settings_draft["override_variant"], "")
+        self.assertEqual(old.settings_draft["override_sha256"], "")
+        self.assertFalse(old.settings_draft["override_allow_unverified"])
+        self.assertIn("Overlay cleared", old.notice)
+        old.handle_input_chunk("6")
+        review = old.render()
+        self.assertIn("OVERRIDE_HF_REPO: old/repo ->", review)
+        self.assertIn("OVERRIDE_ALLOW_UNVERIFIED: true -> false", review)
+
+    def test_settings_free_plan_overlay_catalog_uses_free_base(self):
+        runner = fakes.ScriptedRunner(dict(self.default_responses))
+        runner.responses[("status", "--json")] = status_doc(
+            state="STOPPED", live=False, free=True)
+        runner.responses[("config", "--json")] = config_doc(
+            tier="free", FREE_FAMILY="inkling", FREE_MODEL="UD-Q2_K_XL",
+            FREE_CONTEXT="32768")
+        app = self.make_app(runner=runner)
+        self.refresh(app)
+        app.handle_input_chunk("7")
+        app.handle_input_chunk("2")
+        self.assertIn("inkling", app.render())
+        self.assertIn("lfm25", app.render())
+        self.assertNotIn("qwen4", app.render())
+        app.handle_input_chunk("u")
+        self.assertEqual(app.screen, "settings_overlay_groups")
+        text = app.render()
+        self.assertIn("inkling", text)
+        self.assertIn("lfm25", text)
+        self.assertNotIn("qwen36", text)
+        self.assertNotIn("gemma4", text)
+        app.handle_input_chunk("2")  # lfm25 group (paid groups filtered out)
+        self.assertEqual(app.screen, "settings_overlay_repo")
+        text = app.render()
+        self.assertIn("AtomicChat/LFM2.5-24B-A2B-Uncensored-GGUF", text)
+        self.assertIn("base lfm25/UD-Q3_K_XL", text)
+        app.handle_input_chunk("1")
+        draft = app.settings_draft
+        self.assertEqual(draft["plan"], "free")
+        self.assertEqual(draft["family"], "lfm25")
+        self.assertEqual(draft["model"], "UD-Q3_K_XL")
+        self.assertEqual(draft["override_repo"],
+                         "AtomicChat/LFM2.5-24B-A2B-Uncensored-GGUF")
+        self.assertEqual(draft["override_variant"], "Q4_K_M")
+        app.handle_input_chunk("6")
+        review = app.render()
+        self.assertIn("FREE_MODEL: UD-Q2_K_XL -> UD-Q3_K_XL", review)
+        self.assertIn("OVERRIDE_HF_REPO: (unset) -> "
+                      "AtomicChat/LFM2.5-24B-A2B-Uncensored-GGUF", review)
+
+    def test_settings_gemma4_overlay_warns_kv_caveat(self):
+        app, _runner = self._stopped_app()
+        app.handle_input_chunk("7")
+        app.handle_input_chunk("2")
+        app.handle_input_chunk("u")
+        app.handle_input_chunk("6")  # gemma4 group
+        app.handle_input_chunk("1")
+        self.assertEqual(app.settings_draft["family"], "gemma4")
+        self.assertEqual(
+            app.settings_draft["override_repo"],
+            "HauhauCS/Gemma4-26B-A4B-QAT-Uncensored-HauhauCS-Balanced-MTP")
+        app.handle_input_chunk("6")
+        review = app.render()
+        self.assertIn("Gemma 4 requires POLY_KV=int8 or int8k", review)
+
     def test_settings_blocked_while_starting_or_stopping(self):
         app = self.make_app()
         self.refresh(app)

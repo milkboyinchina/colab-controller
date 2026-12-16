@@ -702,16 +702,28 @@ UI `tui.py` / `colabctl app`.
   explicit-only, requires `COLABCTL_OSC52=1/true/yes/on`, a known non-dumb
   `TERM`, and a validated `http://127.0.0.1:<port>/v1` endpoint; it never
   copies model/log/status text. The Settings action (`7`) opens native
-  sectioned TUI screens for account/plan/GPU, model family/model, context,
-  CU budget and idle/wall caps, styled like the rest of the TUI. Settings are
-  allowed only when status is loaded and the session is stopped/not live
-  (or failed with no live session). Review shows pending `colab.env` changes;
-  `1/y` applies via fixed-argv `colabctl config apply --json` with validated
-  JSON on stdin (allowlisted non-secret keys only, backup kept), `2/b` goes
-  back keeping pending changes, `3/n` cancels/discards all changes and returns
-  home, and `Esc` cancels/discards the whole settings flow from any settings
-  screen. After apply the TUI returns home and reloads config/status/cost/auth.
-  There is no remote log tail or in-app diagnostics.
+  sectioned TUI screens for account/plan/GPU, model family/model/overlay,
+  context, CU budget and idle/wall caps, styled like the rest of the TUI.
+  Model menus cover every curated family/tier in `MODELS.md` with concise
+  size/status notes and n/p pagination on short terminals, plus the
+  uncensored/abliterated overlay catalog (`u`), a custom Hugging Face GGUF
+  overlay entry (`c`, `owner/repo [variant] [sha256]` on the current base),
+  and `0` clear overlay; free-plan overlays use free-compatible base models.
+  Context, CU budget and idle/wall caps include text-entry `Custom` screens
+  (caps accept minutes or `m`/`h`/`d` durations as `idle=45m wall=3h` or
+  `45m 3h`, bounds idle 0-10080, wall 1-10080, idle <= wall when enabled);
+  the input box echoes typed text, empty Enter backs out and `Esc` discards
+  the whole settings flow. Settings are allowed only when status is loaded
+  and the session is stopped/not live (or failed with no live session).
+  Review shows pending `colab.env` changes and overlay checksum/Gemma-4 KV
+  caveats; `1/y` applies via fixed-argv `colabctl config apply --json` with
+  validated JSON on stdin (allowlisted non-secret keys including safe
+  `OVERRIDE_*`/`KEEP_ORIGINAL`, backup kept; `config set` still excludes
+  overlay keys and both exclude secrets), `2/b` goes back keeping pending
+  changes, `3/n` cancels/discards all changes and returns home, and `Esc`
+  cancels/discards the whole settings flow from any settings screen. After
+  apply the TUI returns home and reloads config/status/cost/auth. There is no
+  remote log tail or in-app diagnostics.
 - **Lifecycle progress (P3.3):** Start uses fixed-argv
   `start --json-events [--yes]` (paid `--yes` only after explicit TUI
   confirmation; Free omits it), Stop uses `stop --json`, and status/config/

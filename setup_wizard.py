@@ -134,6 +134,14 @@ CONFIG_SET_ALLOWLIST = {
     "HEALTH_TIMEOUT", "CLEANUP_ON_FAILURE", "RENDER_CLIENTS", "CLIENTS_OUT",
 }
 
+# `config apply --json` is used by the native TUI Settings screens (validated
+# JSON on stdin with a backup). It extends config set with the non-secret
+# custom/abliterated GGUF overlay keys; secrets stay out of both allowlists.
+CONFIG_APPLY_ALLOWLIST = CONFIG_SET_ALLOWLIST | {
+    "OVERRIDE_HF_REPO", "OVERRIDE_VARIANT", "OVERRIDE_SHA256",
+    "OVERRIDE_ALLOW_UNVERIFIED", "KEEP_ORIGINAL",
+}
+
 BUDGET_CHOICES = {
     "light": {"soft": 5, "hard": 10},
     "standard": {"soft": 20, "hard": 40},
@@ -504,10 +512,41 @@ def validate_config_value(key: str, value, known_keys=None) -> str:
             raise SetupError("COLAB_SESSION must be a simple session name")
         return val
 
-    if key in ("POLY_REPO", "OVERRIDE_HF_REPO"):
+    if key == "POLY_REPO":
         val = raw.strip()
-        if key == "POLY_REPO" and not val:
+        if not val:
             raise SetupError("POLY_REPO must not be empty")
+        return val
+
+    if key == "OVERRIDE_HF_REPO":
+        val = raw.strip()
+        if not val:
+            return ""
+        if (len(val) > 200 or ".." in val or not re.fullmatch(
+                r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}/[A-Za-z0-9][A-Za-z0-9._-]{0,99}",
+                val)):
+            raise SetupError(
+                "OVERRIDE_HF_REPO must be a Hugging Face owner/repo id or empty")
+        return val
+
+    if key == "OVERRIDE_VARIANT":
+        val = raw.strip()
+        if not val:
+            return ""
+        if (len(val) > 200 or ".." in val or not re.fullmatch(
+                r"[A-Za-z0-9][A-Za-z0-9._/+-]*", val)):
+            raise SetupError(
+                "OVERRIDE_VARIANT must be a safe path prefix or filename "
+                "selector or empty")
+        return val
+
+    if key == "OVERRIDE_SHA256":
+        val = raw.strip().lower()
+        if not val:
+            return ""
+        if not re.fullmatch(r"[0-9a-f]{64}", val):
+            raise SetupError(
+                "OVERRIDE_SHA256 must be a 64-character hex SHA-256 or empty")
         return val
 
     if key == "POLY_REF":

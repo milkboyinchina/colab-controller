@@ -5643,7 +5643,7 @@ def cmd_config(args) -> int:
         updates = {}
         for key, value in raw_updates.items():
             key = str(key).strip()
-            if key not in sw.CONFIG_SET_ALLOWLIST:
+            if key not in sw.CONFIG_APPLY_ALLOWLIST:
                 if key in sw.DEFAULT_KNOWN_KEYS:
                     die(f"{key} is not allowlisted for `config apply`", 2)
                 die(f"unknown configuration key: {key}", 2)

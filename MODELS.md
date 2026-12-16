@@ -1,10 +1,14 @@
 # Model list
 
 This is the setup-focused list of models `colabctl setup` offers and that the
-harness validates through `KNOWN_MODELS`. For measured throughput, residency,
-offloading and the GPU ladder, see **[TIERS.md](TIERS.md)**; for setup and
-operations, see **[README.md](README.md)**. For using your own fine-tune,
-quantization, an uncurated Hugging Face model or another model, see
+harness validates through `KNOWN_MODELS`. The TUI Settings model picker
+(`7 Settings` → `2 Model / overlay`) mirrors every family/tier below with size
+and status notes; it also offers the uncensored/abliterated overlay catalog
+from this page (`u`), a custom Hugging Face GGUF overlay entry (`c`), and a
+clear-overlay action (`0`). For measured throughput, residency, offloading and
+the GPU ladder, see **[TIERS.md](TIERS.md)**; for setup and operations, see
+**[README.md](README.md)**. For using your own fine-tune, quantization, an
+uncurated Hugging Face model or another model, see
 [Using your own model of choice](#using-your-own-model-of-choice).
 
 > **No measurement guarantee / upstream changes:** nothing in this repository is
@@ -151,7 +155,8 @@ revenue. LFM2.5 has no draft block and no image encoder.
 | `APEX-I-QUALITY` | 64K | 23.7 GB | Paid | 4–6-bit experts; unmeasured here |
 
 > Tier availability in this repository is controlled by `KNOWN_MODELS` in
-> `colabctl` and `setup_wizard.py`. Upstream PolyStrata adds or renames sizes
+> `colabctl` and `setup_wizard.py` (mirrored in the TUI Settings model picker).
+> Upstream PolyStrata adds or renames sizes
 > faster than this list; run `./colabctl models` or
 > `./colabctl models <family>` for the live harness list, and check the
 > upstream `docs/models/*.md` pages for model-specific licences and limits.
@@ -160,14 +165,23 @@ revenue. LFM2.5 has no draft block and no image encoder.
 ## Uncensored / abliterated models
 
 `colabctl setup` only lists the upstream/measured families in `KNOWN_MODELS`.
-Uncensored and abliterated community fine-tunes are **not** setup menu entries
-and are not measured in this repository, but compatible ones can be used
-through the existing **custom / abliterated trunk overlay**:
+Uncensored and abliterated community fine-tunes are **not** measured in this
+repository, but compatible ones can be used through the existing **custom /
+abliterated trunk overlay**. The TUI Settings screen exposes this curated list
+below (`7 Settings` → `2 Model / overlay` → `u Uncensored / abliterated
+catalog`, or `c` for any custom `owner/repo [variant] [sha256]`); the setup
+wizard still only lists `KNOWN_MODELS`.
 
 1. Configure the closest compatible base family/tier with setup (PolyStrata
-   downloads the matching engine, tokenizer, shared table/PLE and run config).
-2. Edit `colab.env` directly (the `OVERRIDE_*` keys are not in
-   `config set`'s allowlist):
+   downloads the matching engine, tokenizer, shared table/PLE and run config),
+   or choose the base/model in TUI Settings first; catalog entries select the
+   matching base automatically (free-plan entries use their free-compatible
+   base).
+2. Set the overlay either with TUI Settings (`7` → `2` → `u` catalog or `c`
+   Custom HF GGUF overlay; `0` clears it; review/apply writes via
+   `colabctl config apply --json`) or by editing `colab.env` directly:
+   `OVERRIDE_*` keys are deliberately not in `config set`'s allowlist (the TUI
+   apply path accepts only validated non-secret overlay keys):
 
    ```ini
    OVERRIDE_HF_REPO=owner/repo
@@ -396,8 +410,13 @@ families (`inkling`, `lfm25`, `qwen36`, `ornith`, `gemma4`) and shard 1 of the
    Hugging Face GGUFs with verified example overlay settings; the same procedure
    applies to any other uncurated Hugging Face GGUF of a matching architecture.
 
-3. **Edit `colab.env` directly** (`OVERRIDE_*` keys are deliberately not in
-   `config set`'s allowlist):
+3. **Set the overlay in TUI Settings or edit `colab.env` directly.**
+   In the TUI choose `7 Settings` → `2 Model / overlay`: pick the compatible
+   base family/model first, then `c Custom HF GGUF overlay` and enter
+   `owner/repo [variant] [sha256]`; review/apply writes the safe non-secret
+   `OVERRIDE_*` keys via `colabctl config apply --json`, and `0 Clear overlay`
+   removes them. These keys are still deliberately not in `config set`'s
+   allowlist. To edit `colab.env` directly instead:
 
    ```ini
    OVERRIDE_HF_REPO=some-org/some-ready-model-GGUF
