@@ -2846,6 +2846,9 @@ class TuiApp:
         if isinstance(opid, str) and opid:
             if opid != self.active_operation_id:
                 self.active_operation_started_at = None
+                # Do not mix stale terminal lines from a previous operation
+                # with the new operation's progress.
+                self.operation_progress.clear()
             self.active_operation_id = opid
         if self.active_operation_started_at is None:
             try:
@@ -3580,6 +3583,11 @@ class TuiApp:
         self.stop_in_progress = True
         self.stop_verified = None
         self.active_operation_started_at = time.time()
+        # Clear stale progress from an earlier failed/terminal operation so the
+        # retry shows only the current Stop steps.
+        self.operation_progress.clear()
+        self.last_event_at = None
+        self._schedule_task("status")
         if quit_after:
             self._set_notice("Stopping session and verifying teardown before exit. "
                              "Billing may continue until verification completes.",

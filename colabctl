@@ -77,7 +77,7 @@ RUNTIME_READY_TIMEOUT = 180.0
 RUNTIME_PROBE_INTERVAL = 3.0
 HEALTH_PROGRESS_INTERVAL = 60.0
 SETTLEMENT_CONFIRM_SECONDS = 180.0
-TEARDOWN_SETTLE_POLLS = 8          # extra checks when sessions are gone but usage lags
+TEARDOWN_SETTLE_POLLS = 36         # extra checks when sessions are gone but usage lags
 TEARDOWN_SETTLE_DELAY = 5.0
 SSH_BUSY_RETRIES = 5
 SSH_BUSY_DELAY = 2.0
@@ -3451,6 +3451,9 @@ def _cmd_down(args, lock_held: bool = False, cfg: "dict | None" = None,
             if not listing["ok"]:
                 warn(listing["error"] or "could not list sessions before stop")
             target_present = session in names
+            pre_assignments = None
+            if listing["ok"] and not names:
+                pre_assignments = active_assignments()
             if target_present or not listing["ok"]:
                 proc = colab(["stop", "-s", session], check=False, timeout=300)
                 stop_requested = True
@@ -3468,6 +3471,33 @@ def _cmd_down(args, lock_held: bool = False, cfg: "dict | None" = None,
                 _emit("teardown_requested",
                       f"stop requested for session '{session}'; verifying teardown",
                       {"stop_requested": True, "session": session})
+            elif pre_assignments not in (0, None):
+                # No named session is listed, but the account meter still
+                # reports an active assignment (an orphan/hidden runtime or a
+                # slow-settling meter from an earlier stop). Waiting alone can
+                # never clear an actual assignment; request stop-all so billing
+                # is stopped, then verify. A nonzero exit here can mean "nothing
+                # to stop" during meter lag, so verification decides.
+                info(f"no listed session to stop, but {pre_assignments} active "
+                     "assignment(s) reported; requesting colab stop --all to "
+                     "ensure teardown")
+                proc = colab(["stop", "--all"], check=False, timeout=600)
+                stop_requested = True
+                if proc.returncode == 124:
+                    _emit("uncertain",
+                          "colab stop --all timed out; outcome uncertain, verifying assignments",
+                          {"uncertain": True, "action": "stop",
+                           "stop_requested": True})
+                if proc.returncode != 0:
+                    detail = ((proc.stderr or proc.stdout or "").strip().splitlines() or [""])[-1]
+                    warn(f"colab stop --all returned exit {proc.returncode}"
+                         + (f": {detail[:200]}" if detail else "")
+                         + "; verifying assignments/sessions anyway")
+                info("stop requested for active assignments; verifying teardown")
+                _emit("teardown_requested",
+                      f"no listed session; requested stop --all "
+                      f"({pre_assignments} active assignment(s) reported)",
+                      {"stop_requested": True, "session": session, "all": True})
             else:
                 info("no live session to stop")
                 _emit("teardown_requested", "no live session to stop; verifying anyway",
@@ -4870,7 +4900,20 @@ def build_status_document(cfg: dict, probes: dict, poll_meta: "dict | None" = No
     error_code = None
     state = None
     persisted = status_state.get("state")
-    if marker:
+    # While a new Stop operation is actively running after an earlier
+    # TEARDOWN_UNVERIFIED failure, show STOPPING (not the stale marker error);
+    # if it fails again the terminal write reasserts the marker state.
+    retrying_stop = False
+    if persisted == "STOPPING":
+        try:
+            status_updated = int(status_state.get("updated_at") or 0)
+            marker_at = int(marker.get("at") or 0) if marker else 0
+            retrying_stop = (not marker) or status_updated >= marker_at
+        except (TypeError, ValueError):
+            retrying_stop = marker is None
+    if retrying_stop:
+        state = "STOPPING"
+    elif marker:
         state = "ERROR"
         reason = "TEARDOWN_UNVERIFIED"
         error_code = "TEARDOWN_UNVERIFIED"
@@ -6819,6 +6862,8 @@ def cmd_selftest(args) -> int:
             "[?] orphan | Hardware: CPU | Variant: DEFAULT\n")
         check("teardown parsing exact names and orphan",
               parsed_names == ["qwen4-t4", "?"] and not parsed_malformed)
+        check("teardown meter-lag wait covers slow Free-shaped settling",
+              TEARDOWN_SETTLE_POLLS * TEARDOWN_SETTLE_DELAY >= 180)
         bad_names, bad_malformed = parse_sessions_output("[unclosed\n")
         check("teardown parsing fails closed on malformed",
               not bad_names and len(bad_malformed) == 1)

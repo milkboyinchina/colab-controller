@@ -1725,6 +1725,40 @@ class LifecycleTuiTests(TuiBase):
         self.assertIn("TEARDOWN_UNVERIFIED", app.terminal.text())
         self.assertNotIn("Billing stopped.", app.terminal.text())
 
+    def test_stop_retry_clears_stale_progress_and_second_operation_events(self):
+        runner = fakes.ScriptedRunner(dict(self.default_responses))
+        runner.responses[("stop", "--json")] = {
+            "schema_version": 1, "command": "down",
+            "operation_id": "op-stop-retry-0001",
+            "stop_requested": True, "assignment_count": 0,
+            "remaining_sessions": [], "verified": True,
+            "error": None, "code": "OK",
+            "message": "STOP CONFIRMED: 0 active assignments, no sessions listed",
+            "error_info": None,
+        }
+        app = self.make_app(runner=runner)
+        self.refresh(app)
+        app.operation_progress.append(
+            "failed: TEARDOWN_UNVERIFIED: 1 active assignment(s) remain")
+        app.status_doc = status_doc(state="ERROR", reason="TEARDOWN_UNVERIFIED",
+                                    live=False)
+        app.trigger_stop()
+        self.assertTrue(app.stop_in_progress)
+        self.assertFalse(any("TEARDOWN_UNVERIFIED" in line
+                             for line in app.operation_progress))
+        self.assertTrue(app.pump_until(lambda: not app.stop_in_progress))
+        self.assertTrue(app.stop_verified)
+        # Old failure lines never leak into the new operation's progress.
+        app._record_operation_event(done_event(
+            1, "op-stop-old-0001", "failed", terminal=True,
+            message="TEARDOWN_UNVERIFIED: old failure"))
+        app._record_operation_event(done_event(
+            2, "op-stop-retry-0001", "started", terminal=False,
+            message="stop operation started"))
+        self.assertIn("started: stop operation started", app.operation_progress)
+        self.assertFalse(any("old failure" in line
+                             for line in app.operation_progress))
+
     def test_stop_exception_is_unverified_and_stop_idempotent(self):
         runner = fakes.ScriptedRunner(dict(self.default_responses))
         runner.responses[("stop", "--json")] = tui.CommandError("network down")

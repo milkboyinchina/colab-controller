@@ -118,6 +118,18 @@ own additive `schema_version`.
 
 ### Fixed
 
+- Stop/teardown no longer needs repeated presses on slow Colab assignment
+  meters or hidden active assignments:
+  - Default `down`/`stop` now requests `colab stop --all` when `colab
+    sessions` lists no session but `colab usage` still reports active
+    assignment(s), instead of passively waiting and failing verification.
+  - Assignment-meter settle polling after teardown was extended to up to 180s
+    (36 x 5s) with progress updates, covering longer Free-shaped meter lag in
+    one Stop operation.
+  - TUI clears stale progress lines from the previous operation when a Stop is
+    retried / a new operation ID starts, and active `STOPPING` status now
+    overrides an older `TEARDOWN_UNVERIFIED` marker until the retry finishes
+    (the marker reasserts if it fails again).
 - Verified teardown no longer records a false `TEARDOWN_UNVERIFIED` / `ERROR`
   when `colab sessions` is already empty but `colab usage` lags and still
   reports the just-stopped session's active assignment for a few seconds.

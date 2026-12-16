@@ -481,10 +481,14 @@ UI `tui.py` / `colabctl app`.
   `profile`, `ports`, `gpu` and billing/cost context under
   `TEARDOWN_UNVERIFIED`, and does not finalize the ledger or clear session
   state until verified. When `colab sessions` is empty but `colab usage` still
-  briefly reports the just-stopped assignment (Colab meter lag), teardown
-  verification polls up to 8 extra times at 5s intervals (40s after the
-  initial 5s check) before declaring `TEARDOWN_UNVERIFIED`; status-cache
-  invalidation on durable state change prevents a stale error snapshot.
+  reports an active assignment, default `down` requests `colab stop --all`
+  (nonfatal if that command reports nothing to stop during meter lag) and
+  then verifies; for post-stop assignment meter lag, verification polls up to
+  36 extra times at 5s intervals (180s after the initial 5s check), emitting
+  progress updates, before declaring `TEARDOWN_UNVERIFIED`; status-cache
+  invalidation on durable state change prevents a stale error snapshot. While
+  a new Stop retry is actively `STOPPING` after an older marker, status reports
+  `STOPPING` (the marker reasserts on a failed retry).
 - **Honest limits:** no host-side guarantee after host power loss or SIGKILL
   of all local components (worker + watchdog + supervisor); the journal records
   the active lease/state and the next launch reconciles; the UI never claims

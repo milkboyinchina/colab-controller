@@ -477,6 +477,34 @@ class DownTests(BaseCase):
         self.assertFalse(any(call and call[0] == "stop" for call in fake.calls))
         self.assertFalse((self.root / "ledger.jsonl").exists())
 
+    def test_down_no_listed_session_but_active_assignment_requests_stop_all(self):
+        self.seed_state()
+        fake = FakeColab(sessions=[], assignments=1, stop_effect=True)
+        code, out, err = self.run_down(fake, ("--json",))
+        payload = self.assert_json_only(out)
+        self.assertEqual(code, 0, err)
+        self.assertTrue(payload["stop_requested"])
+        self.assertTrue(payload["verified"])
+        self.assertEqual(payload["assignment_count"], 0)
+        self.assertIn(["stop", "--all"], fake.calls)
+        self.assertIn("requesting colab stop --all", err)
+        self.assertFalse((self.root / "state" / "teardown_unverified").exists())
+        self.assertFalse((self.root / "state" / "started_at").exists())
+
+    def test_down_stop_all_error_in_orphan_case_is_nonfatal_to_verification(self):
+        self.seed_state()
+        fake = FakeColab(sessions=[], assignments=1, stop_rc=1,
+                         stop_effect=False)
+        code, out, err = self.run_down(fake, ("--json",))
+        payload = self.assert_json_only(out)
+        self.assertEqual(code, 1)
+        self.assertFalse(payload["verified"])
+        self.assertIn(["stop", "--all"], fake.calls)
+        self.assertIn("1 active assignment(s) remain", payload["error"])
+        self.assertIn("colab stop --all returned exit 1", err)
+        self.assertIn("verifying assignments/sessions anyway", err)
+        self.assertTrue((self.root / "state" / "teardown_unverified").exists())
+
     def test_down_all_json(self):
         self.seed_state()
         fake = FakeColab(sessions=["a", "b"], assignments=2, stop_effect=True)

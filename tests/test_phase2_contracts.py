@@ -1239,6 +1239,32 @@ class JournalAndContractsTests(BaseCase):
         self.assertTrue(self.mod.oom_log_detected("exit code 137"))
         self.assertFalse(self.mod.oom_log_detected("bootstrap done"))
 
+    def test_new_stop_operation_overrides_old_teardown_marker_in_status(self):
+        cfg = self.cfg()
+        state = self.root / "state"
+        state.mkdir()
+        self.mod.atomic_write_json(state / "teardown_unverified", {
+            "state": "TEARDOWN_UNVERIFIED", "at": 1000,
+            "error": "1 active assignment(s) remain",
+        })
+        self.mod.write_status_state("STOPPING", "op-stop-retry-001",
+                                    "STOP_REQUESTED")
+        probes = {
+            "session": {"name": "qwen4-t4", "live": False},
+            "tunnel": {"up": False, "pid": None},
+            "engine": None, "balance": None, "assignments": 1,
+        }
+        doc = self.mod.build_status_document(cfg, probes)
+        self.assertEqual(doc["state"], "STOPPING")
+        self.assertEqual(doc["reason"], "STOP_REQUESTED")
+        # Once the retry ends with ERROR, the marker state is authoritative.
+        self.mod.write_status_state("ERROR", "op-stop-retry-001",
+                                    "TEARDOWN_UNVERIFIED",
+                                    error_code="TEARDOWN_UNVERIFIED")
+        doc = self.mod.build_status_document(cfg, probes)
+        self.assertEqual(doc["state"], "ERROR")
+        self.assertEqual(doc["reason"], "TEARDOWN_UNVERIFIED")
+
     def test_stop_timeout_records_uncertain_and_preserves_state(self):
         state = self.root / "state"
         state.mkdir()

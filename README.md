@@ -469,7 +469,7 @@ OpenAI-compatible client at the rendered URL. When you are done:
 | `uninstall-launcher` | remove the user-level launcher (idempotent; WSL2 reports nothing installed) |
 | `up` | provision → install → start → tunnel → supervise → render clients; thin client of the detached worker; paid start needs interactive confirmation or `--yes`; human mode prints the current step and cold-start estimate, with an elapsed/max spinner on a TTY; `--verbose` streams every step with elapsed timestamps (no spinner); `--json-events` emits JSONL journal events (not with `--verbose`) |
 | `start` | alias for `up` (same options and safety checks) |
-| `down` | stop `COLAB_SESSION`, verify, record; thin client of the detached worker; human mode streams the current teardown step with a TTY spinner/elapsed time; `--all` forces stop-all when assignment lag remains; `--json` emits the versioned teardown result |
+| `down` | stop `COLAB_SESSION`, verify, record; thin client of the detached worker; human mode streams the current teardown step with a TTY spinner/elapsed time; if the session list is empty but active assignments remain, requests `colab stop --all` before verifying; `--all` forces stop-all when assignment lag remains; `--json` emits the versioned teardown result |
 | `stop` | alias for `down` (same options and safety checks) |
 | `setup` | guided config/prerequisite/auth wizard: arrow-key account/GPU/model menus on a TTY (numbered fallback), paid GPU cost estimates (T4/L4), curated model choices per plan; `--dry-run`, `--json`, `--yes`, `--restore`, `--offline`, `--install-cli`, `--plan`, `--gpu`, `--family`, `--model`, `--context` |
 | `config` | safe effective config (`--json`) or allowlisted `config set KEY=VALUE` |
@@ -993,18 +993,24 @@ No reconciliation runs while a session is active or teardown is unverified.
 
 `down` stops only `COLAB_SESSION`. If other sessions exist it warns and tells you
 to run `colabctl down --all`; the last line of a clean teardown is
-**`STOP CONFIRMED: 0 active assignments, no sessions listed`**.
+**`STOP CONFIRMED: 0 active assignments, no sessions listed`**. If the session
+list is empty but `colab usage` still reports an active assignment (orphan VM
+or meter lag after an earlier stop), `down` requests `colab stop --all` before
+verifying instead of waiting passively.
 
 > **Teardown truth:** `down` parses the actual bracketed `colab sessions`
 > formats (including orphaned `[?]` assignments and malformed output),
 > verifies both active assignments and listed sessions, and only prints
 > `STOP CONFIRMED` after verification. When `colab sessions` is empty but
 > `colab usage` still briefly reports the just-stopped assignment (Colab meter
-> lag), `down` polls for up to 40s (8 × 5s) for the count to reach zero before
-> reporting `TEARDOWN_UNVERIFIED`. Unverified teardown returns nonzero and
+> lag), `down` polls for up to 180s (36 × 5s) for the count to reach zero before
+> reporting `TEARDOWN_UNVERIFIED`, emitting progress updates during the wait.
+> Unverified teardown returns nonzero and
 > preserves state under `TEARDOWN_UNVERIFIED`; verify independently with
 > `colab usage` (0 active assignments) and `colab sessions` (no sessions
-> listed) when in doubt.
+> listed) when in doubt. Retrying Stop clears the previous operation's stale
+> progress lines in the TUI, and while the new Stop is actively running the
+> TUI shows `STOPPING` rather than the old `TEARDOWN_UNVERIFIED` marker.
 
 **The budget is per session, not a total ledger limit.** `CU_BUDGET_SOFT` /
 `CU_BUDGET_HARD` in `colab.env` apply only to the current session's accrued CU;
