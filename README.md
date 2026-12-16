@@ -130,11 +130,15 @@ The recommended path for a medium-low technical user is the terminal UI,
    starts require an explicit confirmation (default **No**); only after that
    confirmation does the TUI pass `--yes` to the lifecycle thin client
    (Free-shaped starts omit it). Progress is shown in plain language, including
-   the typical cold-start estimate and engine timeout; with the ready-made
-   PolyStrata engine a fresh paid T4 cold start is typically ~5–8 minutes
-   (observed ~6m45s), and a 2-vCPU Free-shaped start was measured at ~4m13s on
-   a macOS-hosted Free T4. The setup wizard/example default is a generous
-   `HEALTH_TIMEOUT=2700` / 45 minutes for slow downloads.
+   the typical cold-start estimate and engine timeout; while starting or
+   stopping, the progress header shows an animated ASCII spinner and elapsed
+   time (so a long bootstrapping/teardown wait does not look frozen), and the
+   bootstrapping step includes an ETA in minutes (~4–6 min Free-shaped,
+   ~5–8 min paid). With the ready-made PolyStrata engine a fresh paid T4 cold
+   start is typically ~5–8 minutes (observed ~6m45s), and a 2-vCPU Free-shaped
+   start was measured at ~4m13s on a macOS-hosted Free T4. The setup
+   wizard/example default is a generous `HEALTH_TIMEOUT=2700` / 45 minutes for
+   slow downloads.
 
 6. **Chat / check speed.** Select **Chat**, send a message, and read the
    streamed response, first-token time and decode speed. Or press **8 Speed
@@ -465,7 +469,7 @@ OpenAI-compatible client at the rendered URL. When you are done:
 | `uninstall-launcher` | remove the user-level launcher (idempotent; WSL2 reports nothing installed) |
 | `up` | provision → install → start → tunnel → supervise → render clients; thin client of the detached worker; paid start needs interactive confirmation or `--yes`; human mode prints the current step and cold-start estimate, with an elapsed/max spinner on a TTY; `--verbose` streams every step with elapsed timestamps (no spinner); `--json-events` emits JSONL journal events (not with `--verbose`) |
 | `start` | alias for `up` (same options and safety checks) |
-| `down` | stop `COLAB_SESSION`, verify, record; thin client of the detached worker; `--all` forces stop-all when assignment lag remains; `--json` emits the versioned teardown result |
+| `down` | stop `COLAB_SESSION`, verify, record; thin client of the detached worker; human mode streams the current teardown step with a TTY spinner/elapsed time; `--all` forces stop-all when assignment lag remains; `--json` emits the versioned teardown result |
 | `stop` | alias for `down` (same options and safety checks) |
 | `setup` | guided config/prerequisite/auth wizard: arrow-key account/GPU/model menus on a TTY (numbered fallback), paid GPU cost estimates (T4/L4), curated model choices per plan; `--dry-run`, `--json`, `--yes`, `--restore`, `--offline`, `--install-cli`, `--plan`, `--gpu`, `--family`, `--model`, `--context` |
 | `config` | safe effective config (`--json`) or allowlisted `config set KEY=VALUE` |
@@ -795,7 +799,13 @@ Screens/actions:
   keeping actions and notices visible. Shows durable state/reason,
   session/tunnel/engine, model/profile, plan, cost meter, time-left with
   honest `unknown` when deadlines are missing/stale, and the persisted
-  deadline semantics.
+  deadline semantics. While a Start or Stop operation is active, the
+  `ACTIVITY` progress header (and the `STOPPING SESSION` screen) shows an
+  animated ASCII spinner and elapsed time, and long progress lines wrap
+  instead of truncating; the bootstrapping step includes an ETA in minutes
+  (~4–6 min Free-shaped, ~5–8 min paid). The UI redraws ~5×/second only while
+  an operation is active so the animation keeps moving during long silent
+  download/teardown waits.
 - **Start:** disabled until auth verifies; requires an explicit TUI confirmation
   (default No). Only after confirmation does the paid path pass `--yes` to
   `colabctl start --json-events`; Free starts omit `--yes`. Start is disabled
@@ -887,6 +897,10 @@ Screens/actions:
   of 7/8-bit ANSI/OSC/DCS/APC/PM/SOS sequences (including unterminated ones),
   C0/C1 controls, CR rewrites, invalid UTF-8 and Unicode bidi/format controls
   before rendering. Only trusted UI code emits screen/OSC 52 controls.
+- **Optional chime:** set `COLABCTL_BELL=1` (or `true`/`yes`/`on`) to emit a
+  terminal bell when an operation/status change or benchmark/settings
+  completion finishes; default off, suppressed for `TERM=dumb`/plain output,
+  and rate-limited by a short cooldown so state/event bursts chime once.
 
 Lifetime and recovery:
 

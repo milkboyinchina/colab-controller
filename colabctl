@@ -2658,6 +2658,23 @@ def run_startup_watchdog(operation_id: str, worker_pid: int, *,
 # lifecycle
 # ───────────────────────────────────────────────────────────────────────────
 
+def cold_start_eta_minutes(cfg: dict) -> str:
+    if cfg_str(cfg, "TIER").strip().lower() == "free":
+        return "~4-6 min"
+    return "~5-8 min"
+
+
+def cold_start_label(cfg: dict) -> str:
+    if cfg_str(cfg, "TIER").strip().lower() == "free":
+        return "Free-shaped cold start"
+    return "paid cold start"
+
+
+def bootstrap_start_message(cfg: dict) -> str:
+    return ("starting remote bring-up (downloads the model; this is the long part; "
+            f"ETA {cold_start_eta_minutes(cfg)}; {cold_start_label(cfg)})")
+
+
 class Session:
     """Owns the paid resource. Preflight runs before anything is provisioned;
     every post-provision step is inside cmd_up's guarded block."""
@@ -2817,9 +2834,8 @@ class Session:
                 fail("INTERNAL", f"upload failed: {local.name}")
 
         self.checkpoint()
-        info("starting remote bring-up (downloads the model; this is the long part)")
-        self._report("bootstrapping",
-                     "starting remote bring-up (downloads the model; this is the long part)")
+        info(bootstrap_start_message(cfg))
+        self._report("bootstrapping", bootstrap_start_message(cfg))
         self._ssh("cd /content && setsid nohup sh /content/bootstrap.sh "
                   "< /dev/null > /content/bootstrap.log 2>&1 & echo started",
                   timeout=180)
@@ -2896,9 +2912,8 @@ class Session:
             self._sleep(RUNTIME_PROBE_INTERVAL)
 
     def _cold_start_hint(self) -> str:
-        if cfg_str(self.cfg, "TIER").strip().lower() == "free":
-            return "typical Free-shaped cold start ~4-6 min"
-        return "typical paid cold start ~5-8 min"
+        return (f"typical {cold_start_label(self.cfg)} "
+                f"ETA {cold_start_eta_minutes(self.cfg)}")
 
     def wait_health(self, timeout: int) -> bool:
         self.checkpoint()
@@ -3567,8 +3582,8 @@ def cmd_down(args) -> int:
     opid = enqueue_lifecycle_request(
         "stop", {"all": bool(getattr(args, "all", False))}, source="cli")
     result = wait_for_operation_client(
-        opid, event_stream=(sys.stderr if json_mode else sys.stdout),
-        interrupt_mode="stop")
+        opid, event_stream=(sys.stderr if json_mode else None),
+        interrupt_mode="stop", progress=not json_mode)
     return render_operation_result(args, opid, result, down=True)
 
 
@@ -3699,8 +3714,7 @@ def execute_start_operation(cfg: dict, request: dict,
         except Exception:
             pass
         checkpoint_session()
-        ctx.emit("bootstrapping",
-                 "starting remote bring-up (downloads the model; this is the long part)")
+        ctx.emit("bootstrapping", bootstrap_start_message(cfg))
         sess.bootstrap()
         checkpoint_session()
         ctx.emit("tunnel", "opening and verifying the ssh tunnel")
@@ -3826,6 +3840,10 @@ _STEP_LABELS = {
     "supervisor": "Supervisor",
     "stopping": "Stopping",
     "stopped": "Stopped",
+    "teardown_requested": "Teardown requested",
+    "teardown_verifying": "Teardown verifying",
+    "teardown_verified": "Teardown verified",
+    "teardown_unverified": "Teardown unverified",
     "cancelling": "Cancelling",
     "cancelled": "Cancelled",
     "warning": "Warning",
@@ -6685,6 +6703,12 @@ def cmd_selftest(args) -> int:
         check("budget Free says account-dependent CU metering",
               "CU metering depends" in free_budget and
               "no CU metering" not in free_budget)
+        check("bootstrap ETA minutes by plan",
+              "ETA ~5-8 min" in bootstrap_start_message(dict(_DEFAULTS, TIER="pro")) and
+              "paid cold start" in bootstrap_start_message(dict(_DEFAULTS, TIER="pro")) and
+              "ETA ~4-6 min" in bootstrap_start_message(dict(_DEFAULTS, TIER="free")) and
+              "Free-shaped cold start" in bootstrap_start_message(
+                  dict(_DEFAULTS, TIER="free")))
 
         usage_ok = (_s("Current balance: ", "1.00", " compute units\n")
                     + "Usage rate: 0.00/hr\nActive assignments: 0\n")
@@ -6864,6 +6888,12 @@ def cmd_selftest(args) -> int:
               tu.osc52_sequence(non_loopback,
                                 {"TERM": "xterm",
                                  "COLABCTL_OSC52": "1"}) is None)
+        check("tui bell explicit opt-in and non-dumb only",
+              tu.terminal_supports_bell({"TERM": "xterm"}) is False and
+              tu.terminal_supports_bell({"TERM": "dumb",
+                                         "COLABCTL_BELL": "1"}) is False and
+              tu.terminal_supports_bell({"TERM": "xterm",
+                                         "COLABCTL_BELL": "1"}) is True)
         try:
             tu.validate_cli_args(("start", "--json-events", "--yes"))
             allowed_ok = True

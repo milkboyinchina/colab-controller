@@ -2041,6 +2041,133 @@ class ChatTests(TuiBase):
         self.assertEqual(app.screen, "home")
 
 
+class ActivityIndicatorAndBellTests(TuiBase):
+    def test_active_starting_and_stopping_progress_spinner_animates(self):
+        class MutableClock:
+            def __init__(self):
+                self.value = 0.0
+
+            def __call__(self):
+                return self.value
+
+        clock = MutableClock()
+        app = self.make_app(clock=clock)
+        self.refresh(app)
+        app.status_doc = status_doc(state="STARTING", reason="PROVISIONING",
+                                    live=True)
+        app.operation_active = True
+        app.active_operation_started_at = time.time() - 12
+        app.operation_progress.append(
+            "bootstrapping: starting remote bring-up (downloads the model; "
+            "this is the long part; ETA ~5-8 min; paid cold start)")
+        clock.value = 0.0
+        text0 = app.render()
+        header0 = next(line for line in text0.splitlines()
+                       if "Progress:" in line)
+        self.assertIn("[|] running", header0)
+        self.assertIn("elapsed", header0)
+        flat0 = " ".join(text0.split())
+        self.assertIn("ETA ~5-8 min; paid cold start", flat0)
+        clock.value = 0.25
+        text1 = app.render()
+        header1 = next(line for line in text1.splitlines()
+                       if "Progress:" in line)
+        self.assertIn("[/] running", header1)
+        self.assertNotEqual(header0, header1)
+
+        # Stopping also animates, both on home and the dedicated quit screen.
+        app.status_doc = status_doc(state="STOPPING", reason="STOP_REQUESTED",
+                                    live=True)
+        app.stop_in_progress = True
+        app.operation_progress.append(
+            "teardown_verifying: checking active assignments and sessions")
+        clock.value = 0.50
+        text2 = app.render()
+        header2 = next(line for line in text2.splitlines()
+                       if "Progress:" in line)
+        self.assertIn("[-] running", header2)
+        app.screen = "quitting_stop"
+        clock.value = 0.75
+        text3 = app.render()
+        header3 = next(line for line in text3.splitlines()
+                       if "Progress:" in line)
+        self.assertIn("[\\] running", header3)
+        self.assertIn("STOPPING SESSION", text3)
+        self.assertIn("teardown_verifying", text3)
+
+        # Once stopped no spinner/running marker remains.
+        app.screen = "home"
+        app.stop_in_progress = False
+        app.operation_active = False
+        app.status_doc = status_doc(state="STOPPED", live=False)
+        text4 = app.render()
+        header4 = next(line for line in text4.splitlines()
+                       if "Progress:" in line)
+        self.assertNotIn("running", header4)
+        self.assertNotIn("[|]", header4)
+
+    def test_bell_opt_in_on_operation_and_status_changes(self):
+        class MutableClock:
+            def __init__(self):
+                self.value = 10.0
+
+            def __call__(self):
+                return self.value
+
+        clock = MutableClock()
+        env = {"TERM": "xterm-256color", "PATH": os.environ.get("PATH", ""),
+               "COLABCTL_BELL": "1"}
+
+        # Default off: no BEL control byte is emitted.
+        term_off = fakes.FakeTerminal()
+        app_off = self.make_app(terminal=term_off, clock=clock)
+        self.refresh(app_off)
+        app_off._record_operation_event(done_event(
+            1, opid="op-bell-0001", phase="completed", terminal=True))
+        self.assertNotIn("\x07", term_off.text())
+
+        # Opt-in: operation terminal event chimes once; cooldown suppresses
+        # duplicate chimes, then a later status change chimes again.
+        term = fakes.FakeTerminal()
+        app = self.make_app(terminal=term, env=env, clock=clock)
+        self.refresh(app)
+        self.assertNotIn("\x07", term.text())
+        app._record_operation_event(done_event(
+            1, opid="op-bell-0001", phase="completed", terminal=True))
+        self.assertEqual(term.text().count("\x07"), 1)
+        app._handle_event({
+            "type": "task_done", "name": "status", "ok": True,
+            "doc": status_doc(state="STOPPED", live=False)})
+        self.assertEqual(term.text().count("\x07"), 1)
+        clock.value += 2.0
+        app._handle_event({
+            "type": "task_done", "name": "status", "ok": True,
+            "doc": status_doc(state="READY", live=True)})
+        self.assertEqual(term.text().count("\x07"), 2)
+        clock.value += 2.0
+        app._handle_event({
+            "type": "bench_done",
+            "result": {"ok": False, "error": "test failure"}})
+        self.assertEqual(term.text().count("\x07"), 3)
+
+        # Plain/dumb terminal or journal replay never emits BEL.
+        term_plain = fakes.FakeTerminal(ansi=False)
+        app_plain = self.make_app(terminal=term_plain, env=env, clock=clock)
+        self.refresh(app_plain)
+        clock.value += 5.0
+        app_plain._record_operation_event(done_event(
+            2, opid="op-bell-0002", phase="completed", terminal=True))
+        self.assertNotIn("\x07", term_plain.text())
+        term_replay = fakes.FakeTerminal()
+        clock.value += 5.0
+        app_replay = self.make_app(terminal=term_replay, env=env, clock=clock)
+        self.refresh(app_replay)
+        app_replay._record_operation_event(done_event(
+            3, opid="op-bell-0003", phase="completed", terminal=True),
+            from_journal=True)
+        self.assertNotIn("\x07", term_replay.text())
+
+
 class BenchmarkTests(TuiBase):
     def test_benchmark_suite_probes_health_metrics_and_measures_completion(self):
         server = fakes.FakeChatServer(

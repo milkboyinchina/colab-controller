@@ -97,7 +97,9 @@ Then continue to §2.
   fallback (≥40×10 cells). OSC 52 endpoint copy is opt-in
   (`COLABCTL_OSC52=1/true/yes/on`), only for a validated loopback endpoint, and
   disabled for `dumb`/empty `TERM`; manual selection instructions are always
-  shown.
+  shown. Optional terminal bell/chime notification is opt-in
+  (`COLABCTL_BELL=1/true/yes/on`), disabled for `dumb`/plain/non-ANSI output,
+  and uses a short cooldown.
 - No HTTP server, listening socket, browser automation or external assets are
   used by the TUI. Its only outbound chat connection is direct loopback to the
   managed SSH tunnel (`127.0.0.1:<TUNNEL_PORT>/v1`); proxy environment variables
@@ -631,17 +633,22 @@ UI `tui.py` / `colabctl app`.
   remain versioned/redacted.
   Subprocesses capture stdout/stderr separately with timeouts and redacted
   stable errors; JSON/events never carry secrets/prompts/model output.
-- **Start progress/verbose UX:** human `up`/`start` prints the current step
-  (Preflight, Provisioning VM, Runtime, Profile, Bootstrapping, Waiting for
-  engine, Tunnel, Supervisor), the plan-specific cold-start estimate, and the
-  engine timeout. On an interactive non-dumb TTY the current step line updates
-  with an ASCII spinner and `elapsed / timeout` time (the displayed timeout is
-  `HEALTH_TIMEOUT`; the thin client keeps an extra 15-minute grace margin
-  before its own hard timeout); non-TTY/plain output prints
-  step lines without carriage-return animation. `--verbose` prints every
-  journal step with `+m:ss` timestamps and no spinner; combining `--verbose`
-  with `--json-events` is a usage error. Engine-health wait emits an initial
-  event and periodic (~60s) elapsed updates; the client wait timeout is
+- **Start/Stop progress/verbose UX:** human `up`/`start` prints the current
+  step (Preflight, Provisioning VM, Runtime, Profile, Bootstrapping, Waiting
+  for engine, Tunnel, Supervisor), the plan-specific cold-start estimate, and
+  the engine timeout; the bootstrapping progress message includes an ETA in
+  minutes (`ETA ~4-6 min; Free-shaped cold start` or
+  `ETA ~5-8 min; paid cold start`), and the health-wait step carries the same
+  ETA. Human `down`/`stop` streams its teardown steps (Stopping, Teardown
+  requested/verifying/verified) with the same progress display. On an
+  interactive non-dumb TTY the current step line updates with an ASCII spinner
+  and `elapsed / timeout` time (the displayed timeout is `HEALTH_TIMEOUT` for
+  start; the thin client keeps an extra 15-minute grace margin before its own
+  hard timeout); non-TTY/plain output prints step lines without
+  carriage-return animation. `--verbose` prints every journal step with
+  `+m:ss` timestamps and no spinner; combining `--verbose` with
+  `--json-events` is a usage error. Engine-health wait emits an initial event
+  and periodic (~60s) elapsed updates; the client wait timeout is
   `max(45 min, HEALTH_TIMEOUT + 15 min)`. JSON/event contracts are unchanged.
 - **Cold start vs idle/wall caps:** `started_at` is written after VM
   provisioning and before bootstrap, so cold start counts toward
@@ -789,9 +796,18 @@ UI `tui.py` / `colabctl app`.
   `start --json-events [--yes]` (paid `--yes` only after explicit TUI
   confirmation; Free omits it), Stop uses `stop --json`, and status/config/
   auth/cost use their versioned `--json` contracts. Start is disabled while
-  starting and its notice includes the plan's typical cold-start time and
-  configured engine timeout; Stop is global via `3`/Ctrl-X and duplicate
-  Stops are idempotent.
+  starting and its notice includes the plan's cold-start ETA (~4-6 min
+  Free-shaped / ~5-8 min paid) and configured engine timeout; Stop is global
+  via `3`/Ctrl-X and duplicate Stops are idempotent.
+  While an operation is active (starting or stopping, including the dedicated
+  `STOPPING SESSION` screen), the TUI progress header shows an animated ASCII
+  spinner and elapsed time; the UI redraws ~5x/second only during active
+  operations so long silent bootstrapping/teardown waits visibly move. Long
+  progress lines wrap instead of truncating (keeping the ETA visible), and the
+  bootstrapping journal step includes the plan-specific ETA in minutes.
+  Optional terminal bell (`COLABCTL_BELL=1`/true/yes/on, ANSI/non-dumb only,
+  1s cooldown) emits BEL on operation/benchmark/settings completion and
+  status state changes; default off.
   The TUI reads `state/lifecycle/journal.jsonl*` read-only for replay/reconnect
   from the last sequence, tolerates malformed/oversized tails, and handles
   hung/disconnected streams without blocking Stop/quit/resize.

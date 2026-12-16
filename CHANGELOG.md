@@ -8,6 +8,21 @@ own additive `schema_version`.
 
 ### Added
 
+- Start/stop progress now shows live activity and wait estimate:
+  - TUI `ACTIVITY` progress header (and the dedicated `STOPPING SESSION`
+    screen) shows an animated ASCII spinner plus elapsed time while starting
+    or stopping, and the UI redraws ~5x/second only during active operations
+    so long bootstrapping/teardown waits do not look frozen. Long progress
+    lines wrap instead of truncating.
+  - The bootstrapping progress message/health-wait hint includes an ETA in
+    minutes (`ETA ~4-6 min; Free-shaped cold start` or `ETA ~5-8 min; paid
+    cold start`); the TUI Start notice uses the same ETA wording.
+  - CLI human `down`/`stop` now streams its teardown steps with the same TTY
+    ASCII spinner + `elapsed / timeout` display used by `up`/`start`
+    (non-TTY prints step lines).
+  - Optional terminal chime: `COLABCTL_BELL=1`/true/yes/on emits a BEL on
+    operation/benchmark/settings completion and status state changes (1s
+    cooldown; disabled by default and for `dumb`/plain/non-ANSI terminals).
 - Added a light benchmark tool for checking VM/engine reachability and real
   inference speed with minimal tokens:
   - CLI `colabctl bench` probes the loopback `/health` (required) and

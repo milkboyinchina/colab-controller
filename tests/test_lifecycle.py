@@ -323,6 +323,45 @@ class ThinClientAndArbiterTests(LifecycleBase):
         self.assertIn("Provisioning VM: fake slow provisioning", text)
         self.assertIn("ready: http://127.0.0.1:18081/v1", text)
 
+    def test_down_progress_animates_current_step_on_tty(self):
+        release = threading.Event()
+        self.releases.append(release)
+        calls = []
+
+        def stop_block(cfg, request, ctx):
+            ctx.emit("stopping",
+                     "stop operation executing; verified teardown is authoritative")
+            ctx.emit("teardown_verifying", "fake slow teardown")
+            while not release.is_set():
+                time.sleep(0.01)
+            return self.success_stop(calls)(cfg, request, ctx)
+
+        self.make_worker(self.success_start(), stop_block)
+
+        class FakeTTY(io.StringIO):
+            def isatty(self):
+                return True
+
+        out = FakeTTY()
+
+        def releaser():
+            time.sleep(0.2)
+            release.set()
+
+        timer = threading.Thread(target=releaser, daemon=True)
+        timer.start()
+        with mock.patch.dict(os.environ, {"TERM": "xterm", "COLUMNS": "160"}), \
+                contextlib.redirect_stdout(out):
+            code = self.mod.main(["down"])
+        timer.join(timeout=1.0)
+        self.assertEqual(code, 0)
+        text = out.getvalue()
+        self.assertIn("\r", text)
+        self.assertRegex(text, r"\[[|/\\-]\] \d+:\d\d / \d+:\d\d")
+        self.assertIn("Stopping: stop operation executing", text)
+        self.assertIn("Teardown verifying: fake slow teardown", text)
+        self.assertIn("STOP CONFIRMED", text)
+
     def test_down_json_is_versioned_and_thin_client_exit_code(self):
         calls = []
         self.make_worker(self.success_start(), self.success_stop(calls))

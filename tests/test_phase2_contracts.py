@@ -580,6 +580,13 @@ class ErrorMappingTests(BaseCase):
         self.assertIn("waiting for engine health", events[0][1])
         self.assertIn("timeout 45m", events[0][1])
         self.assertIn("cold start", events[0][1])
+        self.assertIn("ETA ~5-8 min", events[0][1])
+        paid = self.mod.bootstrap_start_message(self.cfg(TIER="pro"))
+        self.assertIn("ETA ~5-8 min", paid)
+        self.assertIn("paid cold start", paid)
+        free = self.mod.bootstrap_start_message(self.cfg(TIER="free"))
+        self.assertIn("ETA ~4-6 min", free)
+        self.assertIn("Free-shaped cold start", free)
 
     def test_wall_cap_aborts_cold_start_with_forced_cleanup(self):
         sess = self.mod.Session(self.cfg(IDLE_MIN="0", MAX_SESSION_MIN="1"))

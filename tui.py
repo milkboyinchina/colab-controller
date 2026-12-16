@@ -61,6 +61,9 @@ CHAT_CONNECT_TIMEOUT = 5.0
 CHAT_READ_TIMEOUT = 120.0
 CHAT_SOCKET_POLL = 0.25
 EVENT_QUEUE_SIZE = 256
+TUI_SPINNER_FRAMES = ("|", "/", "-", "\\")
+TUI_ANIMATION_INTERVAL = 0.2
+TUI_BELL_COOLDOWN = 1.0
 MAX_PROGRESS_LINES = 6
 MAX_CHAT_HISTORY_MESSAGES = 12
 MAX_CHAT_HISTORY_CHARS = 12000
@@ -995,6 +998,18 @@ def terminal_supports_osc52(env=None) -> bool:
     """Capability gate: opt-in env plus a known, non-dumb TERM."""
     env = os.environ if env is None else env
     opt_in = str(env.get("COLABCTL_OSC52", "")).strip().lower()
+    if opt_in not in ("1", "true", "yes", "on"):
+        return False
+    term = str(env.get("TERM", "")).strip().lower()
+    if not term or term in ("dumb", "unknown"):
+        return False
+    return True
+
+
+def terminal_supports_bell(env=None) -> bool:
+    """Capability gate: bell/chime is opt-in and only for ANSI terminals."""
+    env = os.environ if env is None else env
+    opt_in = str(env.get("COLABCTL_BELL", "")).strip().lower()
     if opt_in not in ("1", "true", "yes", "on"):
         return False
     term = str(env.get("TERM", "")).strip().lower()
@@ -2526,6 +2541,9 @@ class TuiApp:
         self.settings_apply_in_progress = False
         self.active_operation_id = None
         self.operation_progress = deque(maxlen=MAX_PROGRESS_LINES)
+        self.operation_active = False
+        self.active_operation_started_at = None
+        self._last_bell_at = None
         self.seen_event_seqs = set()
         self.journal_seq = 0
         self.resume_seq = 0
@@ -2721,7 +2739,14 @@ class TuiApp:
             self.seen_event_seqs = set(sorted(self.seen_event_seqs)[-1000:])
         opid = rec.get("operation_id")
         if isinstance(opid, str) and opid:
+            if opid != self.active_operation_id:
+                self.active_operation_started_at = None
             self.active_operation_id = opid
+        if self.active_operation_started_at is None:
+            try:
+                self.active_operation_started_at = float(rec.get("at"))
+            except (TypeError, ValueError):
+                pass
         phase = _safe(rec.get("phase"), 40)
         message = _safe(rec.get("message") or "", 200)
         line = phase + (f": {message}" if message else "")
@@ -2731,8 +2756,13 @@ class TuiApp:
         if from_journal:
             self.resume_seq = max(self.resume_seq, seq)
         if rec.get("terminal"):
+            self.operation_active = False
             self._schedule_task("status")
             self._schedule_task("cost")
+            if not from_journal:
+                self._maybe_bell("operation finished")
+        else:
+            self.operation_active = True
         self._dirty = True
         return True
 
@@ -2775,7 +2805,12 @@ class TuiApp:
                         self.notice = "Google sign-in verified."
                         self.notice_kind = "info"
                 elif name == "status":
+                    old_state = (self.status_doc.get("state")
+                                 if isinstance(self.status_doc, dict) else None)
                     self.status_doc = doc
+                    new_state = doc.get("state")
+                    if old_state and new_state and old_state != new_state:
+                        self._maybe_bell(f"state {old_state}->{new_state}")
                 elif name == "cost":
                     self.cost_doc = doc
             else:
@@ -2792,6 +2827,7 @@ class TuiApp:
             return
         if kind == "start_done":
             self.start_in_progress = False
+            self._maybe_bell("start finished")
             result = event.get("result") if isinstance(event.get("result"), dict) else {}
             exit_code = result.get("exit_code")
             terminal = result.get("terminal")
@@ -2828,6 +2864,7 @@ class TuiApp:
             return
         if kind == "stop_done":
             self.stop_in_progress = False
+            self._maybe_bell("stop finished")
             result = event.get("result") if isinstance(event.get("result"), dict) else {}
             doc = result.get("doc") if isinstance(result.get("doc"), dict) else result
             if not isinstance(doc, dict):
@@ -2859,6 +2896,7 @@ class TuiApp:
             return
         if kind == "settings_apply_done":
             self.settings_apply_in_progress = False
+            self._maybe_bell("settings applied")
             result = event.get("result") if isinstance(event.get("result"), dict) else {}
             if result.get("error"):
                 self._set_notice(
@@ -2937,6 +2975,7 @@ class TuiApp:
             self.benchmark_in_progress = False
             if self.stop_in_progress:
                 return
+            self._maybe_bell("benchmark finished")
             result = event.get("result") if isinstance(event.get("result"), dict) else {}
             if result.get("ok"):
                 self._set_notice(format_benchmark_notice(result), "info")
@@ -2948,6 +2987,78 @@ class TuiApp:
                     f"{sanitize_untrusted(result.get('error') or 'unknown error', 300, 300)}",
                     "error")
             return
+
+    def operation_is_running(self) -> bool:
+        state, _reason = self.status_summary()
+        return bool(self.start_in_progress or self.stop_in_progress or
+                    self.operation_active or state in ("STARTING", "STOPPING"))
+
+    def _spinner_glyph(self) -> str:
+        try:
+            step = int(self.clock() / TUI_ANIMATION_INTERVAL)
+        except (TypeError, ValueError):
+            step = 0
+        return TUI_SPINNER_FRAMES[step % len(TUI_SPINNER_FRAMES)]
+
+    def _operation_elapsed_text(self) -> str:
+        started = self.active_operation_started_at
+        if (not isinstance(started, (int, float))
+                or isinstance(started, bool)):
+            return ""
+        try:
+            elapsed = max(0.0, time.time() - float(started))
+        except (TypeError, ValueError):
+            return ""
+        return format_duration(elapsed)
+
+    def _bell_enabled(self) -> bool:
+        return bool(self.terminal.ansi and terminal_supports_bell(self.env))
+
+    def _maybe_bell(self, reason: str = "") -> None:
+        if not self._bell_enabled():
+            return
+        now = self.clock()
+        if self._last_bell_at is not None:
+            try:
+                if now - self._last_bell_at < TUI_BELL_COOLDOWN:
+                    return
+            except (TypeError, ValueError):
+                pass
+        self._last_bell_at = now
+        try:
+            self.terminal.write("\x07")
+        except Exception:
+            pass
+
+    def _progress_entries(self, cols: int) -> list:
+        entries = []
+        total = len(self.operation_progress)
+        width = max(20, int(cols) - 6)
+        for idx, item in enumerate(self.operation_progress):
+            pieces = _wrap_plain(_safe(item, 1000), width)
+            for p_idx, piece in enumerate(pieces):
+                prefix = "    · " if p_idx == 0 else "      "
+                entries.append(("" if idx == total - 1 else "dim",
+                                prefix + piece, "progress"))
+        return entries
+
+    def _progress_header_entry(self, cols: int, *, state: str = "") -> tuple:
+        running = self.operation_is_running()
+        total = len(self.operation_progress)
+        elapsed = self._operation_elapsed_text()
+        if total:
+            text = f"{total} recent step(s)"
+        else:
+            label = state.lower() if state in ("STARTING", "STOPPING") else (
+                "starting" if self.start_in_progress else "stopping")
+            text = f"{label}..."
+        if running:
+            text += f" — [{self._spinner_glyph()}] running"
+            if elapsed:
+                text += f" ({elapsed} elapsed)"
+        return ("warn" if running else "",
+                "  " + "Progress:".ljust(FIELD_LABEL_WIDTH) + " " + text,
+                "progress_header")
 
     def _set_notice(self, text: str, kind: str = "info") -> None:
         self.notice = sanitize_untrusted(text, 600, 600)
@@ -3313,6 +3424,7 @@ class TuiApp:
             # The explicit TUI confirmation is the paid-start confirmation.
             args.append("--yes")
         self.start_in_progress = True
+        self.active_operation_started_at = time.time()
         self.screen = "home"
         self.input_buffer = ""
         self._start_cancel_event = threading.Event()
@@ -3324,9 +3436,9 @@ class TuiApp:
             health_timeout = 2700
         wait_timeout = max(45 * 60.0, float(max(1, health_timeout)) + 15 * 60.0)
         timeout_min = max(1, int(round(health_timeout / 60.0)))
-        estimate = ("Free-shaped cold start typically ~4-6 min (ready-made engine)"
+        estimate = ("Free-shaped cold start ETA ~4-6 min (ready-made engine)"
                     if is_free else
-                    "paid cold start typically ~5-8 min (ready-made engine + model download)")
+                    "paid cold start ETA ~5-8 min (ready-made engine + model download)")
         self._set_notice(
             f"Start requested; {estimate}; engine timeout {timeout_min} min. "
             "Provisioning progress will appear below.", "info")
@@ -3362,6 +3474,7 @@ class TuiApp:
             return
         self.stop_in_progress = True
         self.stop_verified = None
+        self.active_operation_started_at = time.time()
         if quit_after:
             self._set_notice("Stopping session and verifying teardown before exit. "
                              "Billing may continue until verification completes.",
@@ -5203,15 +5316,9 @@ class TuiApp:
         op_text = (f"{_safe(self.active_operation_id or 'none', 80)}  ·  "
                    f"Last event: {_safe(self.last_event_at or 'none', 30)}")
         entries += self._field_entries("Operation:", op_text, cols, group="optional")
-        if self.operation_progress:
-            entries.append(("",
-                            "  " + "Progress:".ljust(FIELD_LABEL_WIDTH) + " " +
-                            f"{len(self.operation_progress)} recent step(s)",
-                            "progress_header"))
-            total = len(self.operation_progress)
-            for idx, item in enumerate(self.operation_progress):
-                text = "    · " + _safe(item, max(20, int(cols) - 6))
-                entries.append(("" if idx == total - 1 else "dim", text, "progress"))
+        if self.operation_progress or self.operation_is_running():
+            entries.append(self._progress_header_entry(cols, state=state))
+            entries.extend(self._progress_entries(cols))
         entries.append(self._section_entry("ACTION INPUT", cols, "essential"))
         entries += self._indented_entries(
             "How: no input is needed here; keys are ignored while teardown "
@@ -5307,15 +5414,9 @@ class TuiApp:
         op_text = (f"{_safe(self.active_operation_id or 'none', 80)}  ·  "
                    f"Last event: {_safe(self.last_event_at or 'none', 30)}")
         entries += self._field_entries("Operation:", op_text, cols, group="optional")
-        if self.operation_progress:
-            entries.append(("",
-                            "  " + "Progress:".ljust(FIELD_LABEL_WIDTH) + " " +
-                            f"{len(self.operation_progress)} recent step(s)",
-                            "progress_header"))
-            total = len(self.operation_progress)
-            for idx, item in enumerate(self.operation_progress):
-                text = "    · " + _safe(item, max(20, int(cols) - 6))
-                entries.append(("" if idx == total - 1 else "dim", text, "progress"))
+        if self.operation_progress or self.operation_is_running():
+            entries.append(self._progress_header_entry(cols, state=state))
+            entries.extend(self._progress_entries(cols))
         entries.append(self._section_entry("ACTIONS", cols, "essential"))
         entries.extend(self._action_entries(cols))
         entries.extend(self._action_input_entries(
@@ -6096,8 +6197,11 @@ class TuiApp:
                 if self._resize_flag:
                     self._resize_flag = False
                     changed = True
+                animated = self.terminal.ansi and self.operation_is_running()
+                render_interval = (TUI_ANIMATION_INTERVAL if animated else 1.0)
                 if (self._dirty or changed or force_render or
-                        (self.terminal.ansi and self.clock() - last_render >= 1.0)):
+                        (self.terminal.ansi and
+                         self.clock() - last_render >= render_interval)):
                     self._dirty = False
                     force_render = False
                     last_render = self.clock()
