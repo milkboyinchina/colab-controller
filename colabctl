@@ -3202,18 +3202,21 @@ def cmd_watch(args) -> int:
     idle_desc = f">{idle_min}m" if idle_min > 0 else "disabled"
     info(f"supervisor: idle {idle_desc}, unreachable>{unreachable_stop}m, poll {poll}s")
 
+    free_profile = effective_plan(cfg)[0] == "free"
     tunnel_retry_at = 0.0
     try:
         while True:
             now = time.time()
 
-            # Money and wall stops are checked FIRST and unconditionally. A dead
-            # tunnel must never switch off the 40 CU stop or MAX_SESSION_MIN,
-            # which is exactly what a mid-sweep `pull` can cause.
-            spent, _soft, hard = budget_total(cfg)
-            if spent >= hard:
-                info(f"session hard budget reached: {spent} of {hard} CU; stopping the session")
-                return supervisor_request_stop("watch_budget")
+            # Paid per-session budget and wall stops are checked FIRST and
+            # unconditionally. A dead tunnel must never switch off the 40 CU
+            # stop or MAX_SESSION_MIN, which is exactly what a mid-sweep
+            # `pull` can cause. Free-shaped profiles have no local CU limits.
+            if not free_profile:
+                spent, _soft, hard = budget_total(cfg)
+                if hard is not None and spent >= hard:
+                    info(f"session hard budget reached: {spent} of {hard} CU; stopping the session")
+                    return supervisor_request_stop("watch_budget")
             started = session_started_at()
             if started and max_session > 0 and (now - started) / 60.0 >= max_session:
                 info(f"session reached its {max_session}m wall cap; stopping")
@@ -4408,10 +4411,13 @@ def current_cu(cfg: dict, live_balance=_UNSET) -> float:
 def budget_total(cfg: dict) -> tuple:
     """(session_spent, soft, hard) -- local per-session CU thresholds.
 
-    Only the current session's accrued CU counts toward the budget. The
-    historical ledger is reported for cost/history and never gates a new
-    session; each new session starts at 0 CU.
+    Free-shaped profiles have no local CU limits; paid sessions count only the
+    current session's accrued CU. The historical ledger is reported for
+    cost/history and never gates a new session; each new session starts at 0 CU.
     """
+    plan, _gpu = effective_plan(cfg)
+    if plan == "free":
+        return (current_cu(cfg), None, None)
     return (current_cu(cfg),
             cfg_int(cfg, "CU_BUDGET_SOFT"),
             cfg_int(cfg, "CU_BUDGET_HARD"))
@@ -4420,6 +4426,9 @@ def budget_total(cfg: dict) -> tuple:
 def budget_gate(cfg: dict) -> None:
     """Refuse to start/continue a session whose per-session hard budget is reached."""
     reconcile_pending_settlements()
+    plan, _gpu = effective_plan(cfg)
+    if plan == "free":
+        return
     spent, soft, hard = budget_total(cfg)
     if spent >= hard:
         fail("BUDGET_REACHED",
@@ -4496,21 +4505,26 @@ def cmd_cost(args) -> int:
         spent = round(accrued, 2)
         plan, _gpu = effective_plan(cfg)
         free = plan == "free"
-        budget_state = "over_hard" if spent >= hard else (
-            "past_soft" if soft > 0 and spent >= soft else "ok")
+        budget_state = ("account_dependent" if free else
+                        ("over_hard" if spent >= hard else (
+                            "past_soft" if soft > 0 and spent >= soft else "ok")))
         if free:
             effective_caps = {
                 "soft": None, "hard": None, "metering": "account_dependent",
                 "source": "free_shape_profile",
-                "note": ("Free-shaped profile requests no high-memory shape; "
-                         "CU metering depends on your Colab account. Check "
-                         "`colab usage` and the ledger for actual usage."),
+                "note": ("Free-shaped profile has no local CU soft/hard limits; "
+                         "CU metering depends on your Colab account. Google "
+                         "Colab may stop the Free-shaped VM without warning. "
+                         "Check `colab usage` and verify teardown."),
+                "warning": ("Google Colab may stop the Free-shaped VM without "
+                            "warning."),
             }
             next_action = {
                 "code": "none",
-                "text": ("Free-shaped profile: CU metering depends on your Colab "
-                         "account (verify with `colab usage`); stop when done and "
-                         "verify teardown."),
+                "text": ("Free-shaped profile: no local CU limits; CU metering "
+                         "depends on your Colab account and Google Colab may "
+                         "stop the VM without warning. Verify with `colab usage` "
+                         "and stop when done."),
             }
         else:
             effective_caps = {
@@ -4541,10 +4555,29 @@ def cmd_cost(args) -> int:
                 }
             else:
                 next_action = {"code": "none", "text": "Within budget."}
-        payload.update({
-            "schema_version": COST_SCHEMA_VERSION,
-            "command": "cost",
-            "budget": {
+        if free:
+            budget_block = {
+                "soft": None,
+                "hard": None,
+                "spent": spent,
+                "session_spent": spent,
+                "scope": "account_dependent",
+                "ledger_cu": ledger_value,
+                "current_session_cu": accrued,
+                "remaining_soft": None,
+                "remaining_hard": None,
+                "state": budget_state,
+                "metering": "account_dependent",
+                "metering_text": "CU metering depends on your Colab account (Free-shaped profile)",
+                "note": ("Free-shaped profile has no local CU soft/hard limits; "
+                         "CU metering depends on your Colab account. Google "
+                         "Colab may stop the Free-shaped VM without warning. "
+                         "Historical ledger spend is reference only."),
+                "warning": ("Google Colab may stop the Free-shaped VM without "
+                            "warning."),
+            }
+        else:
+            budget_block = {
                 "soft": soft,
                 "hard": hard,
                 "spent": spent,
@@ -4555,22 +4588,24 @@ def cmd_cost(args) -> int:
                 "remaining_soft": round(max(soft - spent, 0.0), 2),
                 "remaining_hard": round(max(hard - spent, 0.0), 2),
                 "state": budget_state,
-                "metering": "account_dependent" if free else "compute_units",
-                "metering_text": (
-                    "CU metering depends on your Colab account (Free-shaped profile)"
-                    if free else "compute units metered by Colab"),
+                "metering": "compute_units",
+                "metering_text": "compute units metered by Colab",
                 "note": ("Soft/hard values are local per-session stop thresholds "
                          "over the current session's accrued CU only (historical "
                          "ledger spend is not counted; each new session starts "
                          "at 0). Soft warns only; hard auto-stops the running "
                          "session. Polling/settlement delay can overshoot; not "
                          "guaranteed account caps."),
-            },
-            "budget_scope": "session",
+            }
+        payload.update({
+            "schema_version": COST_SCHEMA_VERSION,
+            "command": "cost",
+            "budget": budget_block,
+            "budget_scope": "account_dependent" if free else "session",
             "accrued_cu": accrued,
             "estimated_cu": accrued,
-            "soft_total": soft,
-            "hard_total": hard,
+            "soft_total": None if free else soft,
+            "hard_total": None if free else hard,
             "effective_caps": effective_caps,
             "next_action": next_action,
             "plan": {"key": plan, "free": free,
@@ -4584,13 +4619,20 @@ def cmd_cost(args) -> int:
     if args.month:
         rows = [r for r in rows if str(r.get("date", "")).startswith(args.month)]
 
-    spent, soft, hard = budget_total(cfg)
-    state = "over hard" if spent >= hard else (
-        "past soft" if soft > 0 and spent >= soft else "ok")
-    print(f"budget            session {spent} / {soft} soft / {hard} hard CU   [{state}]")
-    print(f"ledger history    {ledger_cu():.2f} CU (not a budget limit)")
-    print("                  per-session thresholds: soft warns only, hard stops the running session; each new session starts at 0")
-    print()
+    plan_key, _gpu = effective_plan(cfg)
+    if plan_key == "free":
+        print("budget            Free-shaped profile — no local CU soft/hard limits (account-dependent metering)")
+        print("warning           Google Colab may stop the Free-shaped VM without warning; save work often and verify teardown")
+        print(f"ledger history    {ledger_cu():.2f} CU (reference only)")
+        print()
+    else:
+        spent, soft, hard = budget_total(cfg)
+        state = "over hard" if spent >= hard else (
+            "past soft" if soft > 0 and spent >= soft else "ok")
+        print(f"budget            session {spent} / {soft} soft / {hard} hard CU   [{state}]")
+        print(f"ledger history    {ledger_cu():.2f} CU (not a budget limit)")
+        print("                  per-session thresholds: soft warns only, hard stops the running session; each new session starts at 0")
+        print()
 
     started = session_started_at()
     if started and not (args.month or args.session):
@@ -6162,10 +6204,15 @@ def cmd_doctor(args) -> int:
         print("\nnote  colab.env absent; defaults come from colab.env.example")
         print("      cp colab.env.example colab.env && chmod 600 colab.env")
 
-    spent, soft, hard = budget_total(cfg)
-    check(spent < hard, f"session budget {spent}/{hard} CU hard (per session)",
-          "over hard: stop/verify current session" if spent >= hard
-          else f"soft warning {soft} (per session); history ledger not counted")
+    plan_key, _gpu = effective_plan(cfg)
+    if plan_key == "free":
+        check(True, "budget Free-shaped: no local CU soft/hard limits",
+              "account-dependent metering; Google Colab may stop the VM without warning")
+    else:
+        spent, soft, hard = budget_total(cfg)
+        check(spent < hard, f"session budget {spent}/{hard} CU hard (per session)",
+              "over hard: stop/verify current session" if spent >= hard
+              else f"soft warning {soft} (per session); history ledger not counted")
 
     print(f"\n{problems} problem(s)")
     return 0 if problems == 0 else 1

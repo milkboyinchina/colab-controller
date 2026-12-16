@@ -984,7 +984,22 @@ class JournalAndContractsTests(BaseCase):
         self.assertEqual(free_payload["effective_caps"]["metering"],
                          "account_dependent")
         self.assertIn("CU metering depends", free_payload["next_action"]["text"])
+        self.assertIn("Google Colab may stop", free_payload["next_action"]["text"])
         self.assertEqual(free_payload["plan"]["metering"], "account_dependent")
+        # Free-shaped has no local CU soft/hard limits or limits fields.
+        self.assertIsNone(free_payload["budget"]["soft"])
+        self.assertIsNone(free_payload["budget"]["hard"])
+        self.assertIsNone(free_payload["budget"]["remaining_soft"])
+        self.assertIsNone(free_payload["budget"]["remaining_hard"])
+        self.assertEqual(free_payload["budget"]["scope"],
+                         "account_dependent")
+        self.assertEqual(free_payload["budget"]["state"],
+                         "account_dependent")
+        self.assertEqual(free_payload["budget_scope"], "account_dependent")
+        self.assertIsNone(free_payload["soft_total"])
+        self.assertIsNone(free_payload["hard_total"])
+        self.assertIn("Google Colab may stop",
+                      free_payload["budget"]["warning"])
         self.assertIn("records", free_payload)
         self.assertIn("current", free_payload)
 
@@ -1023,6 +1038,17 @@ class JournalAndContractsTests(BaseCase):
                 self.assertIn("session hard budget reached",
                               ctx.exception.detail)
                 self.assertNotIn("99", ctx.exception.detail)
+
+                # Free-shaped profile has no local CU soft/hard limits at all,
+                # even when the running session exceeds configured thresholds.
+                free_cfg = self.cfg(
+                    TIER="free", CU_BUDGET_SOFT=1, CU_BUDGET_HARD=1)
+                self.assertEqual(self.mod.budget_total(free_cfg),
+                                 (2.5, None, None))
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    self.mod.budget_gate(free_cfg)
+                self.assertEqual(err.getvalue(), "")
 
     def test_logs_retries_http_429_and_serializes_ssh_lock(self):
         cfg = self.cfg()

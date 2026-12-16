@@ -2666,6 +2666,13 @@ class TuiApp:
             return text, caveat
         budget = doc.get("budget") if isinstance(doc.get("budget"), dict) else {}
         spent = budget.get("spent", doc.get("accrued_cu"))
+        if free:
+            parts = []
+            if spent is not None:
+                parts.append(f"session spent {_safe(spent, 30)} CU")
+            parts.append("no local CU soft/hard limits (account-dependent metering)")
+            return (" · ".join(parts)
+                    if parts else "no local CU limits"), caveat
         soft = budget.get("soft", doc.get("soft_total"))
         hard = budget.get("hard", doc.get("hard_total"))
         remaining = budget.get("remaining_hard")
@@ -2694,6 +2701,14 @@ class TuiApp:
             return "unknown" + (f" ({err})" if err else " (check pending)")
         budget = doc.get("budget") if isinstance(doc.get("budget"), dict) else {}
         spent = budget.get("spent", doc.get("accrued_cu"))
+        if free:
+            parts = []
+            if spent is not None:
+                parts.append(f"session spent {_safe(spent, 30)} CU")
+            parts.append("no local CU soft/hard limits (account-dependent metering)")
+            return ("Free-shaped profile; CU metering depends on your Colab account "
+                    "(verify with colab usage); " + "; ".join(parts)
+                    + "; Google Colab may stop the Free-shaped VM without warning")
         soft = budget.get("soft", doc.get("soft_total"))
         hard = budget.get("hard", doc.get("hard_total"))
         remaining = budget.get("remaining_hard")
@@ -2709,9 +2724,6 @@ class TuiApp:
         if state:
             parts.append(f"state {_safe(state, 30)}")
         text = "; ".join(parts) if parts else "unknown"
-        if free:
-            return ("Free-shaped profile; CU metering depends on your Colab account "
-                    "(verify with colab usage); " + text)
         return (text + " (per-session local stop thresholds, not a guaranteed "
                 "account cap; history ledger is not counted)")
 
@@ -3348,7 +3360,8 @@ class TuiApp:
         draft = self.settings_draft
         if draft["plan"] == "free":
             self._settings_notify_draft(
-                "Free-shaped profile has no local CU budget gate.")
+                "Free-shaped profile has no local CU budget gate or soft/hard "
+                "limits.")
             return
         draft["soft"] = int(soft)
         draft["hard"] = int(hard)
@@ -4535,6 +4548,10 @@ class TuiApp:
                 "CU metering depends on your Colab account; verify with "
                 "`colab usage` before/after Start.",
                 cols, indent=2, group="essential")
+            entries += self._indented_entries(
+                "Warning: Google Colab may stop the Free-shaped VM without "
+                "warning; save work often and verify teardown.", cols,
+                indent=2, style="warn", group="essential")
         else:
             entries += self._indented_entries(
                 "Paid start: provisioning a paid Colab GPU may consume compute units.",
@@ -4712,12 +4729,19 @@ class TuiApp:
         entries += self._field_entries("", cost_note, cols, style="dim",
                                        group="normal")
         budget_rule = (
-            "Free-shaped — no local CU budget gate; metering depends on account"
+            "Free-shaped — no local CU budget gate or soft/hard limits; "
+            "metering depends on account"
             if plan.get("free") else
             "per-session CU caps — soft = warning only; hard = auto-stop "
             "threshold; each new session starts at 0")
         entries += self._field_entries("Budget rules:", budget_rule, cols,
                                        group="normal")
+        if plan.get("free"):
+            entries += self._indented_entries(
+                "Warning: Google Colab may stop the Free-shaped VM without "
+                "warning; save work often and verify teardown with "
+                "`colab usage`.", cols, style="warn", indent=2,
+                group="essential")
         alert = self._budget_alert()
         if alert:
             alert_style, alert_text = alert
@@ -4786,8 +4810,8 @@ class TuiApp:
         if self.screen == "settings":
             plan_info = TUI_PLANS[draft["plan"]]
             budget_text = (
-                "Free-shaped — no local CU budget gate; CU metering depends "
-                "on your Colab account"
+                "Free-shaped — no local CU soft/hard limits or budget gate; "
+                "CU metering depends on your Colab account"
                 if draft["plan"] == "free" else
                 f"{draft['soft']} CU soft / {draft['hard']} CU hard per "
                 "session — soft warns only; hard auto-stops this session; "
@@ -4983,13 +5007,14 @@ class TuiApp:
                 group="normal")
             if draft["plan"] == "free":
                 body += self._field_entries(
-                    "Scope:", "Free-shaped profile has no local CU budget "
-                    "gate; soft/hard thresholds are not enforced", cols,
-                    group="essential")
+                    "Scope:", "Free-shaped profile has no local CU soft/hard "
+                    "limits or budget gate; metering depends on your Colab "
+                    "account", cols, group="essential")
                 body += self._indented_entries(
-                    "CU metering depends on your Colab account (verify with "
-                    "`colab usage`).", cols, indent=2, style="dim",
-                    group="normal")
+                    "Warning: Google Colab may stop the Free-shaped VM without "
+                    "warning; save work often and verify teardown with "
+                    "`colab usage`.", cols, indent=2, style="warn",
+                    group="essential")
             else:
                 body += self._field_entries(
                     "Scope:", "per-SESSION only — each new session starts at "

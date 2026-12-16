@@ -976,12 +976,13 @@ def format_budget_lines(budget: str, soft: "int | None", hard: "int | None",
                         free: bool = False) -> list:
     lines = []
     if free:
-        lines.append("Budget: Free-shaped profile — CU metering depends on your "
-                     "Colab account (verify with `colab usage`).")
-        lines.append("Local CU thresholds do not gate this profile; historical "
-                     "ledger usage is shown for reference only.")
-        lines.append(f"Historical ledger usage: {ledger_used:.2f} CU "
-                     "(not a budget limit)")
+        lines.append("Budget: Free-shaped profile — no local CU soft/hard "
+                     "limits; CU metering depends on your Colab account "
+                     "(verify with `colab usage`).")
+        lines.append("Warning: Google Colab may stop the Free-shaped VM "
+                     "without warning; save work often and verify teardown.")
+        lines.append("Historical ledger usage is shown for reference only: "
+                     f"{ledger_used:.2f} CU (not a budget limit)")
         return lines
 
     lines.append(f"Historical ledger usage: {ledger_used:.2f} CU "
@@ -1019,9 +1020,12 @@ def spend_confirmation(plan: str, gpu: str) -> dict:
         return {
             "is_paid": False,
             "headline": ("Free-shaped profile: no high-memory GPU shape requested; "
-                         "CU metering depends on your Colab account."),
-            "detail": ("Uses a T4 (12 GB RAM) and the inkling profile; verify with "
-                       "`colab usage` before/after and stop with verified teardown."),
+                         "no local CU limits; CU metering depends on your Colab "
+                         "account."),
+            "detail": ("Uses a T4 (12 GB RAM) and the inkling profile; Google "
+                       "Colab may stop the Free-shaped VM without warning. Save "
+                       "work often, verify with `colab usage` before/after and "
+                       "stop with verified teardown."),
             "startup_estimate_cu": 0.0,
             "rates_cu_hr": {},
             "confirm_prompt": "Start now on the Free-shaped profile? [y/N]: ",

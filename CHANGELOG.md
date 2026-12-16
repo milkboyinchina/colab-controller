@@ -115,6 +115,13 @@ own additive `schema_version`.
   warning when the session approaches (>=80%) or crosses the soft limit and
   when the hard limit is reached; CU budget screens explain scope/rules and
   keep the custom input.
+- Free-shaped profiles no longer show local CU soft/hard limits or hard-stop
+  remainders in the TUI home/settings/cost output: free-shaped has no local CU
+  budget gate, limits are `None`/`account_dependent` in `cost --json`, and the
+  budget gate/supervisor/doctor do not enforce local CU thresholds for it.
+  Added an essential warning on TUI home, Settings budget, Start confirmation
+  and setup/cost output that Google Colab may stop the Free-shaped VM without
+  warning (save work often and verify teardown with `colab usage`).
 - Added `colabctl config apply --json`, which reads
   `{"updates": {KEY: VALUE, ...}}` from stdin (bounded), accepts only
   allowlisted non-secret config keys (including safe `OVERRIDE_HF_REPO`,

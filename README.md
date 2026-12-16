@@ -507,9 +507,13 @@ OpenAI-compatible client at the rendered URL. When you are done:
   session's accrued CU only: soft warns only (the TUI home screen warns when
   approaching/over, plus settings explain both); hard auto-stops the running
   session; each new session starts at 0 CU and historical ledger spend is not
-  a total limit. Local thresholds are not guaranteed account caps; polling or
-  settlement delay can overshoot. Conservative estimates: 10 CU ≈ 4.6 T4 h or
-  3.7 L4 h; 40 CU ≈ 18.4 T4 h or 14.7 L4 h.
+  a total limit. **Free-shaped profiles have no local CU soft/hard limits**;
+  CU metering depends on your Colab account. **Google Colab may stop the
+  Free-shaped VM without warning** — save work often and verify teardown with
+  `colab usage` (shown as a TUI home/settings/start warning). Local thresholds
+  are not guaranteed account caps; polling or settlement delay can overshoot.
+  Conservative estimates: 10 CU ≈ 4.6 T4 h or 3.7 L4 h; 40 CU ≈ 18.4 T4 h or
+  14.7 L4 h.
 - **Dry run:** `./colabctl setup --dry-run [--json]` performs no network,
   Colab, OAuth, keyring unlock, keygen, install, worker start or writes — it
   leaves the checkout and `HOME` untouched, overrides `--yes`,
@@ -823,7 +827,10 @@ Screens/actions:
   only; hard = auto-stop for the running session; each new session starts at
   0; historical ledger is not a total limit); the TUI home shows the same
   rules and warns when the session approaches or crosses the soft limit (and
-  when the hard limit is reached). `6 Review & apply` shows the pending
+  when the hard limit is reached). Free-shaped profiles show no local CU
+  soft/hard limits at all (account-dependent metering) and display an
+  essential warning that Google Colab may stop the Free-shaped VM without
+  warning. `6 Review & apply` shows the pending
   `colab.env` diff and actions `1/y Apply`, `2/b Back` (keep pending changes),
   and `3/n Cancel` (discard all changes and return home); `Esc` cancels the
   whole settings flow and discards changes on any settings screen, and `b`
@@ -957,7 +964,10 @@ threshold only (the TUI home warns when approaching/over and the settings
 screens explain both limits); hard auto-stops the running session when crossed
 by the supervisor. These are local thresholds, not guaranteed account caps, and
 polling/settlement delay can overshoot. `doctor` and `cost` print the per-session
-standing and historical ledger separately.
+standing and historical ledger separately. **Free-shaped profiles have no
+local CU soft/hard limits** (only account-dependent metering); Google Colab
+may stop the Free-shaped VM without warning, so save work often and verify
+teardown with `colab usage`.
 
 **Sessions also have idle and wall caps.** `IDLE_MIN` (default 30) stops the
 session after that many minutes with no requests; `IDLE_MIN=0` disables the

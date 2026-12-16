@@ -313,6 +313,9 @@ class BudgetSpendTests(unittest.TestCase):
         self.assertNotIn("refuse", high_ledger)
         free = "\n".join(sw.format_budget_lines("none", None, None, "T4", 0.0, True))
         self.assertIn("CU metering depends", free)
+        self.assertIn("no local CU soft/hard limits", free)
+        self.assertIn("Google Colab may stop the Free-shaped VM without warning",
+                      free)
         self.assertIn("not a budget limit", free)
         self.assertNotIn("no CU metering", free)
         self.assertNotIn("guaranteed account cap", free)

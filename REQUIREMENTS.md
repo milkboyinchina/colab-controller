@@ -525,9 +525,15 @@ UI `tui.py` / `colabctl app`.
   counts toward a threshold. `up`/worker budget gate checks the current-session
   standing, the supervisor stops on the per-session hard threshold, and
   `doctor`/`cost` report per-session standing separately from historical
-  `ledger_cu`. `cost --json` `budget.spent`/`session_spent` are per-session,
+  `ledger_cu`. **Free-shaped profiles have no local CU soft/hard limits**
+  (`budget_total` returns `(spent, None, None)`; budget gate/supervisor do not
+  stop them; `doctor`/`cost` report account-dependent metering) and warn that
+  Google Colab may stop the Free-shaped VM without warning. `cost --json`
+  paid fields `budget.spent`/`session_spent` are per-session,
   `budget.scope`/`budget_scope` are `"session"`, `budget.ledger_cu` is
-  historical-only, and `remaining_soft`/`remaining_hard` are per-session.
+  historical-only, and `remaining_soft`/`remaining_hard` are per-session;
+  free-shaped uses `scope`/`budget_scope`/`state="account_dependent"`, null
+  soft/hard/remaining/totals, and a Google Colab VM-stop `warning`.
 - **Config validation bounds:** `setup`/`config set`/preflight validate
   `POLY_CONTEXT`/`FREE_CONTEXT` 1024–1048576, `IDLE_MIN` 0–10080,
   `MAX_SESSION_MIN` 1–10080 and `>= IDLE_MIN` when idle is enabled,
@@ -599,9 +605,10 @@ UI `tui.py` / `colabctl app`.
   `schema_version`, `command`, `operation_id`, `code`, `message`, `error_info`.
   `cost --json` preserves `records` and `current` and adds `schema_version`,
   per-session budget (`scope: "session"`, `spent`, `session_spent`, separate
-  historical `ledger_cu`), accrued/estimated CU, soft/hard totals, effective
-  caps and next action. `config --json` and `auth --json` remain versioned/
-  redacted.
+  historical `ledger_cu`; free-shaped `scope: "account_dependent"` with null
+  limits and a Google Colab VM-stop warning), accrued/estimated CU, soft/hard
+  totals, effective caps and next action. `config --json` and `auth --json`
+  remain versioned/redacted.
   Subprocesses capture stdout/stderr separately with timeouts and redacted
   stable errors; JSON/events never carry secrets/prompts/model output.
 - **Start progress/verbose UX:** human `up`/`start` prints the current step
@@ -738,9 +745,11 @@ UI `tui.py` / `colabctl app`.
   (soft warns only, hard auto-stops, each new session starts at 0, historical
   ledger not a total limit), and the TUI home shows the same rules plus an
   essential warning when the session approaches (>=80%) or crosses the soft
-  limit and when the hard limit is reached. Settings are allowed only when
-  status is loaded and the session is stopped/not live (or failed with no
-  live session).
+  limit and when the hard limit is reached. Free-shaped profiles show no local
+  CU soft/hard limits (account-dependent metering) and show an essential
+  Google Colab may-stop-the-VM-without-warning alert on home, Settings budget
+  and Start confirmation. Settings are allowed only when status is loaded and
+  the session is stopped/not live (or failed with no live session).
   Review shows pending `colab.env` changes and overlay checksum/Gemma-4 KV
   caveats; `1/y` applies via fixed-argv `colabctl config apply --json` with
   validated JSON on stdin (allowlisted non-secret keys including safe

@@ -1103,11 +1103,37 @@ class SettingsActionTests(TuiBase):
         app.cost_doc = cost_doc(spent=0.0, soft=5, hard=10)
         app.cost_doc["budget"]["ledger_cu"] = 99.0
         self.assertNotIn("Warning:", app.render())
-        # Free-shaped profile has no local budget warning.
+        # Free-shaped profile has no local CU soft/hard limits and warns that
+        # Google Colab may stop the VM without warning.
         app.status_doc = status_doc(state="STOPPED", live=False, free=True)
         app.cost_doc = cost_doc(free=True, spent=99, soft=5, hard=10)
         self.assertIsNone(app._budget_alert())
-        self.assertIn("no local CU budget gate", app.render())
+        text = app.render()
+        self.assertIn("no local CU budget gate or soft/hard limits", text)
+        self.assertIn("no local CU soft/hard limits (account-dependent metering)",
+                      text)
+        self.assertIn("Google Colab may stop the Free-shaped VM without warning",
+                      text)
+        self.assertNotIn("per-session 5/10", text)
+        self.assertNotIn("CU before hard stop", text)
+        self.assertNotIn("soft/hard CU", text)
+        self.assertIn("CU metering depends", app.format_cost())
+        self.assertIn("no local CU soft/hard limits", app.format_cost())
+        self.assertIn("Google Colab may stop", app.format_cost())
+
+        # Free-shaped Settings budget screen likewise has no CU limit presets
+        # and shows the Google Colab VM-stop warning.
+        app.handle_input_chunk("7")
+        app.handle_input_chunk("4")
+        self.assertEqual(app.screen, "settings_budget")
+        text = app.render()
+        self.assertIn("no local CU soft/hard limits or budget gate", text)
+        self.assertIn("Google Colab may stop the Free-shaped VM without warning",
+                      text)
+        self.assertNotIn("20 CU soft", text)
+        self.assertNotIn("3 Custom", text)
+        app.handle_input_chunk("\x1b")
+        self.assertEqual(app.screen, "home")
 
     def test_settings_uncensored_overlay_catalog_apply_and_warnings(self):
         app, runner = self._stopped_app()
