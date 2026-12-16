@@ -336,7 +336,9 @@ class BudgetSpendTests(unittest.TestCase):
         self.assertEqual(len(paid_pairs), len(sw.PAID_MODEL_CHOICES))
         free_pairs = {(e["family"], e["model"])
                       for e in sw.FREE_MODEL_CHOICES}
-        self.assertEqual(free_pairs, {("inkling", "UD-Q2_K_XL")})
+        self.assertEqual(free_pairs, {
+            ("inkling", "UD-Q2_K_XL"), ("inkling", "IQ3_S"),
+            ("lfm25", "UD-Q3_K_XL")})
         for entry in sw.PAID_MODEL_CHOICES + sw.FREE_MODEL_CHOICES:
             for gpu in ("T4", "L4"):
                 self.assertGreaterEqual(sw._entry_context(entry, gpu), 1024)
@@ -1017,12 +1019,59 @@ class SetupCliTests(unittest.TestCase):
             ["setup"], answers=answers, detection=prepared_detection())
         self.assertEqual(code, 0, err)
         self.assertIn("Choose the Free-shaped model", out)
-        self.assertIn("only the measured compatible profile is listed", out)
+        self.assertIn("measured default plus upstream-estimated fits", out)
         self.assertIn("inkling / UD-Q2_K_XL @ 32K [default T4]", out)
+        self.assertIn("inkling / IQ3_S @ 32K", out)
+        self.assertIn("lfm25 / UD-Q3_K_XL @ 32K", out)
         self.assertIn("Profile:       free / inkling / UD-Q2_K_XL ctx=32768", out)
         self.assertNotIn("paid GPU", out)
         self.assertNotIn("GPU cost:", out)
         self.assertFalse((self.root / "colab.env").exists())
+
+    def test_free_additional_models_select_and_warn_unmeasured(self):
+        for model in ("inkling/IQ3_S", "lfm25/UD-Q3_K_XL", "UD-Q3_K_XL"):
+            with self.subTest(model=model):
+                code, out, err = self.run_cli(
+                    ["setup", "--dry-run", "--json", "--plan", "free",
+                     "--model", model],
+                    detection=prepared_detection())
+                self.assertEqual(code, 0, err)
+                payload = json.loads(out)
+                selection = payload["selection"]
+                self.assertEqual(selection["tier"], "free")
+                self.assertEqual(selection["free"], True)
+                self.assertEqual(selection["plan"], "free")
+                self.assertIn((selection["family"], selection["model"]),
+                              {("inkling", "IQ3_S"), ("lfm25", "UD-Q3_K_XL")})
+                self.assertEqual(selection["model_status"], "unmeasured")
+                warnings = "\n".join(payload["review"]["warnings"])
+                self.assertIn("unmeasured/unverified", warnings)
+                diff_map = {item["key"]: item["new"]
+                            for item in payload["env_diff"]}
+                self.assertEqual(diff_map["TIER"], "free")
+                self.assertEqual(diff_map["COLAB_HIGH_MEM"], "false")
+                if selection["family"] != "inkling":
+                    self.assertEqual(diff_map["FREE_FAMILY"],
+                                     selection["family"])
+                if selection["model"] != "UD-Q2_K_XL":
+                    self.assertEqual(diff_map["FREE_MODEL"],
+                                     selection["model"])
+                self.assertNotIn("FREE_CONTEXT", diff_map)
+                self.assertEqual(selection["context"], "32768")
+                self.assertIsNone(payload["review"]["gpu_cost"])
+                self.assertNotIn("paid GPU", out)
+
+        # Free choice list still rejects paid-only models/families.
+        for argv in (
+            ["setup", "--yes", "--offline", "--plan", "free",
+             "--model", "lfm25/UD-Q4_K_XL"],
+            ["setup", "--yes", "--offline", "--plan", "free",
+             "--model", "tiel/UD-IQ3_XXS"],
+        ):
+            code, out, err = self.run_cli(argv,
+                                          detection=prepared_detection())
+            self.assertNotEqual(code, 0)
+            self.assertIn("Free choices", err)
 
     def test_tty_menu_arrow_keys_select_and_restore_terminal(self):
         master, slave = os.openpty()

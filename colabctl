@@ -1467,6 +1467,7 @@ KNOWN_MODELS = {
     "inkling": ["UD-Q2_K_XL", "UD-Q3_K_XL", "IQ3_S", "UD-Q4_K_XL"],
     "tiel": ["UD-IQ3_XXS", "UD-Q3_K_XL", "UD-Q4_K_XL"],
     "qwen36": ["UD-IQ2_XS", "UD-Q2_K_XL", "UD-Q3_K_XL", "UD-Q4_K_XL"],
+    "lfm25": ["UD-Q4_K_XL", "UD-Q3_K_XL", "QAD-Q4_0", "UD-Q6_K_XL", "Q8_0"],
     "gemma4": ["UD-Q4_K_XL"],
     "ornith": ["APEX-I-COMPACT", "APEX-I-MINI", "APEX-I-QUALITY"],
 }
@@ -1477,6 +1478,7 @@ PROFILE_HINTS = {
     "inkling": "24 layers run as 48. No PLE table, 9.7 GB smallest. Free-tier candidate (unverified).",
     "tiel": "35B-A3B coding MoE, no PLE table.",
     "qwen36": "35B-A3B, mature, no PLE table.",
+    "lfm25": "24B-A2B; UD-Q3_K_XL ~10.9 GB fits 15 GiB T4 whole by upstream estimate; unmeasured here.",
     "gemma4": "4B active; more FLOPs/token than the 3B-A3B class.",
     "ornith": "MoE with APEX tier naming.",
 }

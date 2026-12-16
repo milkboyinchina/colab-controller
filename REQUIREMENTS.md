@@ -199,11 +199,14 @@ account/plan (Free-shaped vs Paid), paid GPU with cost (T4 ~2.17 CU/hr,
 10 CU ≈ 4.6 h, 40 CU ≈ 18.4 h; L4 ~2.72 CU/hr, 10 CU ≈ 3.7 h, 40 CU ≈ 14.7 h;
 only T4/L4 offered, other GPUs remain manual config), and a curated model
 list (all `KNOWN_MODELS` families/tiers on paid, marking unmeasured entries
-and warning in review; Free-shaped lists only measured compatible
-`inkling/UD-Q2_K_XL @32K` and rejects qwen4 because it needs 16–20+ GB RAM).
-Defaults are `qwen4/UD-Q2_K_XL @64K` on T4, `qwen4/UD-Q3_K_XL @128K` on L4,
-and `inkling/UD-Q2_K_XL @32K` on Free-shaped; selected model keys are written
-as `POLY_*` (paid) or `FREE_*` (Free-shaped). Noninteractive flags:
+and warning in review; Free-shaped lists measured compatible
+`inkling/UD-Q2_K_XL @32K` plus upstream-estimated fits `inkling/IQ3_S @32K`
+(12.0 GB, 3.5-bit GSQ-RCO) and `lfm25/UD-Q3_K_XL @32K` (10.9 GB, 24B-A2B;
+unmeasured, warning in review), and rejects qwen4 because it needs
+16–20+ GB RAM). Defaults are `qwen4/UD-Q2_K_XL @64K` on T4,
+`qwen4/UD-Q3_K_XL @128K` on L4, and `inkling/UD-Q2_K_XL @32K` on Free-shaped;
+selected model keys are written as `POLY_*` (paid) or `FREE_*` (Free-shaped).
+Noninteractive flags:
 `--plan free|paid-t4|paid-l4`, `--gpu T4|L4`, `--family`, `--model`
 (`FAMILY/MODEL` or a unique tier token), and `--context`; without model flags
 the existing config model is preserved. `colabctl auth` runs the

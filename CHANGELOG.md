@@ -18,8 +18,13 @@ own additive `schema_version`.
   - Model menu lists the curated paid catalog (all `KNOWN_MODELS` families/
     tiers, with footprint/speed notes and unmeasured entries marked plus a
     review warning; defaults `qwen4/UD-Q2_K_XL @64K` on T4 and
-    `qwen4/UD-Q3_K_XL @128K` on L4). Free-shaped lists only the measured
-    compatible `inkling/UD-Q2_K_XL @32K` and rejects qwen4 (16-20+ GB RAM).
+    `qwen4/UD-Q3_K_XL @128K` on L4). Free-shaped lists the measured
+    `inkling/UD-Q2_K_XL @32K` default plus unmeasured upstream-estimated
+    fits `inkling/IQ3_S @32K` (12.0 GB, 3.5-bit GSQ-RCO) and
+    `lfm25/UD-Q3_K_XL @32K` (10.9 GB, 24B-A2B; LFM Open License v1.0
+    commercial revenue cap), warning in review, and rejects qwen4
+    (16-20+ GB RAM). Adds the `lfm25` family (5 tiers) to `KNOWN_MODELS` and
+    the paid catalog.
   - Noninteractive flags: `--gpu T4|L4`, `--family`, `--model FAMILY/MODEL`
     (or a unique tier token), and `--context`; without model flags the
     existing config model is preserved. Selected keys are written to

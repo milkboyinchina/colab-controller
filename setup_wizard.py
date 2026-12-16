@@ -74,6 +74,7 @@ KNOWN_MODELS = {
     "inkling": ["UD-Q2_K_XL", "UD-Q3_K_XL", "IQ3_S", "UD-Q4_K_XL"],
     "tiel": ["UD-IQ3_XXS", "UD-Q3_K_XL", "UD-Q4_K_XL"],
     "qwen36": ["UD-IQ2_XS", "UD-Q2_K_XL", "UD-Q3_K_XL", "UD-Q4_K_XL"],
+    "lfm25": ["UD-Q4_K_XL", "UD-Q3_K_XL", "QAD-Q4_0", "UD-Q6_K_XL", "Q8_0"],
     "gemma4": ["UD-Q4_K_XL"],
     "ornith": ["APEX-I-COMPACT", "APEX-I-MINI", "APEX-I-QUALITY"],
 }
@@ -153,10 +154,12 @@ def _model_entry(family, model, context, detail, status="measured",
 
 
 # Curated setup choices. Paid covers every family/tier in KNOWN_MODELS (with
-# unmeasured profiles clearly marked); Free lists only the profile measured to
-# fit the 12 GB Free-shaped T4. Contexts are recommendations (L4 entries can
-# use a larger window where measured) and can be overridden with --context or
-# colabctl config set POLY_CONTEXT=... / FREE_CONTEXT=....
+# unmeasured profiles clearly marked); Free lists the measured profile plus
+# upstream-estimated fits for the 15 GiB T4 / 12 GB RAM Free-shaped profile
+# (unmeasured entries are marked and warn in review). Contexts are
+# recommendations (L4 entries can use a larger window where measured) and can
+# be overridden with --context or colabctl config set POLY_CONTEXT=... /
+# FREE_CONTEXT=....
 PAID_MODEL_CHOICES = [
     _model_entry("qwen4", "UD-Q2_K_XL", 65536,
                  "27.7 GB · RAM floor ~20 GB · 88.8-90% resident on T4 · 54-71 tok/s · measured",
@@ -212,6 +215,21 @@ PAID_MODEL_CHOICES = [
     _model_entry("inkling", "UD-Q4_K_XL", 32768,
                  "18.2 GB · fits T4, borderline VRAM · unmeasured here",
                  status="unmeasured"),
+    _model_entry("lfm25", "UD-Q4_K_XL", 32768,
+                 "14.9 GB · 24B-A2B · RAM ~20 GB beside 8 GB card · unmeasured here",
+                 status="unmeasured"),
+    _model_entry("lfm25", "UD-Q3_K_XL", 32768,
+                 "10.9 GB · 24B-A2B · fits 15 GiB T4 whole by upstream estimate; unmeasured on free T4",
+                 status="unmeasured"),
+    _model_entry("lfm25", "QAD-Q4_0", 32768,
+                 "13.6 GB · Liquid AI 4-bit file · RAM ~18 GB beside 8 GB card · unmeasured here",
+                 status="unmeasured"),
+    _model_entry("lfm25", "UD-Q6_K_XL", 32768,
+                 "21.9 GB · 24B-A2B · RAM ~27 GB beside 8 GB card · unmeasured here",
+                 status="unmeasured"),
+    _model_entry("lfm25", "Q8_0", 32768,
+                 "25.5 GB · 24B-A2B · RAM ~31 GB beside 8 GB card · unmeasured here",
+                 status="unmeasured"),
     _model_entry("gemma4", "UD-Q4_K_XL", 65536,
                  "~16 GB · 4B active · unverified/unmeasured here", status="unmeasured"),
     _model_entry("ornith", "APEX-I-COMPACT", 65536,
@@ -226,6 +244,12 @@ FREE_MODEL_CHOICES = [
     _model_entry("inkling", "UD-Q2_K_XL", 32768,
                  "9.7 GB · 100% resident on free T4 · 24.6 tok/s · measured; qwen4 needs 16-20+ GB RAM",
                  default_for=("T4",)),
+    _model_entry("inkling", "IQ3_S", 32768,
+                 "12.0 GB · 3.5-bit GSQ-RCO · fits 12/16 GB cards whole per upstream; unmeasured on free T4",
+                 status="unmeasured"),
+    _model_entry("lfm25", "UD-Q3_K_XL", 32768,
+                 "10.9 GB · 24B-A2B · fits 15 GiB T4 whole by upstream estimate; unmeasured on free T4",
+                 status="unmeasured"),
 ]
 
 
@@ -1883,8 +1907,8 @@ def _choose_model_interactive(cfg: dict, free: bool, gpu: str, args,
     table = _model_table(free)
     default_idx = _default_model_index(table, cfg, free, gpu)
     if free:
-        prompt = ("Choose the Free-shaped model (12 GB RAM; only the measured "
-                  "compatible profile is listed):")
+        prompt = ("Choose the Free-shaped model (12 GB T4; measured default "
+                  "plus upstream-estimated fits):")
     else:
         prompt = f"Choose the model for paid {gpu}:"
     idx = interactive_menu(
@@ -1960,7 +1984,8 @@ def _resolve_model_noninteractive(cfg: dict, free: bool, gpu: str,
                     raise SetupError(
                         f"model {family_arg}/{model_arg} is not supported for the "
                         "Free-shaped profile (12 GB RAM); qwen4 needs a 16-20 GB "
-                        "RAM floor. Choose a paid plan or inkling/UD-Q2_K_XL.")
+                        "RAM floor. Free choices: inkling/UD-Q2_K_XL, "
+                        "inkling/IQ3_S, lfm25/UD-Q3_K_XL.")
                 raise SetupError(
                     f"model {family_arg}/{model_arg} is not in the setup catalog")
             if family_arg not in KNOWN_MODELS:
@@ -1979,8 +2004,9 @@ def _resolve_model_noninteractive(cfg: dict, free: bool, gpu: str,
                 if free:
                     raise SetupError(
                         f"family {family_arg!r} is not supported for the "
-                        "Free-shaped profile (12 GB RAM); only inkling/UD-Q2_K_XL "
-                        "is measured to fit. Choose a paid plan for larger models.")
+                        "Free-shaped profile (12 GB RAM); Free choices: "
+                        "inkling/UD-Q2_K_XL, inkling/IQ3_S, lfm25/UD-Q3_K_XL. "
+                        "Choose a paid plan for larger models.")
                 raise SetupError(
                     f"family {family_arg!r} is not in the setup catalog")
             raise SetupError(
@@ -2006,8 +2032,8 @@ def _resolve_model_noninteractive(cfg: dict, free: bool, gpu: str,
                     raise SetupError(
                         f"model {valid_fams[0]}/{model_arg} is not supported for "
                         "the Free-shaped profile (12 GB RAM); qwen4 and larger "
-                        "families need 16-20+ GB RAM. Choose a paid plan or "
-                        "inkling/UD-Q2_K_XL.")
+                        "families need 16-20+ GB RAM. Free choices: "
+                        "inkling/UD-Q2_K_XL, inkling/IQ3_S, lfm25/UD-Q3_K_XL.")
                 raise SetupError(
                     f"model {model_arg!r} is not in the setup catalog")
             raise SetupError(

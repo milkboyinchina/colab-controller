@@ -35,9 +35,10 @@ That split is why `qwen4` cannot run on a free tier (RAM) while Inkling can
 
 `colabctl setup` offers these choices in its model menu (paid: every family/
 tier below, with unmeasured entries marked; Free-shaped: the measured
-`inkling / UD-Q2_K_XL @32K` profile) and its paid GPU menu shows CU/hr and
-budget-hour estimates for T4 and L4. You can also set it directly in
-`colab.env`:
+`inkling / UD-Q2_K_XL @32K` default plus unmeasured upstream-estimated fits
+`inkling / IQ3_S @32K` and `lfm25 / UD-Q3_K_XL @32K`) and its paid GPU menu
+shows CU/hr and budget-hour estimates for T4 and L4. You can also set it
+directly in `colab.env`:
 
 ```ini
 TIER=auto                     # picks FREE_* or POLY_* from measured RAM
@@ -94,9 +95,18 @@ No n-gram table, which is what makes free tier plausible.
 | Tier | Download | RAM beside an 8 GB card | Fits 15 GiB VRAM? | Fits free tier? |
 |---|---:|---:|:--:|:--:|
 | **`UD-Q2_K_XL`** | **9.7 GB** | ~13 GB (8 GB card) / **1.14 GiB anon** (T4) | **fully** measured | **yes** measured (free T4) |
-| `IQ3_S` | 12.0 GB | ~15 GB | fully | unlikely |
-| `UD-Q3_K_XL` | 14.2 GB | ~17 GB | fully | unlikely |
-| `UD-Q4_K_XL` | 18.2 GB | ~21 GB | borderline | no |
+| `IQ3_S` | 12.0 GB | ~15 GB | fully; upstream says fits 12/16 GB cards whole | **upstream-estimated**; unmeasured on free T4 (provided in setup with warning) |
+| `UD-Q3_K_XL` | 14.2 GB | ~17 GB | fully, but ~15 GiB T4 has almost no headroom | unlikely; not offered |
+| `UD-Q4_K_XL` | 18.2 GB | ~21 GB | borderline | no; not offered |
+
+> **Additional free-shaped fit (unmeasured):** `lfm25 / UD-Q3_K_XL` (LFM2.5-24B-A2B,
+> 10.9 GB) keeps all experts in a 15 GiB T4 by upstream `poly_ram_need` estimate
+> (~13.4 GiB VRAM incl. 3.9 GiB beside experts) and is offered in setup with an
+> unmeasured warning; LFM Open License v1.0 limits commercial use to companies
+> under $10M yearly revenue. `qwen36 / UD-Q2_K_XL` (~14.26 GiB) and
+> `gemma4 / UD-Q2_K_XL` (upstream KV uses int8/int8k, not the harness default
+> q8_0) are close but not offered; `clover`/`groot` are not in upstream's q8_0
+> KV list, and `mellum` has no PolyStrata family.
 
 The RAM figures are quoted beside an **8 GB** card. A T4 gives 15 GiB, so more
 experts stay in VRAM and the real host need should be lower — inference, not a

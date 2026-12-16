@@ -58,7 +58,9 @@ The recommended path for a medium-low technical user is the terminal UI,
    Free-shaped or Paid, pick a paid GPU with its CU/hr cost and budget-hour
    estimates (T4 or L4), then choose a model with footprint/speed notes
    (default `qwen4 / UD-Q2_K_XL` on T4, `qwen4 / UD-Q3_K_XL @ 128K` on L4,
-   `inkling / UD-Q2_K_XL` on Free-shaped). It shows plain-language spend caps,
+   `inkling / UD-Q2_K_XL` on Free-shaped, plus unmeasured upstream-estimated
+   free fits `inkling / IQ3_S` and `lfm25 / UD-Q3_K_XL`). It shows
+   plain-language spend caps,
    every config key/file it will change before writing, and keeps
    `colab.env.bak` (mode 0600). If `setup` reports missing
    tools, run the commands it prints and re-run `setup`; optional
@@ -469,11 +471,15 @@ OpenAI-compatible client at the rendered URL. When you are done:
   ~2.17 CU/hr, 10 CU ≈ 4.6 h, 40 CU ≈ 18.4 h; L4: ~2.72 CU/hr, 10 CU ≈ 3.7 h,
   40 CU ≈ 14.7 h); `G4/H100/A100` remain manual `colab.env` settings. Model
   choices cover the families in `KNOWN_MODELS` on paid plans (unmeasured
-  entries are marked and add a review warning); Free-shaped lists only the
-  measured compatible `inkling / UD-Q2_K_XL @ 32K` and rejects qwen4 (needs
-  16-20+ GB RAM vs ~12 GB Free T4). Selected model keys are written as
-  `POLY_*` for paid or `FREE_*` for Free-shaped; contexts are recommended per
-  model/GPU and can be overridden with `--context` or `colabctl config set`.
+  entries are marked and add a review warning); Free-shaped lists the measured
+  compatible `inkling / UD-Q2_K_XL @ 32K` plus two upstream-estimated fits for
+  the 15 GiB T4 / 12 GB RAM profile — `inkling / IQ3_S` (12.0 GB, 3.5-bit
+  GSQ-RCO) and `lfm25 / UD-Q3_K_XL` (10.9 GB, 24B-A2B; LFM Open License v1.0
+  has a commercial revenue cap) — marked unmeasured with a review warning; it
+  rejects qwen4 (needs 16-20+ GB RAM vs ~12 GB Free T4). Selected model keys
+  are written as `POLY_*` for paid or `FREE_*` for Free-shaped; contexts are
+  recommended per model/GPU and can be overridden with `--context` or
+  `colabctl config set`.
 - **Budgets:** Light = 5 soft / 10 hard CU; Standard = 20 soft / 40 hard CU;
   Custom accepted. Hard values are local cumulative stop thresholds over
   finished ledger + current session, not guaranteed account caps; polling or
