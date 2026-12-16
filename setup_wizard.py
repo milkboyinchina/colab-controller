@@ -29,7 +29,7 @@ ENV_BACKUP_SUFFIX = ".bak"
 # Keep in sync with colab.env.example.  Used to reject typos before any write.
 DEFAULT_KNOWN_KEYS = {
     "COLAB_SESSION", "COLAB_GPU", "COLAB_HIGH_MEM", "COLAB_PROJECT",
-    "POLY_DATA", "POLY_REPO", "HF_TOKEN", "POLY_FAMILY", "POLY_MODEL",
+    "POLY_DATA", "POLY_REPO", "POLY_REF", "HF_TOKEN", "POLY_FAMILY", "POLY_MODEL",
     "POLY_CONTEXT", "POLY_KV", "POLY_PORT", "POLY_MTP", "POLY_DRAFTER",
     "POLY_ARGS", "FREE_FAMILY", "FREE_MODEL", "FREE_CONTEXT",
     "PRO_MIN_RAM_GB", "TIER", "POLY_PREFETCH", "OVERRIDE_HF_REPO",
@@ -79,7 +79,8 @@ KNOWN_MODELS = {
 # credential/key paths and no arbitrary repository overrides.
 CONFIG_SET_ALLOWLIST = {
     "COLAB_SESSION", "COLAB_GPU", "COLAB_HIGH_MEM", "POLY_FAMILY",
-    "POLY_MODEL", "POLY_CONTEXT", "POLY_KV", "POLY_PORT", "POLY_MTP",
+    "POLY_MODEL", "POLY_CONTEXT", "POLY_KV", "POLY_PORT", "POLY_REF",
+    "POLY_MTP",
     "POLY_DRAFTER", "FREE_FAMILY", "FREE_MODEL", "FREE_CONTEXT",
     "PRO_MIN_RAM_GB", "TIER", "CU_BUDGET_SOFT", "CU_BUDGET_HARD",
     "IDLE_MIN", "MAX_SESSION_MIN", "WATCH_POLL", "UNREACHABLE_STOP_MIN",
@@ -324,6 +325,19 @@ def validate_config_value(key: str, value, known_keys=None) -> str:
         val = raw.strip()
         if key == "POLY_REPO" and not val:
             raise SetupError("POLY_REPO must not be empty")
+        return val
+
+    if key == "POLY_REF":
+        val = raw.strip()
+        if val == "latest-release":
+            return val
+        if (not val or len(val) > 128 or val.startswith("-") or
+                ".." in val or not re.fullmatch(
+                    r"[A-Za-z0-9][A-Za-z0-9._-]*(?:/[A-Za-z0-9._-]+)*",
+                    val)):
+            raise SetupError(
+                "POLY_REF must be latest-release or a safe git tag/branch "
+                "(for example v0.2.20-poly.15 or main)")
         return val
 
     if key == "CLIENTS_OUT":

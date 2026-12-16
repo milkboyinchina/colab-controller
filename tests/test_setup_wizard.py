@@ -195,6 +195,12 @@ class WriterTests(unittest.TestCase):
             {"COLAB_PROJECT": "/"},
             {"COLAB_PROJECT": "/content"},
             {"POLY_DATA": "/content/../etc"},
+            {"POLY_REF": ""},
+            {"POLY_REF": "bad ref"},
+            {"POLY_REF": "-evil"},
+            {"POLY_REF": "a..b"},
+            {"POLY_REF": "bad;command"},
+            {"POLY_REF": "x" * 129},
         ]
         for updates in bad_updates:
             with self.subTest(updates=updates):
@@ -927,17 +933,24 @@ class ConfigCliTests(unittest.TestCase):
                          "19000")
         with self.assertRaises(sw.SetupError):
             sw.validate_config_value("TUNNEL_PORT", "80")
+        for ref in ("latest-release", "v0.2.20-poly.15", "main",
+                    "release/test-1"):
+            self.assertEqual(sw.validate_config_value("POLY_REF", ref), ref)
+        for bad_ref in ("", "bad ref", "-evil", "a..b", "bad;command"):
+            with self.assertRaises(sw.SetupError):
+                sw.validate_config_value("POLY_REF", bad_ref)
         for key, value in (("COLAB_PROJECT", "/content"),
                            ("POLY_DATA", "/content/../etc")):
             with self.assertRaises(sw.SetupError):
                 sw.validate_config_value(key, value)
         code, out, err = self.run_main(
             ["config", "set", "POLY_MODEL=UD-Q3_K_XL", "POLY_KV=q4_0",
-             "WATCH_POLL=30"])
+             "WATCH_POLL=30", "POLY_REF=v0.2.20-poly.15"])
         self.assertEqual(code, 0, err)
         values = sw.parse_env_text(self.mod.ENV_FILE.read_text(encoding="utf-8"))[0]
         self.assertEqual(values["POLY_MODEL"], "UD-Q3_K_XL")
         self.assertEqual(values["POLY_KV"], "q4_0")
+        self.assertEqual(values["POLY_REF"], "v0.2.20-poly.15")
         self.assertEqual(values["WATCH_POLL"], "30")
         code, out, err = self.run_main(
             ["config", "set", "IDLE_MIN=600", "MAX_SESSION_MIN=300"])

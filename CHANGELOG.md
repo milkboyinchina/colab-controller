@@ -8,6 +8,13 @@ own additive `schema_version`.
 
 ### Changed
 
+- PolyStrata checkouts now default to `POLY_REF=latest-release`, which resolves
+  the latest stable GitHub release tag before cloning. PolyStrata's ready-made
+  `strata-poly` engine assets are keyed by the engine source hash; an unpinned
+  `main` checkout ahead of the release used to miss the asset and fall back to
+  a slow local compile. Explicit release tags or branches are also supported
+  and validated, and bootstrap logs the resolved ref, source commit and engine
+  build metadata (`source=release` when the prebuilt engine was used).
 - `colabctl setup` now explains **idle cap** (stop after this many minutes with
   no requests) and **wall cap** (maximum session duration, even while requests
   keep arriving) at the interactive prompts and in the review screen, and shows

@@ -646,6 +646,76 @@ class ErrorMappingTests(BaseCase):
         self.assertIn("verified teardown completed", result["message"])
         down.assert_called_once()
 
+    def test_poly_ref_validation_remote_env_and_bootstrap_pin(self):
+        example = self.mod.parse_env(REPO / "colab.env.example")
+        self.assertEqual(example["POLY_REF"], "latest-release")
+        cfg = self.cfg(POLY_REF="v0.2.20-poly.15")
+        env_text = self.mod.build_remote_env(
+            cfg, {"family": "qwen4", "model": "UD-Q2_K_XL",
+                  "context": "65536", "tier": "pro"}, 8081)
+        self.assertIn("POLY_REF=v0.2.20-poly.15\n", env_text)
+        self.assertEqual(
+            self.mod.build_remote_env(
+                self.cfg(), {"family": "qwen4", "model": "UD-Q2_K_XL",
+                             "context": "65536", "tier": "pro"}, 8081),
+            env_text.replace("POLY_REF=v0.2.20-poly.15",
+                             "POLY_REF=latest-release"))
+
+        for bad in ("-evil", "bad ref", "a..b", "bad;cmd", "x" * 129):
+            with self.subTest(bad=bad):
+                sess = self.mod.Session(self.cfg(POLY_REF=bad))
+                with mock.patch.object(self.mod, "have", return_value=True), \
+                        mock.patch.object(self.mod, "port_free", return_value=True), \
+                        mock.patch.object(self.mod, "tunnel_pid", return_value=None):
+                    with self.assertRaises(self.mod.ColabctlError) as ctx:
+                        sess.preflight()
+                self.assertEqual(ctx.exception.error_code, "CONFIG_INVALID")
+                self.assertIn("POLY_REF", ctx.exception.detail)
+        for good in ("latest-release", "v0.2.20-poly.15", "main"):
+            self.assertEqual(self.mod.cfg_poly_ref(self.cfg(POLY_REF=good)),
+                             good)
+
+        bootstrap = REPO / "remote" / "bootstrap.sh"
+        syntax = subprocess.run(["sh", "-n", str(bootstrap)],
+                                capture_output=True, text=True)
+        self.assertEqual(syntax.returncode, 0, syntax.stderr)
+        source = bootstrap.read_text(encoding="utf-8")
+        self.assertIn('--branch "$USE_REF"', source)
+        self.assertIn("$base/releases/latest", source)
+        self.assertIn('POLY_REF="${POLY_REF:-latest-release}"', source)
+        self.assertIn("engine-poly/BUILD.json", source)
+        start = source.index("resolve_poly_ref() {")
+        end = source.index("\n}\n", start) + 3
+        func = source[start:end]
+        bindir = self.root / "fakebin"
+        bindir.mkdir()
+        fake_curl = bindir / "curl"
+        fake_curl.write_text(
+            "#!/bin/sh\n"
+            "printf '%s\\n' "
+            "'https://github.com/simplexai-labs/PolyStrata/releases/tag/v0.2.20-poly.15'\n",
+            encoding="utf-8")
+        fake_curl.chmod(0o755)
+        env = dict(os.environ, PATH=f"{bindir}:{os.environ.get('PATH', '')}",
+                   POLY_REPO="https://github.com/simplexai-labs/PolyStrata",
+                   POLY_REF="latest-release")
+        resolved = subprocess.run(
+            ["sh", "-c", func + "\nresolve_poly_ref\n"],
+            env=env, capture_output=True, text=True)
+        self.assertEqual(resolved.returncode, 0, resolved.stderr)
+        self.assertEqual(resolved.stdout.strip(), "v0.2.20-poly.15")
+        explicit = subprocess.run(
+            ["sh", "-c", func + "\nresolve_poly_ref\n"],
+            env=dict(env, POLY_REF="main"),
+            capture_output=True, text=True)
+        self.assertEqual(explicit.returncode, 0, explicit.stderr)
+        self.assertEqual(explicit.stdout.strip(), "main")
+        failed = subprocess.run(
+            ["sh", "-c", func + "\nresolve_poly_ref\n"],
+            env=dict(env, POLY_REPO="https://example.invalid/PolyStrata"),
+            capture_output=True, text=True)
+        self.assertNotEqual(failed.returncode, 0)
+
     def test_preflight_enforces_new_config_bounds_and_safe_paths(self):
         cases = (
             ({"IDLE_MIN": "600", "MAX_SESSION_MIN": "300"},

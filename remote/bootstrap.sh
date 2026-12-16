@@ -17,10 +17,11 @@ set -a
 set +a
 
 : "${POLY_FAMILY:?}" "${POLY_MODEL:?}" "${COLAB_PROJECT:?}" "${POLY_DATA:?}" "${POLY_PORT:?}"
+POLY_REF="${POLY_REF:-latest-release}"
 export POLY_DATA                     # setup.sh must write where colabctl looks
 export PATH="/content/pybin:$PATH"
 
-log "family=$POLY_FAMILY model=$POLY_MODEL ctx=$POLY_CONTEXT kv=$POLY_KV port=$POLY_PORT"
+log "family=$POLY_FAMILY model=$POLY_MODEL ctx=$POLY_CONTEXT kv=$POLY_KV port=$POLY_PORT ref=$POLY_REF"
 
 # ── 1. an interpreter that can actually build a venv ───────────────────────
 # Colab's default python3 is 3.13 without ensurepip, so setup.sh's own check
@@ -68,6 +69,37 @@ hash -r 2>/dev/null || true
 }
 
 # ── 2. the engine source ───────────────────────────────────────────────────
+# Pin to the latest stable PolyStrata release so setup.sh downloads the
+# matching ready-made strata-poly asset instead of compiling from source.
+# PolyStrata assets are keyed by the engine source hash; an unpinned `main`
+# checkout is often ahead of the release and falls back to a 10-30 minute build.
+resolve_poly_ref() {
+  case "${POLY_REF:-latest-release}" in
+    latest-release)
+      base="${POLY_REPO%.git}"
+      base="${base%/}"
+      case "$base" in
+        https://github.com/*) ;;
+        *) return 1 ;;
+      esac
+      url="$(curl -fsSLI -o /dev/null -w '%{url_effective}' \
+        "$base/releases/latest" 2>/dev/null || true)"
+      case "$url" in
+        */releases/tag/*) ;;
+        *) return 1 ;;
+      esac
+      tag="${url##*/}"
+      [ -n "$tag" ] || return 1
+      printf '%s\n' "$tag"
+      return 0
+      ;;
+    *)
+      printf '%s\n' "$POLY_REF"
+      return 0
+      ;;
+  esac
+}
+
 if [ ! -d "$COLAB_PROJECT/.git" ]; then
   case "$COLAB_PROJECT" in
     / | /content | "") log "FATAL: refusing to delete COLAB_PROJECT=$COLAB_PROJECT"; exit 1 ;;
@@ -77,7 +109,21 @@ if [ ! -d "$COLAB_PROJECT/.git" ]; then
   fi
   log "cloning engine source"
   rm -rf -- "$COLAB_PROJECT"
-  git clone --depth 1 -q "$POLY_REPO" "$COLAB_PROJECT"
+  if USE_REF="$(resolve_poly_ref)"; then
+    if [ "$POLY_REF" = "latest-release" ]; then
+      log "resolved latest PolyStrata release: $USE_REF"
+    else
+      log "checkout ref: $USE_REF"
+    fi
+    git clone --depth 1 -q --branch "$USE_REF" "$POLY_REPO" "$COLAB_PROJECT" || {
+      log "FATAL: git clone failed for $POLY_REPO (ref $USE_REF)"
+      exit 1
+    }
+  else
+    log "WARNING: could not resolve latest PolyStrata release; cloning default branch (the engine may compile locally)"
+    git clone --depth 1 -q "$POLY_REPO" "$COLAB_PROJECT"
+  fi
+  log "engine source commit: $(git -C "$COLAB_PROJECT" rev-parse --short HEAD 2>/dev/null || echo unknown)"
 fi
 cd "$COLAB_PROJECT"
 
@@ -205,6 +251,21 @@ if [ -n "${OVERRIDE_HF_REPO:-}" ]; then
     mv -f "$NEW" "$TARGET"
     log "override installed"
   fi
+fi
+
+# ── 5b. report whether setup used the ready-made engine ────────────────────
+if [ -f "$COLAB_PROJECT/terminal/engine-poly/BUILD.json" ]; then
+  log "engine build: $(/content/pybin/python3 -c '
+import json, sys
+try:
+    d = json.load(open(sys.argv[1]))
+except Exception:
+    print("metadata-unreadable"); raise SystemExit
+print("source=%s archs=%s cuda=%s" % (
+    d.get("source", "?"),
+    ",".join(str(x) for x in d.get("archs", [])) or "?",
+    d.get("cuda", "?")))
+' "$COLAB_PROJECT/terminal/engine-poly/BUILD.json" 2>/dev/null || echo metadata-unreadable)"
 fi
 
 # ── 6. patch port / context / kv, and prove it applied ─────────────────────

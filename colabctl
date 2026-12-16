@@ -750,6 +750,19 @@ def cfg_safe_abs_path(cfg: dict, key: str) -> str:
     return path
 
 
+def cfg_poly_ref(cfg: dict) -> str:
+    raw = cfg_str(cfg, "POLY_REF").strip() or "latest-release"
+    if raw == "latest-release":
+        return raw
+    if (len(raw) > 128 or raw.startswith("-") or ".." in raw or
+            not re.fullmatch(
+                r"[A-Za-z0-9][A-Za-z0-9._-]*(?:/[A-Za-z0-9._-]+)*", raw)):
+        fail("CONFIG_INVALID",
+             "POLY_REF must be latest-release or a safe git tag/branch "
+             "(for example v0.2.20-poly.15 or main)")
+    return raw
+
+
 def cfg_bool(cfg: dict, key: str) -> bool:
     return cfg_str(cfg, key).strip().lower() in ("1", "true", "yes", "on")
 
@@ -2679,6 +2692,7 @@ class Session:
             fail("PORT_BUSY", "TUNNEL_PORT=8080 is taken by Colab's node process")
         cfg_safe_abs_path(cfg, "COLAB_PROJECT")
         cfg_safe_abs_path(cfg, "POLY_DATA")
+        cfg_poly_ref(cfg)
         family = cfg_str(cfg, "POLY_FAMILY")
         model = cfg_str(cfg, "POLY_MODEL")
         if known := KNOWN_MODELS.get(family):
@@ -2893,6 +2907,7 @@ def build_remote_env(cfg: dict, profile: dict, poly_port: int) -> str:
         "COLAB_PROJECT": cfg_str(cfg, "COLAB_PROJECT"),
         "POLY_DATA": cfg_str(cfg, "POLY_DATA"),
         "POLY_REPO": cfg_str(cfg, "POLY_REPO"),
+        "POLY_REF": cfg_poly_ref(cfg),
         "POLY_FAMILY": profile["family"],
         "POLY_MODEL": profile["model"],
         "POLY_CONTEXT": str(profile["context"]),
@@ -5638,7 +5653,7 @@ def cmd_models(args) -> int:
 
 _DIAGNOSE_CONFIG_KEYS = (
     "TIER", "COLAB_GPU", "COLAB_HIGH_MEM", "POLY_FAMILY", "POLY_MODEL",
-    "POLY_CONTEXT", "POLY_KV", "POLY_PORT", "FREE_FAMILY", "FREE_MODEL",
+    "POLY_CONTEXT", "POLY_KV", "POLY_PORT", "POLY_REF", "FREE_FAMILY", "FREE_MODEL",
     "FREE_CONTEXT", "IDLE_MIN", "MAX_SESSION_MIN", "WATCH_POLL",
     "UNREACHABLE_STOP_MIN", "HEALTH_TIMEOUT", "CU_BUDGET_SOFT",
     "CU_BUDGET_HARD", "CLEANUP_ON_FAILURE", "AUTO_KEYGEN", "RENDER_CLIENTS",
@@ -5934,6 +5949,14 @@ def cmd_doctor(args) -> int:
             check(True, key, "safe absolute path")
         except SystemExit:
             check(False, key, "must be a safe absolute path")
+    try:
+        ref = cfg_poly_ref(cfg)
+        check(True, "POLY_REF", f"{ref} (release tags use the ready-made engine)"
+              if ref != "latest-release" else
+              "latest-release (resolved on the VM)")
+    except SystemExit:
+        check(False, "POLY_REF",
+              "latest-release or a safe git tag/branch")
 
     family = cfg_str(cfg, "POLY_FAMILY")
     model = cfg_str(cfg, "POLY_MODEL")
