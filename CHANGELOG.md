@@ -73,6 +73,10 @@ own additive `schema_version`.
   instruction on how to choose an action (type a number/key; immediate in
   ANSI terminals, or press Enter in the plain fallback) and an
   `Action: [ _ ]` input box that echoes typed selections in plain mode.
+  Start/quit confirmation screens use the same `ACTION INPUT` section/box
+  (y/n and k/s/c instructions), Chat has a `CHAT INPUT` section above its
+  message box, and `STOPPING SESSION` has a locked input box stating that
+  no input is needed and exit is automatic.
 - TUI quit confirmation now keeps the user on a dedicated `STOPPING SESSION`
   screen when choosing “Stop session, verify teardown, then exit” (showing
   waiting text, state/operation/progress and that the TUI will exit

@@ -761,7 +761,11 @@ Screens/actions:
   `ACTION INPUT` section explains how to choose an action (type a number/key;
   runs immediately in ANSI terminals, or type then press Enter in the plain
   fallback) and shows an `Action: [ _ ]` input box that echoes the typed
-  selection in plain mode. Uses colour/bold ANSI styling only
+  selection in plain mode. Start and quit confirmation screens use the same
+  `ACTION INPUT` section/box with their own y/n or k/s/c instructions, Chat
+  has a `CHAT INPUT` section above its message box, and `STOPPING SESSION`
+  shows a locked `Action: [ locked — stopping, exiting automatically ]` box
+  explaining that no input is needed. Uses colour/bold ANSI styling only
   when the terminal supports it (plain output for `TERM=dumb`), and on short
   terminals prunes hints, optional details and old progress lines first while
   keeping actions and notices visible. Shows durable state/reason,

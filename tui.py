@@ -2683,6 +2683,22 @@ class TuiApp:
             style=f"notice_{kind}", indent=2, group="essential"))
         return entries
 
+    def _action_input_entries(self, cols: int, *, how_ansi: str,
+                              how_plain: str) -> list:
+        entries = [self._section_entry("ACTION INPUT", cols, "essential")]
+        if self.terminal.ansi:
+            how = how_ansi
+            typed = ""
+        else:
+            how = how_plain
+            typed = _safe(self.line_buffer, 80)
+        entries += self._indented_entries(how, cols, indent=2,
+                                          style="dim", group="essential")
+        entries.append(("input",
+                        f"  Action: [ {typed if typed else '_'} ]",
+                        "essential"))
+        return entries
+
     def _action_entries(self, cols: int) -> list:
         disabled = self.start_disabled_reason()
         start_label = "Start session"
@@ -2743,6 +2759,12 @@ class TuiApp:
             ("", "  s          Stop session, verify teardown, then exit", "essential"),
             ("", "  c / Esc    Cancel and return", "essential"),
         ]
+        entries.extend(self._action_input_entries(
+            cols,
+            how_ansi=("How: press a key (k, s, or c); it runs immediately on "
+                      "this terminal."),
+            how_plain=("How: type k, s, or c (or keep/stop/cancel), then "
+                       "press Enter.")))
         entries.extend(self._notice_entries(cols))
         return entries
 
@@ -2784,6 +2806,12 @@ class TuiApp:
              "essential"),
             ("", "  Global Stop: Ctrl-X or 3", "essential"),
         ]
+        entries.extend(self._action_input_entries(
+            cols,
+            how_ansi=("How: press y to Start, or n / Enter / Esc to Cancel "
+                      "(default No)."),
+            how_plain=("How: type y then Enter to Start, or n then Enter to "
+                       "Cancel (default No).")))
         entries.extend(self._notice_entries(cols))
         return entries
 
@@ -2823,8 +2851,12 @@ class TuiApp:
                             "normal"))
         elif self.chat_stats:
             entries.append(("", "Last response: " + self.chat_stats, "normal"))
-        entries.append(("",
-                        f"Chat input ({len(self.input_buffer)}/{MAX_INPUT_CHARS}): "
+        entries.append(self._section_entry("CHAT INPUT", cols, "normal"))
+        entries += self._indented_entries(
+            "How: type a message and press Enter to send; Esc cancels/returns, "
+            "Ctrl-X = global Stop.", cols, indent=2, style="dim", group="normal")
+        entries.append(("input",
+                        f"  Chat input ({len(self.input_buffer)}/{MAX_INPUT_CHARS}): "
                         f"{_safe(self.input_buffer, MAX_INPUT_CHARS)}_",
                         "normal"))
         entries.append(("dim",
@@ -2861,6 +2893,14 @@ class TuiApp:
             for idx, item in enumerate(self.operation_progress):
                 text = "    · " + _safe(item, max(20, int(cols) - 6))
                 entries.append(("" if idx == total - 1 else "dim", text, "progress"))
+        entries.append(self._section_entry("ACTION INPUT", cols, "essential"))
+        entries += self._indented_entries(
+            "How: no input is needed here; keys are ignored while teardown "
+            "is verified. The TUI exits automatically when confirmed.",
+            cols, indent=2, style="dim", group="essential")
+        entries.append(("input",
+                        "  Action: [ locked — stopping, exiting automatically ]",
+                        "essential"))
         return entries
 
     def _home_entries(self, cols: int) -> list:
@@ -2939,20 +2979,12 @@ class TuiApp:
                 entries.append(("" if idx == total - 1 else "dim", text, "progress"))
         entries.append(self._section_entry("ACTIONS", cols, "essential"))
         entries.extend(self._action_entries(cols))
-        entries.append(self._section_entry("ACTION INPUT", cols, "essential"))
-        if self.terminal.ansi:
-            how = ("How: type an action number or key (1-6, r, q); it runs "
-                   "immediately on this terminal.")
-            typed = ""
-        else:
-            how = ("How: type an action number or key (for example 1 or start), "
-                   "then press Enter.")
-            typed = _safe(self.line_buffer, 80)
-        entries += self._indented_entries(how, cols, indent=2,
-                                          style="dim", group="essential")
-        entries.append(("input",
-                        f"  Action: [ {typed if typed else '_'} ]",
-                        "essential"))
+        entries.extend(self._action_input_entries(
+            cols,
+            how_ansi=("How: type an action number or key (1-6, r, q); it runs "
+                      "immediately on this terminal."),
+            how_plain=("How: type an action number or key (for example 1 or start), "
+                       "then press Enter.")))
         entries.extend(self._notice_entries(cols))
         return entries
 

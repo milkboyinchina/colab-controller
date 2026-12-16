@@ -681,7 +681,11 @@ UI `tui.py` / `colabctl app`.
   `CONNECTION`, `USAGE`, `ACTIVITY`, `ACTIONS`, `ACTION INPUT`, `NOTICE`) with
   an explicit how-to-select instruction and `Action: [ _ ]` input box (ANSI
   keys run immediately; plain line mode says press Enter and echoes the typed
-  selection), durable state/reason, session/tunnel/engine, model/profile/plan,
+  selection). Start/quit confirmations use the same `ACTION INPUT` section
+  with y/n and k/s/c instructions; Chat has a `CHAT INPUT` section above its
+  message box; `STOPPING SESSION` has a locked input box explaining that no
+  input is needed and exit is automatic. Durable state/reason,
+  session/tunnel/engine, model/profile/plan,
   cost meter and persisted time-left with honest unknown semantics; ANSI styling is applied
   only to trusted UI text when supported and dynamic values are sanitized
   first; short terminals prune hints/optional details/old progress before
