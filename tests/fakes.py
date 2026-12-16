@@ -104,6 +104,7 @@ class ScriptedRunner:
         self.on_call = on_call
         self.calls = []
         self.foreground_calls = []
+        self.json_inputs = []
         self._lock = threading.Lock()
         self.max_concurrent = {}
         self._active = {}
@@ -137,8 +138,11 @@ class ScriptedRunner:
             return self.responses[args[0]]
         return None
 
-    def run_json(self, args, timeout: float = 30.0, cancel_event=None):
+    def run_json(self, args, timeout: float = 30.0, cancel_event=None,
+                 input_text=None):
         args = self._record("json", args)
+        with self._lock:
+            self.json_inputs.append((args, input_text))
         try:
             script = self._lookup(args)
             if isinstance(script, dict) and script.get("__hang__"):
@@ -231,10 +235,9 @@ class ScriptedRunner:
     def run_foreground(self, args, timeout=None):
         args = tuple(args)
         tui.validate_cli_args(args)
-        if args not in (("auth", "--verify"), ("setup", "--no-autostart")):
-            raise tui.CommandError(
-                "foreground only allows auth --verify or setup --no-autostart",
-                "NOT_ALLOWED")
+        if args != ("auth", "--verify"):
+            raise tui.CommandError("foreground only allows auth --verify",
+                                   "NOT_ALLOWED")
         with self._lock:
             self.foreground_calls.append(args)
         script = self.foreground

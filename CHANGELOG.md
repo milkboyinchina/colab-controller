@@ -69,12 +69,21 @@ own additive `schema_version`.
 
 ### Changed
 
-- TUI home screen now has a `7 Settings (plan/GPU/model/limits)` action that
-  opens the existing interactive `colabctl setup --no-autostart` wizard in the
-  foreground to change account type, paid GPU, model/context, CU budget and
-  idle/wall caps, then returns and reloads config/status/cost/auth. It is
-  disabled while the session is live, starting/stopping or status has not
-  loaded yet, and uses the fixed-argv foreground allowlist.
+- TUI home screen action `7 Settings (plan/GPU/model/limits)` now opens
+  native sectioned Settings screens styled like the rest of the TUI (no
+  foreground setup wizard) for account type (Free-shaped/Paid T4/L4), model
+  family/model, context, CU budget and idle/wall caps. Review shows the
+  pending `colab.env` diff; `1/y` applies via fixed-argv
+  `colabctl config apply --json` (validated allowlisted JSON updates on
+  stdin, backup kept), `2/b` returns to settings keeping pending changes,
+  `3/n` cancels/discards all changes and returns home, and `Esc` cancels the
+  whole settings flow from any settings screen. Settings are disabled while
+  live/starting/stopping or status is not loaded; apply returns home and
+  reloads config/status/cost/auth.
+- Added `colabctl config apply --json`, which reads
+  `{"updates": {KEY: VALUE, ...}}` from stdin (bounded), accepts only
+  allowlisted non-secret config keys, validates values/cross-field
+  constraints and atomically updates `colab.env` with a mode-0600 backup.
 - Setup wizard TTY menus now include an `── INPUT ──` hint section
   (`Up/Down or j/k move · 1-9 jump · Enter select · Esc cancel`) and plain
   fallback output includes an explicit `INPUT: type a number ... and press

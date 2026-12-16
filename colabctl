@@ -5624,6 +5624,69 @@ def cmd_setup(args) -> int:
 def cmd_config(args) -> int:
     sw = load_setup_wizard()
     action = getattr(args, "action", None)
+    if action == "apply":
+        if getattr(args, "assignments", None):
+            die("config apply reads updates from stdin and takes no positional assignments", 2)
+        raw = sys.stdin.read(64 * 1024 + 1)
+        if len(raw) > 64 * 1024:
+            die("config apply input is too large", 2)
+        try:
+            payload = json.loads(raw)
+        except (json.JSONDecodeError, TypeError):
+            die("config apply expects JSON on stdin", 2)
+        if not isinstance(payload, dict) or not isinstance(
+                payload.get("updates"), dict) or not payload["updates"]:
+            die("config apply expects {\"updates\": {KEY: VALUE, ...}}", 2)
+        raw_updates = payload["updates"]
+        if len(raw_updates) > 64:
+            die("config apply accepts at most 64 keys", 2)
+        updates = {}
+        for key, value in raw_updates.items():
+            key = str(key).strip()
+            if key not in sw.CONFIG_SET_ALLOWLIST:
+                if key in sw.DEFAULT_KNOWN_KEYS:
+                    die(f"{key} is not allowlisted for `config apply`", 2)
+                die(f"unknown configuration key: {key}", 2)
+            try:
+                updates[key] = sw.validate_config_value(key, value)
+            except sw.SetupError as exc:
+                die(str(exc), 2)
+        try:
+            sw.validate_env_values(updates)
+        except sw.SetupError as exc:
+            die(str(exc), 2)
+        template = None
+        if not ENV_FILE.exists():
+            if not ENV_EXAMPLE.exists():
+                die(f"missing {ENV_EXAMPLE.name}; the harness has no defaults", 2)
+            template = ENV_EXAMPLE.read_text(encoding="utf-8", errors="replace")
+        try:
+            result = sw.update_env_file(ENV_FILE, updates,
+                                        template_text=template)
+        except sw.SetupError as exc:
+            die(str(exc), 1)
+        if getattr(args, "json", False):
+            print(json.dumps({
+                "schema_version": sw.SCHEMA_VERSION,
+                "command": "config",
+                "action": "apply",
+                "applied": bool(result["changed"]),
+                "changed": result["changed"],
+                "created": result["created"],
+                "backup_created": result["backup_created"],
+                "keys": sorted(updates),
+                "file": ENV_FILE.name,
+            }, indent=2))
+        else:
+            if result["changed"]:
+                print(f"{ENV_FILE.name}: applied {', '.join(sorted(updates))} "
+                      f"(mode 0600)"
+                      + (f"; backup {result['backup'].name}"
+                         if result["backup_created"] else ""))
+            else:
+                print(f"{ENV_FILE.name}: no changes")
+        return 0
+
     if action == "set":
         assignments = list(getattr(args, "assignments", None) or [])
         if not assignments:
@@ -6721,7 +6784,7 @@ def build_parser() -> argparse.ArgumentParser:
         "config", help="show safe effective config or set allowlisted keys")
     config_p.add_argument("--json", action="store_true",
                           help="emit safe effective config as versioned JSON")
-    config_p.add_argument("action", nargs="?", choices=["set"])
+    config_p.add_argument("action", nargs="?", choices=["set", "apply"])
     config_p.add_argument("assignments", nargs="*",
                           help="KEY=VALUE pairs for `config set`")
     config_p.set_defaults(func=cmd_config)

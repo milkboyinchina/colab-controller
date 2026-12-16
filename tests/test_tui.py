@@ -299,6 +299,8 @@ class SanitizerAndTerminalTests(TuiBase):
             ("shell", "id"),
             ("auth", "--verify", "extra"),
             ("config", "set", "TIER=free"),
+            ("config", "apply", "--json", "extra"),
+            ("setup", "--no-autostart"),
             ("setup", "--yes"),
             ("setup", "--no-autostart", "--extra"),
             "status --json",
@@ -601,7 +603,15 @@ class SanitizerAndTerminalTests(TuiBase):
 
 
 class SettingsActionTests(TuiBase):
-    def test_settings_requires_stopped_session_and_launches_setup_foreground(self):
+    def _stopped_app(self, terminal=None, runner=None):
+        runner = runner or fakes.ScriptedRunner(dict(self.default_responses))
+        runner.responses[("status", "--json")] = status_doc(
+            state="STOPPED", live=False)
+        app = self.make_app(runner=runner, terminal=terminal)
+        self.refresh(app)
+        return app, runner
+
+    def test_settings_requires_stopped_session_and_opens_native_screen(self):
         app = self.make_app()
         self.refresh(app)
         text = app.render()
@@ -611,38 +621,138 @@ class SettingsActionTests(TuiBase):
         self.assertIn("Settings unavailable", app.notice)
         self.assertEqual(app.screen, "home")
 
-        runner = fakes.ScriptedRunner(dict(self.default_responses))
-        runner.responses[("status", "--json")] = status_doc(
-            state="STOPPED", live=False)
-        stopped = self.make_app(runner=runner)
-        self.refresh(stopped)
-        self.assertIn("7 Settings (plan/GPU/model/limits)",
-                      stopped.render())
+        stopped, runner = self._stopped_app()
         self.assertNotIn("[disabled:", stopped.render().split(
             "7 Settings", 1)[1].split("\n", 1)[0])
         stopped.handle_input_chunk("7")
-        self.assertEqual(runner.foreground_calls,
-                         [("setup", "--no-autostart")])
-        self.assertEqual(stopped.screen, "home")
-        self.assertIn("Setup finished", stopped.notice)
-        self.assertGreaterEqual(stopped.terminal.leaves, 1)
-        self.assertGreaterEqual(stopped.terminal.enters, 1)
+        self.assertEqual(stopped.screen, "settings")
+        self.assertEqual(runner.foreground_calls, [])
+        self.assertEqual(stopped.terminal.leaves, 0)
+        self.assertEqual(stopped.terminal.enters, 0)
+        settings_text = stopped.render()
+        self.assertIn("── SETTINGS", settings_text)
+        self.assertIn("Account type / GPU", settings_text)
+        self.assertIn("Model", settings_text)
+        self.assertIn("Review & apply", settings_text)
+        self.assertIn("── ACTION INPUT", settings_text)
+        self.assertIn("Action: [ _ ]", settings_text)
 
-        # Plain line mode accepts 7 / setup / settings with Enter; failures
-        # are reported without leaving the app broken.
+    def test_settings_edit_review_apply_and_cancel_esc(self):
+        app, runner = self._stopped_app()
+        apply_keys = ["COLAB_GPU", "COLAB_HIGH_MEM", "POLY_CONTEXT",
+                      "POLY_FAMILY", "POLY_MODEL", "TIER"]
+        runner.responses[("config", "apply", "--json")] = {
+            "schema_version": 1, "command": "config", "action": "apply",
+            "applied": True, "changed": True, "created": False,
+            "backup_created": True, "keys": apply_keys, "file": "colab.env",
+        }
+        app.handle_input_chunk("7")
+        self.assertEqual(app.screen, "settings")
+        app.handle_input_chunk("1")
+        self.assertEqual(app.screen, "settings_account")
+        app.handle_input_chunk("3")  # Paid L4
+        self.assertEqual(app.screen, "settings")
+        self.assertEqual(app.settings_draft["plan"], "paid-l4")
+        self.assertEqual(app.settings_draft["model"], "UD-Q3_K_XL")
+        self.assertEqual(app.settings_draft["context"], 131072)
+        app.handle_input_chunk("6")
+        self.assertEqual(app.screen, "settings_review")
+        review = app.render()
+        self.assertIn("── SETTINGS — REVIEW & APPLY", review)
+        self.assertIn("COLAB_GPU: T4 -> L4", review)
+        self.assertIn("POLY_MODEL: UD-Q2_K_XL -> UD-Q3_K_XL", review)
+        self.assertIn("POLY_CONTEXT: 65536 -> 131072", review)
+        self.assertIn("3 / n Cancel", review)
+
+        # b keeps pending changes and returns to settings; Esc cancels the
+        # entire settings flow and discards changes (also from a submenu).
+        app.handle_input_chunk("b")
+        self.assertEqual(app.screen, "settings")
+        self.assertIsNotNone(app.settings_draft)
+        app.handle_input_chunk("6")
+        app.handle_input_chunk("\x1b")
+        self.assertEqual(app.screen, "home")
+        self.assertIsNone(app.settings_draft)
+        self.assertIn("Settings cancelled; no changes applied.", app.notice)
+        self.assertFalse(any(
+            args == ("config", "apply", "--json")
+            for _kind, args in runner.calls))
+        app.handle_input_chunk("7")
+        app.handle_input_chunk("2")
+        self.assertEqual(app.screen, "settings_family")
+        app.handle_input_chunk("b")
+        self.assertEqual(app.screen, "settings")
+        self.assertIsNotNone(app.settings_draft)
+        app.handle_input_chunk("b")
+        self.assertEqual(app.screen, "home")
+        self.assertIsNone(app.settings_draft)
+
+        # Review + n cancels/discards all changes and returns home.
+        app.handle_input_chunk("7")
+        app.handle_input_chunk("1")
+        app.handle_input_chunk("3")  # Paid L4
+        app.handle_input_chunk("6")
+        app.handle_input_chunk("n")
+        self.assertEqual(app.screen, "home")
+        self.assertIsNone(app.settings_draft)
+        self.assertIn("Settings cancelled", app.notice)
+        self.assertFalse(any(
+            args == ("config", "apply", "--json")
+            for args, _text in app.runner.json_inputs))
+
+        # Apply sends validated JSON updates via fixed argv and returns home.
+        app.handle_input_chunk("7")
+        app.handle_input_chunk("1")
+        app.handle_input_chunk("3")  # Paid L4
+        app.handle_input_chunk("6")
+        app.handle_input_chunk("y")
+        self.assertTrue(app.pump_until(
+            lambda: not app.settings_apply_in_progress and
+            app.screen == "home"))
+        self.assertIn("Settings saved", app.notice)
+        calls = [args for args, _input in runner.json_inputs]
+        self.assertIn(("config", "apply", "--json"), calls)
+        payloads = [json.loads(text) for args, text in runner.json_inputs
+                    if args == ("config", "apply", "--json")]
+        self.assertEqual(len(payloads), 1)
+        updates = payloads[0]["updates"]
+        self.assertEqual(updates["COLAB_GPU"], "L4")
+        self.assertEqual(updates["POLY_MODEL"], "UD-Q3_K_XL")
+        self.assertEqual(updates["POLY_CONTEXT"], "131072")
+        self.assertEqual(runner.foreground_calls, [])
+
+    def test_settings_plain_input_echo_and_cancel_keys(self):
         term = fakes.FakeTerminal(ansi=False)
-        runner2 = fakes.ScriptedRunner(dict(self.default_responses))
-        runner2.responses[("status", "--json")] = status_doc(
-            state="STOPPED", live=False)
-        runner2.foreground = tui.CommandError("setup failed")
-        plain = self.make_app(runner=runner2, terminal=term)
-        self.refresh(plain)
-        plain.handle_input_chunk("7\n")
-        self.assertEqual(runner2.foreground_calls,
-                         [("setup", "--no-autostart")])
-        self.assertIn("Setup failed", plain.notice)
-        self.assertGreaterEqual(term.leaves, 1)
-        self.assertGreaterEqual(term.enters, 1)
+        app, runner = self._stopped_app(terminal=term)
+        app.handle_input_chunk("7\n")
+        self.assertEqual(app.screen, "settings")
+        app.handle_input_chunk("1")
+        self.assertIn("Action: [ 1 ]", app.render())
+        app.handle_input_chunk("\n")
+        self.assertEqual(app.screen, "settings_account")
+        app.handle_input_chunk("3\n")  # Paid L4
+        self.assertEqual(app.screen, "settings")
+        self.assertEqual(app.settings_draft["plan"], "paid-l4")
+        app.handle_input_chunk("6\n")
+        self.assertEqual(app.screen, "settings_review")
+        app.handle_input_chunk("n\n")
+        self.assertEqual(app.screen, "home")
+        self.assertIsNone(app.settings_draft)
+        self.assertIn("Settings cancelled", app.notice)
+        self.assertFalse(any(
+            args == ("config", "apply", "--json")
+            for args, _text in app.runner.json_inputs))
+
+        app.handle_input_chunk("7\n")
+        app.handle_input_chunk("1\n")
+        app.handle_input_chunk("1\n")  # Free-shaped
+        self.assertEqual(app.screen, "settings")
+        self.assertEqual(app.settings_draft["plan"], "free")
+        app.handle_input_chunk("6\n")
+        app.handle_input_chunk("esc\n")
+        self.assertEqual(app.screen, "home")
+        self.assertIsNone(app.settings_draft)
+        self.assertIn("Settings cancelled", app.notice)
 
     def test_settings_blocked_while_starting_or_stopping(self):
         app = self.make_app()

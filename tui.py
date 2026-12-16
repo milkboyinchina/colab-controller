@@ -93,6 +93,105 @@ ANSI_STYLES = {
     "input": "1;37",
 }
 
+# Curated settings catalog (kept in sync with setup_wizard.KNOWN_MODELS /
+# model menus). Settings screens stay inside tui.py and use the same visual
+# sections/input box as the rest of the TUI.
+TUI_PLANS = {
+    "free": {
+        "label": "Free-shaped",
+        "tier": "free",
+        "gpu": "T4",
+        "detail": "12 GB T4; small inkling profile; CU metering depends on your Colab account",
+        "default_family": "inkling",
+        "default_model": "UD-Q2_K_XL",
+        "default_context": 32768,
+    },
+    "paid-t4": {
+        "label": "Paid T4",
+        "tier": "pro",
+        "gpu": "T4",
+        "detail": "High-RAM T4; ~2.17 CU/hr; paid compute units",
+        "default_family": "qwen4",
+        "default_model": "UD-Q2_K_XL",
+        "default_context": 65536,
+    },
+    "paid-l4": {
+        "label": "Paid L4",
+        "tier": "pro",
+        "gpu": "L4",
+        "detail": "faster L4; ~2.72 CU/hr; paid compute units",
+        "default_family": "qwen4",
+        "default_model": "UD-Q3_K_XL",
+        "default_context": 131072,
+    },
+}
+TUI_MODEL_FAMILIES = {
+    "qwen4": ["UD-Q2_K_XL", "UD-IQ2_XS", "UD-Q3_K_XL", "UD-IQ4_XS",
+              "UD-Q4_K_XL", "UD-Q6_K_XL", "UD-Q8_K_XL"],
+    "qwen4-gsq": ["IQ2_S", "Q2_K_XL", "IQ3_XXS", "IQ3_S"],
+    "tiel": ["UD-IQ3_XXS", "UD-Q3_K_XL", "UD-Q4_K_XL"],
+    "qwen36": ["UD-IQ2_XS", "UD-Q2_K_XL", "UD-Q3_K_XL", "UD-Q4_K_XL"],
+    "inkling": ["UD-Q2_K_XL", "UD-Q3_K_XL", "IQ3_S", "UD-Q4_K_XL"],
+    "lfm25": ["UD-Q4_K_XL", "UD-Q3_K_XL", "QAD-Q4_0", "UD-Q6_K_XL", "Q8_0"],
+    "gemma4": ["UD-Q4_K_XL"],
+    "ornith": ["APEX-I-COMPACT", "APEX-I-MINI", "APEX-I-QUALITY"],
+}
+TUI_FREE_MODELS = {
+    "inkling": ["UD-Q2_K_XL", "IQ3_S"],
+    "lfm25": ["UD-Q3_K_XL"],
+}
+TUI_FAMILY_NOTES = {
+    "qwen4": "35B-A3B MoE (paid; ~20 GB RAM floor)",
+    "qwen4-gsq": "qwen4 weights, ISTA GSQ-RCO builds",
+    "tiel": "35B-A3B coding MoE",
+    "qwen36": "35B-A3B mature fallback",
+    "inkling": "24 layers / small Free-shaped default",
+    "lfm25": "24B-A2B; fits 15 GiB T4 by upstream estimate",
+    "gemma4": "4B active; heavier FLOPs/token",
+    "ornith": "MoE with APEX tier names",
+}
+TUI_CONTEXT_PRESETS = [
+    (32768, "32K (32,768 tokens)"),
+    (65536, "64K (65,536 tokens)"),
+    (131072, "128K (131,072 tokens)"),
+    (262144, "256K (262,144 tokens)"),
+]
+TUI_BUDGET_PRESETS = [
+    ("light", 5, 10, "Light — 5 CU soft / 10 CU hard"),
+    ("standard", 20, 40, "Standard — 20 CU soft / 40 CU hard"),
+]
+TUI_CAPS_PRESETS = [
+    ("short", 15, 60, "Short — idle 15m / wall 1h"),
+    ("standard", 30, 180, "Standard — idle 30m / wall 3h"),
+    ("long", 60, 240, "Long — idle 1h / wall 4h"),
+    ("no_idle", 0, 240, "No idle stop — wall 4h only (paid cost warning)"),
+]
+
+
+def _tui_int(value, default: int) -> int:
+    try:
+        text = str(value).strip()
+        return int(text) if text else int(default)
+    except (TypeError, ValueError):
+        try:
+            return int(float(str(value).strip()))
+        except (TypeError, ValueError):
+            return int(default)
+
+
+def _tui_default_context(family: str, model: str, gpu: str) -> int:
+    if family in ("inkling", "lfm25"):
+        return 32768
+    if family == "qwen4":
+        if model == "UD-IQ2_XS":
+            return 131072
+        if model == "UD-Q8_K_XL":
+            return 32768
+        if model == "UD-Q3_K_XL" and str(gpu).upper() == "L4":
+            return 131072
+        return 65536
+    return 65536
+
 # Fixed-argv thin-client allowlist. No arbitrary args, shell, URLs or paths.
 CLI_ARGS_ALLOWLIST = (
     ("config", "--json"),
@@ -104,7 +203,7 @@ CLI_ARGS_ALLOWLIST = (
     ("start", "--json-events", "--yes"),
     ("stop", "--json"),
     ("down", "--all", "--json"),
-    ("setup", "--no-autostart"),
+    ("config", "apply", "--json"),
 )
 
 _LOOPBACK_ENDPOINT_RE = re.compile(r"^http://127\.0\.0\.1:(\d{1,5})/v1$")
@@ -538,24 +637,34 @@ class SubprocessRunner:
         values = validate_cli_args(args)
         return [self.python, "-B", str(self.cli_path), *values]
 
-    def _spawn(self, args) -> subprocess.Popen:
+    def _spawn(self, args, input_text=None) -> subprocess.Popen:
         argv = self._argv(args)
         env = dict(self.env)
         env.setdefault("PYTHONDONTWRITEBYTECODE", "1")
         return subprocess.Popen(
-            argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            argv,
+            stdin=(subprocess.PIPE if input_text is not None
+                   else subprocess.DEVNULL),
+            stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, env=env, cwd=str(self.cli_path.parent),
             start_new_session=True, close_fds=True, bufsize=0)
 
     def _capture(self, args, timeout: float, cancel_event=None,
                  max_stdout: int = MAX_JSON_STDOUT_BYTES,
-                 max_stderr: int = MAX_JSON_STDERR_BYTES) -> tuple:
+                 max_stderr: int = MAX_JSON_STDERR_BYTES,
+                 input_text=None) -> tuple:
         try:
-            proc = self._spawn(args)
+            proc = self._spawn(args, input_text=input_text)
         except FileNotFoundError:
             raise CommandError("colabctl executable not found", "NO_CLI")
         except OSError as exc:
             raise CommandError(f"could not start colabctl ({type(exc).__name__})")
+        if input_text is not None and proc.stdin is not None:
+            try:
+                proc.stdin.write(str(input_text).encode("utf-8"))
+                proc.stdin.close()
+            except (BrokenPipeError, OSError):
+                pass
         selector = selectors.DefaultSelector()
         out_parts: list = []
         err_parts: list = []
@@ -647,9 +756,12 @@ class SubprocessRunner:
         stderr = b"".join(err_parts).decode("utf-8", errors="replace")
         return proc.returncode, stdout, stderr, timed_out, cancelled
 
-    def run_json(self, args, timeout: float = 30.0, cancel_event=None) -> dict:
+    def run_json(self, args, timeout: float = 30.0, cancel_event=None,
+                 input_text=None) -> dict:
+        if input_text is not None and len(str(input_text).encode("utf-8")) > 64 * 1024:
+            raise CommandError("command input is too large", "INPUT_TOO_LARGE")
         rc, stdout, stderr, timed_out, cancelled = self._capture(
-            args, timeout, cancel_event=cancel_event)
+            args, timeout, cancel_event=cancel_event, input_text=input_text)
         if cancelled:
             raise CommandError("command cancelled", "CANCELLED")
         if timed_out:
@@ -831,10 +943,9 @@ class SubprocessRunner:
 
     def run_foreground(self, args, timeout=None) -> int:
         values = validate_cli_args(args)
-        if values not in (("auth", "--verify"), ("setup", "--no-autostart")):
-            raise CommandError(
-                "foreground execution only allows auth --verify or "
-                "setup --no-autostart", "NOT_ALLOWED")
+        if values != ("auth", "--verify"):
+            raise CommandError("foreground execution only allows auth --verify",
+                               "NOT_ALLOWED")
         argv = [self.python, "-B", str(self.cli_path), *values]
         env = dict(self.env)
         env.setdefault("PYTHONDONTWRITEBYTECODE", "1")
@@ -1428,6 +1539,10 @@ class TuiApp:
         self.start_in_progress = False
         self.stop_in_progress = False
         self.quit_after_stop = False
+        self.settings_draft = None
+        self.settings_original = None
+        self.settings_family = None
+        self.settings_apply_in_progress = False
         self.active_operation_id = None
         self.operation_progress = deque(maxlen=MAX_PROGRESS_LINES)
         self.seen_event_seqs = set()
@@ -1758,6 +1873,35 @@ class TuiApp:
                 self.quit_after_stop = False
                 self.exit_reason = "stopped_verified" if verified else "teardown_unverified"
                 self._running = False
+            return
+        if kind == "settings_apply_done":
+            self.settings_apply_in_progress = False
+            result = event.get("result") if isinstance(event.get("result"), dict) else {}
+            if result.get("error"):
+                self._set_notice(
+                    f"Settings apply failed: "
+                    f"{sanitize_untrusted(result.get('error'), 300, 300)}",
+                    "error")
+                return
+            doc = result.get("doc") if isinstance(result.get("doc"), dict) else {}
+            exit_code = doc.get("_exit_code")
+            if not doc or (exit_code not in (None, 0)) or doc.get("error"):
+                detail = (doc.get("error") or doc.get("message")
+                          or f"exit {exit_code if exit_code is not None else '?'}")
+                self._set_notice(
+                    f"Settings apply failed: "
+                    f"{sanitize_untrusted(detail, 300, 300)}", "error")
+                return
+            keys = doc.get("keys") if isinstance(doc.get("keys"), list) else []
+            keys_text = ", ".join(_safe(k, 40) for k in keys) if keys else "no changes"
+            self.settings_draft = None
+            self.settings_original = None
+            self.settings_family = None
+            self.screen = "home"
+            self._set_notice(
+                f"Settings saved ({keys_text}); applies to the next Start.",
+                "info")
+            self.refresh_all()
             return
         if kind == "chat_reasoning":
             text = event.get("text") or ""
@@ -2181,6 +2325,262 @@ class TuiApp:
                          "info")
         self._schedule_task("auth")
 
+    def _initial_settings_draft(self) -> dict:
+        settings = (self.config_doc or {}).get("settings")
+        settings = settings if isinstance(settings, dict) else {}
+        profile = (self.status_doc or {}).get("profile")
+        profile = profile if isinstance(profile, dict) else {}
+        plan = self.current_plan()
+        free = bool(plan.get("free"))
+        gpu = str(settings.get("COLAB_GPU") or plan.get("gpu") or "T4").upper()
+        if free:
+            plan_key, tier, gpu = "free", "free", "T4"
+        else:
+            gpu = "L4" if gpu == "L4" else "T4"
+            plan_key = "paid-l4" if gpu == "L4" else "paid-t4"
+            tier = "pro"
+
+        def pick(*values, default=""):
+            for value in values:
+                if value not in (None, ""):
+                    return value
+            return default
+
+        prefix = "FREE" if free else "POLY"
+        default_family = "inkling" if free else "qwen4"
+        default_model = "UD-Q2_K_XL"
+        default_ctx = 32768 if free else 65536
+        family = str(pick(settings.get(f"{prefix}_FAMILY"),
+                          profile.get("family"), default=default_family)).strip()
+        model = str(pick(settings.get(f"{prefix}_MODEL"),
+                         profile.get("model"), default=default_model)).strip()
+        context = _tui_int(
+            pick(settings.get(f"{prefix}_CONTEXT"),
+                 profile.get("context")), default_ctx)
+        budget = (self.cost_doc or {}).get("budget") if isinstance(
+            self.cost_doc, dict) else None
+        budget = budget if isinstance(budget, dict) else {}
+        soft = _tui_int(pick(settings.get("CU_BUDGET_SOFT"),
+                             budget.get("soft")), 20)
+        hard = _tui_int(pick(settings.get("CU_BUDGET_HARD"),
+                             budget.get("hard")), 40)
+        idle_min = _tui_int(settings.get("IDLE_MIN"), 30)
+        max_min = _tui_int(settings.get("MAX_SESSION_MIN"), 180)
+        if idle_min > 0 and idle_min > max_min:
+            idle_min = max_min
+        return {
+            "plan": plan_key,
+            "tier": tier,
+            "gpu": gpu,
+            "family": family,
+            "model": model,
+            "context": context,
+            "soft": soft,
+            "hard": hard,
+            "idle_min": idle_min,
+            "max_session_min": max_min,
+        }
+
+    def _settings_old_map(self) -> dict:
+        settings = (self.config_doc or {}).get("settings")
+        settings = settings if isinstance(settings, dict) else {}
+        profile = (self.status_doc or {}).get("profile")
+        profile = profile if isinstance(profile, dict) else {}
+        orig = self.settings_original or self._initial_settings_draft()
+        free = orig["plan"] == "free"
+
+        def pick(*values, default=""):
+            for value in values:
+                if value not in (None, ""):
+                    return value
+            return default
+
+        free_family = str(pick(
+            settings.get("FREE_FAMILY"),
+            orig["family"] if free else None,
+            profile.get("family") if free else None,
+            default="inkling")).strip()
+        free_model = str(pick(
+            settings.get("FREE_MODEL"),
+            orig["model"] if free else None,
+            profile.get("model") if free else None,
+            default="UD-Q2_K_XL")).strip()
+        free_ctx = _tui_int(pick(
+            settings.get("FREE_CONTEXT"),
+            orig["context"] if free else None,
+            profile.get("context") if free else None), 32768)
+        paid_family = str(pick(
+            settings.get("POLY_FAMILY"),
+            orig["family"] if not free else None,
+            profile.get("family") if not free else None,
+            default="qwen4")).strip()
+        paid_model = str(pick(
+            settings.get("POLY_MODEL"),
+            orig["model"] if not free else None,
+            profile.get("model") if not free else None,
+            default="UD-Q2_K_XL")).strip()
+        paid_ctx = _tui_int(pick(
+            settings.get("POLY_CONTEXT"),
+            orig["context"] if not free else None,
+            profile.get("context") if not free else None), 65536)
+        return {
+            "TIER": orig["tier"],
+            "COLAB_GPU": orig["gpu"],
+            "COLAB_HIGH_MEM": "true" if orig["tier"] == "pro" else "false",
+            "FREE_FAMILY": free_family,
+            "FREE_MODEL": free_model,
+            "FREE_CONTEXT": str(free_ctx),
+            "POLY_FAMILY": paid_family,
+            "POLY_MODEL": paid_model,
+            "POLY_CONTEXT": str(paid_ctx),
+            "CU_BUDGET_SOFT": str(orig["soft"]),
+            "CU_BUDGET_HARD": str(orig["hard"]),
+            "IDLE_MIN": str(orig["idle_min"]),
+            "MAX_SESSION_MIN": str(orig["max_session_min"]),
+        }
+
+    def _settings_new_map(self, draft: dict) -> dict:
+        prefix = "FREE" if draft["plan"] == "free" else "POLY"
+        result = {
+            "TIER": draft["tier"],
+            "COLAB_GPU": draft["gpu"],
+            "COLAB_HIGH_MEM": "true" if draft["tier"] == "pro" else "false",
+            f"{prefix}_FAMILY": draft["family"],
+            f"{prefix}_MODEL": draft["model"],
+            f"{prefix}_CONTEXT": str(draft["context"]),
+            "IDLE_MIN": str(draft["idle_min"]),
+            "MAX_SESSION_MIN": str(draft["max_session_min"]),
+        }
+        if draft["plan"] != "free":
+            result["CU_BUDGET_SOFT"] = str(draft["soft"])
+            result["CU_BUDGET_HARD"] = str(draft["hard"])
+        return result
+
+    def settings_diff(self) -> list:
+        if not self.settings_draft or not self.settings_original:
+            return []
+        old_map = self._settings_old_map()
+        new_map = self._settings_new_map(self.settings_draft)
+        return [(key, old_map.get(key, ""), new_map[key])
+                for key in new_map
+                if str(new_map[key]) != str(old_map.get(key, ""))]
+
+    def _settings_pending_updates(self) -> dict:
+        return {key: new for key, _old, new in self.settings_diff()}
+
+    def _settings_notify_draft(self, message: str) -> None:
+        self.screen = "settings"
+        self._set_notice(message, "info")
+
+    def _settings_cancel(self) -> None:
+        if self.settings_apply_in_progress:
+            self._set_notice("Settings are being applied; wait for completion.",
+                             "warning")
+            return
+        self.settings_draft = None
+        self.settings_original = None
+        self.settings_family = None
+        self.screen = "home"
+        self.input_buffer = ""
+        self.line_buffer = ""
+        self._set_notice("Settings cancelled; no changes applied.", "info")
+        self._dirty = True
+
+    def _settings_back(self) -> None:
+        if self.screen == "settings":
+            self._settings_cancel()
+            return
+        if self.screen == "settings_model":
+            self.screen = "settings_family"
+        elif self.screen in ("settings_account", "settings_family",
+                             "settings_context", "settings_budget",
+                             "settings_caps", "settings_review"):
+            self.screen = "settings"
+        self._dirty = True
+
+    def _settings_choose_plan(self, plan_key: str) -> None:
+        info = TUI_PLANS[plan_key]
+        draft = self.settings_draft
+        if draft["plan"] == plan_key:
+            self._settings_notify_draft(f"Account remains {info['label']}.")
+            return
+        draft.update({
+            "plan": plan_key, "tier": info["tier"], "gpu": info["gpu"],
+            "family": info["default_family"],
+            "model": info["default_model"],
+            "context": info["default_context"],
+        })
+        self._settings_notify_draft(
+            f"Account set to {info['label']}; default model "
+            f"{info['default_family']}/{info['default_model']}. "
+            "Choose 6 Review & apply to save.")
+
+    def _settings_families(self) -> list:
+        plan_key = (self.settings_draft or {}).get("plan", "paid-t4")
+        if plan_key == "free":
+            return [fam for fam in TUI_MODEL_FAMILIES
+                    if fam in TUI_FREE_MODELS]
+        return list(TUI_MODEL_FAMILIES)
+
+    def _settings_models(self, family: str) -> list:
+        plan_key = (self.settings_draft or {}).get("plan", "paid-t4")
+        if plan_key == "free":
+            return list(TUI_FREE_MODELS.get(family, []))
+        return list(TUI_MODEL_FAMILIES.get(family, []))
+
+    def _settings_choose_family(self, family: str) -> None:
+        if family not in self._settings_families():
+            self._set_notice(f"Family {family} is not available for this plan.",
+                             "warning")
+            return
+        self.settings_family = family
+        self.screen = "settings_model"
+        self._set_notice(f"Choose a model for {family}.", "info")
+
+    def _settings_choose_model(self, model: str) -> None:
+        family = self.settings_family or (self.settings_draft or {}).get("family")
+        options = self._settings_models(family or "")
+        if model not in options:
+            self._set_notice(f"Model {model} is not available for {family}.",
+                             "warning")
+            return
+        draft = self.settings_draft
+        same = (draft["family"] == family and draft["model"] == model)
+        draft["family"] = family
+        draft["model"] = model
+        if not same:
+            draft["context"] = _tui_default_context(family, model, draft["gpu"])
+        self._settings_notify_draft(
+            f"Model set to {family}/{model} @ context {draft['context']}. "
+            "Choose 6 Review & apply to save.")
+
+    def _settings_choose_context(self, context: int) -> None:
+        draft = self.settings_draft
+        draft["context"] = int(context)
+        self._settings_notify_draft(
+            f"Context set to {draft['context']} tokens. "
+            "Choose 6 Review & apply to save.")
+
+    def _settings_choose_budget(self, soft: int, hard: int) -> None:
+        draft = self.settings_draft
+        if draft["plan"] == "free":
+            self._settings_notify_draft(
+                "Free-shaped profile has no local CU budget gate.")
+            return
+        draft["soft"] = int(soft)
+        draft["hard"] = int(hard)
+        self._settings_notify_draft(
+            f"CU budget set to {soft} soft / {hard} hard. "
+            "Choose 6 Review & apply to save.")
+
+    def _settings_choose_caps(self, idle_min: int, max_min: int) -> None:
+        draft = self.settings_draft
+        draft["idle_min"] = int(idle_min)
+        draft["max_session_min"] = int(max_min)
+        self._settings_notify_draft(
+            f"Caps set to idle {idle_min}m / wall {max_min}m. "
+            "Choose 6 Review & apply to save.")
+
     def open_settings(self) -> None:
         reason = self.settings_disabled_reason()
         if reason:
@@ -2189,25 +2589,257 @@ class TuiApp:
                 "account/GPU/model/limit changes apply to the next Start.",
                 "warning")
             return
-        self.terminal.leave()
-        try:
-            self.terminal.write(
-                "\nOpening setup wizard: colabctl setup --no-autostart\n"
-                "Change account/plan, GPU, model/context, CU budget and idle/wall caps.\n"
-                "Review the diff and answer y to apply; setup returns here when it exits.\n\n")
-            try:
-                rc = self.runner.run_foreground(("setup", "--no-autostart"))
-                self._set_notice(
-                    f"Setup finished (exit {rc}); reloading config, status, cost "
-                    "and auth.", "info" if rc == 0 else "warning")
-            except Exception as exc:
-                self._set_notice(
-                    f"Setup failed: {sanitize_untrusted(str(exc), 300, 300)}",
-                    "error")
-        finally:
-            self.terminal.enter()
-        self.refresh_all()
+        self.settings_draft = self._initial_settings_draft()
+        self.settings_original = dict(self.settings_draft)
+        self.settings_family = None
+        self.screen = "settings"
+        self.input_buffer = ""
+        self.line_buffer = ""
+        self._set_notice(
+            "Settings are local to colab.env and apply to the next Start. "
+            "Choose an option, then 6 Review & apply.", "info")
         self._dirty = True
+
+    def apply_settings(self) -> None:
+        if self.settings_apply_in_progress:
+            self._set_notice("Settings update is already in progress.", "info")
+            return
+        updates = self._settings_pending_updates()
+        if not updates:
+            self._set_notice("No pending settings changes to apply.", "info")
+            return
+        reason = self.settings_disabled_reason()
+        if reason:
+            self._set_notice(f"Settings unavailable: {reason}.", "warning")
+            self.screen = "settings"
+            return
+        self.settings_apply_in_progress = True
+        self._set_notice("Applying settings to colab.env...", "info")
+        payload = json.dumps({"updates": updates})
+
+        def worker():
+            try:
+                doc = self.runner.run_json(
+                    ("config", "apply", "--json"), timeout=15.0,
+                    input_text=payload)
+                self.events.put({
+                    "type": "settings_apply_done",
+                    "result": {"doc": doc},
+                })
+            except Exception as exc:
+                self.events.put({
+                    "type": "settings_apply_done",
+                    "result": {"error": sanitize_untrusted(str(exc), 400, 400)},
+                })
+
+        thread = threading.Thread(target=worker, daemon=True,
+                                  name="tui-settings-apply")
+        self.worker_threads.append(thread)
+        thread.start()
+
+    def _handle_settings_key(self, ch: str) -> None:
+        if self.settings_apply_in_progress:
+            return
+        if ch == "\x1b":
+            self._settings_cancel()
+            return
+        if ch in ("b", "B"):
+            self._settings_back()
+            return
+        if self.screen == "settings_review":
+            if ch in ("1", "y", "Y"):
+                self.apply_settings()
+            elif ch == "2":
+                self.screen = "settings"
+                self._set_notice("Returned to settings; pending changes kept.",
+                                 "info")
+            elif ch in ("3", "n", "N", "c", "C"):
+                self._settings_cancel()
+            return
+        if self.screen == "settings":
+            if ch == "1":
+                self.screen = "settings_account"
+                self._dirty = True
+            elif ch == "2":
+                self.screen = "settings_family"
+                self._dirty = True
+            elif ch == "3":
+                self.screen = "settings_context"
+                self._dirty = True
+            elif ch == "4":
+                self.screen = "settings_budget"
+                self._dirty = True
+            elif ch == "5":
+                self.screen = "settings_caps"
+                self._dirty = True
+            elif ch == "6":
+                if not self._settings_pending_updates():
+                    self._set_notice("No pending settings changes to apply.",
+                                     "info")
+                else:
+                    self.screen = "settings_review"
+                    self._dirty = True
+            return
+        if self.screen == "settings_account":
+            if ch == "1":
+                self._settings_choose_plan("free")
+            elif ch == "2":
+                self._settings_choose_plan("paid-t4")
+            elif ch == "3":
+                self._settings_choose_plan("paid-l4")
+            return
+        if self.screen == "settings_family":
+            families = self._settings_families()
+            if ch.isdigit():
+                idx = int(ch) - 1
+                if 0 <= idx < len(families):
+                    self._settings_choose_family(families[idx])
+            return
+        if self.screen == "settings_model":
+            family = self.settings_family or ""
+            models = self._settings_models(family)
+            if ch.isdigit():
+                idx = int(ch) - 1
+                if 0 <= idx < len(models):
+                    self._settings_choose_model(models[idx])
+            return
+        if self.screen == "settings_context":
+            if ch.isdigit() and 1 <= int(ch) <= len(TUI_CONTEXT_PRESETS):
+                self._settings_choose_context(
+                    TUI_CONTEXT_PRESETS[int(ch) - 1][0])
+            return
+        if self.screen == "settings_budget":
+            if ch.isdigit() and 1 <= int(ch) <= len(TUI_BUDGET_PRESETS):
+                _name, soft, hard, _label = TUI_BUDGET_PRESETS[int(ch) - 1]
+                self._settings_choose_budget(soft, hard)
+            return
+        if self.screen == "settings_caps":
+            if ch.isdigit() and 1 <= int(ch) <= len(TUI_CAPS_PRESETS):
+                _name, idle_min, max_min, _label = TUI_CAPS_PRESETS[
+                    int(ch) - 1]
+                self._settings_choose_caps(idle_min, max_min)
+            return
+
+    def _handle_settings_line(self, lower: str) -> None:
+        if self.settings_apply_in_progress:
+            return
+        if lower in ("esc", "escape", "cancel", "discard"):
+            self._settings_cancel()
+            return
+        if lower in ("", "b", "back"):
+            self._settings_back()
+            return
+        if self.screen == "settings_review":
+            if lower in ("1", "y", "yes", "apply"):
+                self.apply_settings()
+            elif lower == "2":
+                self.screen = "settings"
+                self._set_notice("Returned to settings; pending changes kept.",
+                                 "info")
+            elif lower in ("3", "n", "no"):
+                self._settings_cancel()
+            return
+        if self.screen == "settings":
+            if lower in ("1", "account", "plan", "gpu"):
+                self.screen = "settings_account"
+            elif lower in ("2", "model"):
+                self.screen = "settings_family"
+            elif lower in ("3", "context"):
+                self.screen = "settings_context"
+            elif lower in ("4", "budget"):
+                self.screen = "settings_budget"
+            elif lower in ("5", "caps", "limits"):
+                self.screen = "settings_caps"
+            elif lower in ("6", "review", "apply"):
+                if not self._settings_pending_updates():
+                    self._set_notice("No pending settings changes to apply.",
+                                     "info")
+                else:
+                    self.screen = "settings_review"
+            return
+        if self.screen == "settings_account":
+            mapping = {"1": "free", "free": "free",
+                       "2": "paid-t4", "paid-t4": "paid-t4", "t4": "paid-t4",
+                       "3": "paid-l4", "paid-l4": "paid-l4", "l4": "paid-l4"}
+            plan_key = mapping.get(lower)
+            if plan_key:
+                self._settings_choose_plan(plan_key)
+            else:
+                self._set_notice("Choose 1 Free-shaped, 2 Paid T4, 3 Paid L4.",
+                                 "warning")
+            return
+        if self.screen == "settings_family":
+            families = self._settings_families()
+            chosen = None
+            if lower.isdigit() and 1 <= int(lower) <= len(families):
+                chosen = families[int(lower) - 1]
+            elif lower in families:
+                chosen = lower
+            if chosen:
+                self._settings_choose_family(chosen)
+            else:
+                self._set_notice(
+                    f"Choose a family number 1-{len(families)} or family id.",
+                    "warning")
+            return
+        if self.screen == "settings_model":
+            family = self.settings_family or ""
+            models = self._settings_models(family)
+            chosen = None
+            if lower.isdigit() and 1 <= int(lower) <= len(models):
+                chosen = models[int(lower) - 1]
+            elif lower in models:
+                chosen = lower
+            elif "/" in lower:
+                fam_part, mod_part = lower.split("/", 1)
+                if fam_part == family and mod_part in models:
+                    chosen = mod_part
+            if chosen:
+                self._settings_choose_model(chosen)
+            else:
+                self._set_notice(
+                    f"Choose a model number 1-{len(models)} for {family}.",
+                    "warning")
+            return
+        if self.screen == "settings_context":
+            chosen = None
+            if lower.isdigit():
+                num = int(lower)
+                if 1 <= num <= len(TUI_CONTEXT_PRESETS):
+                    chosen = TUI_CONTEXT_PRESETS[num - 1][0]
+                elif 1024 <= num <= 1048576:
+                    chosen = num
+            if chosen is not None:
+                self._settings_choose_context(chosen)
+            else:
+                self._set_notice(
+                    f"Choose 1-{len(TUI_CONTEXT_PRESETS)} or a context 1024-1048576.",
+                    "warning")
+            return
+        if self.screen == "settings_budget":
+            mapping = {"1": (5, 10), "light": (5, 10),
+                       "2": (20, 40), "standard": (20, 40)}
+            values = mapping.get(lower)
+            if values:
+                self._settings_choose_budget(values[0], values[1])
+            else:
+                self._set_notice("Choose 1 Light or 2 Standard.", "warning")
+            return
+        if self.screen == "settings_caps":
+            mapping = {
+                "1": (15, 60), "short": (15, 60),
+                "2": (30, 180), "standard": (30, 180),
+                "3": (60, 240), "long": (60, 240),
+                "4": (0, 240), "no_idle": (0, 240), "no-idle": (0, 240),
+            }
+            values = mapping.get(lower)
+            if values:
+                self._settings_choose_caps(values[0], values[1])
+            else:
+                self._set_notice(
+                    f"Choose 1-{len(TUI_CAPS_PRESETS)} for idle/wall caps.",
+                    "warning")
+            return
 
     def foreground_verify(self) -> None:
         if self.auth_authenticated():
@@ -2568,6 +3200,9 @@ class TuiApp:
         if ch == "\x03":  # Ctrl-C in raw mode: deliberate quit confirmation
             self.request_quit()
             return
+        if self.screen.startswith("settings"):
+            self._handle_settings_key(ch)
+            return
         if self.screen == "confirm_quit":
             if ch in ("\r", "\n", "k", "K"):
                 self.quit_keep_running()
@@ -2630,6 +3265,10 @@ class TuiApp:
         value = line.strip()
         lower = value.lower()
         if self.screen == "quitting_stop":
+            return
+        if self.screen.startswith("settings"):
+            self._handle_settings_line(lower)
+            self._dirty = True
             return
         if self.screen == "confirm_quit":
             if lower in ("", "k", "keep"):
@@ -3058,8 +3697,273 @@ class TuiApp:
         entries.extend(self._notice_entries(cols))
         return entries
 
+    def _settings_screen(self, title: str, body: list, cols: int, *,
+                         how_ansi: str, how_plain: str) -> list:
+        entries = [
+            ("title", "Colab Controller — Terminal UI", "normal"),
+            ("warning", "[WARNING] " + BILLING_WARNING, "normal"),
+            self._section_entry(title, cols, "normal"),
+        ]
+        entries.extend(body)
+        entries.extend(self._action_input_entries(
+            cols, how_ansi=how_ansi, how_plain=how_plain))
+        entries.extend(self._notice_entries(cols))
+        return entries
+
+    def _settings_option_lines(self, rows: list, cols: int) -> list:
+        cells = [(left, right) for left, right in rows]
+        left_w = max(len(left) for left, _right in cells)
+        lines = []
+        for left, right in cells:
+            text = ("  " + left.ljust(left_w)
+                    + (("   " + right) if right else "")).rstrip()
+            lines.append(("", _safe(text, cols), "essential"))
+        return lines
+
+    def _settings_context_text(self, context: int) -> str:
+        if context % 1024 == 0:
+            return f"{context // 1024}K ({context})"
+        return str(context)
+
+    def _settings_entries(self, cols: int) -> list:
+        draft = self.settings_draft or self._initial_settings_draft()
+        if self.screen == "settings":
+            plan_info = TUI_PLANS[draft["plan"]]
+            budget_text = (
+                "Free-shaped — no local CU budget gate; CU metering depends "
+                "on your Colab account"
+                if draft["plan"] == "free" else
+                f"{draft['soft']} CU soft / {draft['hard']} CU hard "
+                "(local stop thresholds, not guaranteed account caps)")
+            idle = (f"{draft['idle_min']}m" if draft["idle_min"] > 0
+                    else "disabled")
+            wall = f"{draft['max_session_min']}m"
+            diff = self.settings_diff()
+            body = []
+            body += self._field_entries(
+                "Account:", f"{plan_info['label']} — {plan_info['detail']}",
+                cols, group="normal")
+            body += self._field_entries(
+                "Model:", f"{draft['family']} / {draft['model']} @ context "
+                f"{self._settings_context_text(draft['context'])}", cols,
+                group="essential")
+            body += self._field_entries("Budget:", budget_text, cols,
+                                        group="normal")
+            body += self._field_entries("Caps:", f"idle {idle} · wall {wall}",
+                                        cols, group="normal")
+            body += self._field_entries(
+                "Pending:", f"{len(diff)} change(s) — choose 6 Review & apply"
+                if diff else "none (choose an option below)", cols,
+                group="normal")
+            body += self._settings_option_lines([
+                ("1 Account type / GPU", "4 CU budget"),
+                ("2 Model", "5 Idle / wall caps"),
+                ("3 Context", "6 Review & apply changes"),
+                ("b / Esc Back to home (discard all changes)", ""),
+            ], cols)
+            return self._settings_screen(
+                "SETTINGS", body, cols,
+                how_ansi=("How: type 1-6; runs immediately. b/Esc = back "
+                          "(discard changes)."),
+                how_plain=("How: type 1-6, b/back, or esc/cancel (discard "
+                           "changes), then press Enter."))
+        if self.screen == "settings_account":
+            body = []
+            body += self._field_entries(
+                "Current:", TUI_PLANS[draft["plan"]]["label"], cols,
+                group="normal")
+            rows = []
+            for idx, key in enumerate(("free", "paid-t4", "paid-l4"), 1):
+                info = TUI_PLANS[key]
+                mark = " [current]" if key == draft["plan"] else ""
+                rows.append((idx, key, info, mark))
+            for idx, key, info, mark in rows:
+                body += self._indented_entries(
+                    f"{idx} {info['label']}{mark} — {info['detail']}",
+                    cols, indent=2, group="essential")
+            body.append(("", "  b Back to settings   Esc Cancel all changes",
+                         "essential"))
+            return self._settings_screen(
+                "SETTINGS — ACCOUNT / GPU", body, cols,
+                how_ansi="How: type 1-3; b = back; Esc = cancel all changes.",
+                how_plain=("How: type 1-3 (or free/paid-t4/paid-l4), b/back, "
+                           "or esc/cancel, then press Enter."))
+        if self.screen == "settings_family":
+            families = self._settings_families()
+            body = []
+            body += self._field_entries(
+                "Account:", TUI_PLANS[draft["plan"]]["label"], cols,
+                group="normal")
+            body += self._field_entries(
+                "Current:", f"{draft['family']} / {draft['model']}", cols,
+                group="normal")
+            for idx, family in enumerate(families, 1):
+                note = TUI_FAMILY_NOTES.get(family, "")
+                body += self._indented_entries(
+                    f"{idx} {family}" + (f" — {note}" if note else ""),
+                    cols, indent=2, group="essential")
+            body.append(("", "  b Back to settings   Esc Cancel all changes",
+                         "essential"))
+            return self._settings_screen(
+                "SETTINGS — MODEL FAMILY", body, cols,
+                how_ansi=("How: type a family number; b = back; Esc = cancel "
+                          "all changes."),
+                how_plain=("How: type a family number (or family id), b/back, "
+                           "or esc/cancel, then press Enter."))
+        if self.screen == "settings_model":
+            family = self.settings_family or draft["family"]
+            models = self._settings_models(family)
+            body = []
+            body += self._field_entries(
+                "Account:", TUI_PLANS[draft["plan"]]["label"], cols,
+                group="normal")
+            body += self._field_entries(
+                "Family:", family, cols, group="normal")
+            if draft["family"] == family:
+                body += self._field_entries(
+                    "Current:", f"{draft['model']} @ context "
+                    f"{self._settings_context_text(draft['context'])}", cols,
+                    group="normal")
+            for idx, model in enumerate(models, 1):
+                ctx = _tui_default_context(family, model, draft["gpu"])
+                mark = (" [current]" if draft["family"] == family
+                        and draft["model"] == model else "")
+                body += self._indented_entries(
+                    f"{idx} {family} / {model} @ {self._settings_context_text(ctx)}"
+                    f"{mark}", cols, indent=2, group="essential")
+            body.append(("", "  b Back to families   Esc Cancel all changes",
+                         "essential"))
+            return self._settings_screen(
+                "SETTINGS — MODEL", body, cols,
+                how_ansi=("How: type a model number; b = back; Esc = cancel "
+                          "all changes."),
+                how_plain=("How: type a model number (or family/model id), "
+                           "b/back, or esc/cancel, then press Enter."))
+        if self.screen == "settings_context":
+            body = []
+            body += self._field_entries(
+                "Model:", f"{draft['family']} / {draft['model']}", cols,
+                group="normal")
+            body += self._field_entries(
+                "Current:", self._settings_context_text(draft["context"]),
+                cols, group="normal")
+            for idx, (ctx, label) in enumerate(TUI_CONTEXT_PRESETS, 1):
+                mark = " [current]" if int(ctx) == int(draft["context"]) else ""
+                body += self._indented_entries(
+                    f"{idx} {label}{mark}", cols, indent=2, group="essential")
+            body.append(("", "  b Back to settings   Esc Cancel all changes",
+                         "essential"))
+            return self._settings_screen(
+                "SETTINGS — CONTEXT", body, cols,
+                how_ansi="How: type 1-4; b = back; Esc = cancel all changes.",
+                how_plain=("How: type 1-4 (or a token count 1024-1048576), "
+                           "b/back, or esc/cancel, then press Enter."))
+        if self.screen == "settings_budget":
+            body = []
+            body += self._field_entries(
+                "Account:", TUI_PLANS[draft["plan"]]["label"], cols,
+                group="normal")
+            if draft["plan"] == "free":
+                body += self._indented_entries(
+                    "Free-shaped profile has no local CU budget gate; CU "
+                    "metering depends on your Colab account.", cols,
+                    indent=2, style="dim", group="normal")
+            else:
+                body += self._field_entries(
+                    "Current:", f"{draft['soft']} CU soft / {draft['hard']} CU hard",
+                    cols, group="normal")
+                for idx, (_name, soft, hard, label) in enumerate(
+                        TUI_BUDGET_PRESETS, 1):
+                    mark = (" [current]" if (draft["soft"] == soft and
+                                             draft["hard"] == hard) else "")
+                    body += self._indented_entries(
+                        f"{idx} {label}{mark}", cols, indent=2,
+                        group="essential")
+            body.append(("", "  b Back to settings   Esc Cancel all changes",
+                         "essential"))
+            return self._settings_screen(
+                "SETTINGS — CU BUDGET", body, cols,
+                how_ansi=("How: type 1-2; b = back; Esc = cancel all changes."
+                          if draft["plan"] != "free" else
+                          "How: b = back; Esc = cancel all changes."),
+                how_plain=("How: type 1-2 (or light/standard), b/back, or "
+                           "esc/cancel, then press Enter."
+                           if draft["plan"] != "free" else
+                           "How: type b/back or esc/cancel, then press Enter."))
+        if self.screen == "settings_caps":
+            body = []
+            body += self._field_entries(
+                "Current:", f"idle {draft['idle_min']}m · wall "
+                f"{draft['max_session_min']}m", cols, group="normal")
+            for idx, (_name, idle_min, max_min, label) in enumerate(
+                    TUI_CAPS_PRESETS, 1):
+                mark = (" [current]" if (draft["idle_min"] == idle_min and
+                                         draft["max_session_min"] == max_min)
+                        else "")
+                body += self._indented_entries(
+                    f"{idx} {label}{mark}", cols, indent=2, group="essential")
+            body.append(("", "  b Back to settings   Esc Cancel all changes",
+                         "essential"))
+            return self._settings_screen(
+                "SETTINGS — IDLE / WALL CAPS", body, cols,
+                how_ansi="How: type 1-4; b = back; Esc = cancel all changes.",
+                how_plain=("How: type 1-4 (or short/standard/long/no_idle), "
+                           "b/back, or esc/cancel, then press Enter."))
+        # settings_review (and any future settings screen falls back here)
+        diff = self.settings_diff()
+        body = []
+        body += self._field_entries(
+            "Account:", TUI_PLANS[draft["plan"]]["label"], cols,
+            group="normal")
+        body += self._field_entries(
+            "Model:", f"{draft['family']} / {draft['model']} @ context "
+            f"{self._settings_context_text(draft['context'])}", cols,
+            group="normal")
+        if not diff:
+            body += self._indented_entries(
+                "No pending changes. Return to settings with b.", cols,
+                indent=2, group="normal")
+        else:
+            body.append(("", "  Pending colab.env changes (backup kept as "
+                         "colab.env.bak):", "normal"))
+            for key, old, new in diff:
+                body += self._indented_entries(
+                    f"{key}: {old or '(unset)'} -> {new}", cols,
+                    indent=4, group="normal")
+            if draft["plan"] == "free":
+                body += self._indented_entries(
+                    "Note: Free-shaped requests a 12 GB T4; CU metering "
+                    "depends on your Colab account.", cols, indent=2,
+                    style="dim", group="normal")
+            else:
+                body += self._indented_entries(
+                    "Note: paid GPU usage may consume compute units; hard "
+                    "budget is a local stop threshold.", cols, indent=2,
+                    style="dim", group="normal")
+            if draft["idle_min"] == 0:
+                body += self._indented_entries(
+                    "Warning: IDLE_MIN=0 disables idle stop; the wall cap or "
+                    "manual Stop is the backstop.", cols, indent=2,
+                    style="warn", group="normal")
+        if self.settings_apply_in_progress:
+            body.append(("warn", "  Applying settings to colab.env...",
+                         "essential"))
+        body += self._settings_option_lines([
+            ("1 / y Apply changes (writes colab.env; applies to next Start)", ""),
+            ("2 / b Back to settings (keep pending changes)", ""),
+            ("3 / n Cancel — discard all changes and return home (Esc)", ""),
+        ], cols)
+        return self._settings_screen(
+            "SETTINGS — REVIEW & APPLY", body, cols,
+            how_ansi=("How: press 1/y = apply, 2/b = back, 3/n or Esc = "
+                      "cancel & discard all changes."),
+            how_plain=("How: type 1/y to apply, 2/b to keep editing, or "
+                       "3/n/cancel/esc to discard all changes, then Enter."))
+
     def _render_entries(self) -> list:
         cols = self._layout_cols()
+        if self.screen.startswith("settings"):
+            return self._settings_entries(cols)
         if self.screen == "confirm_quit":
             return self._confirm_quit_entries(cols)
         if self.screen == "confirm_start":

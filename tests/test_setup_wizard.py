@@ -1240,6 +1240,56 @@ class ConfigCliTests(unittest.TestCase):
                 self.assertNotEqual(code, 0)
                 self.assertIn("ERROR", err)
 
+    def test_config_apply_json_stdin_validates_and_writes(self):
+        self.mod.ENV_FILE.write_text(
+            (REPO / "colab.env.example").read_text(encoding="utf-8"),
+            encoding="utf-8")
+        payload = json.dumps({"updates": {
+            "TIER": "pro", "COLAB_GPU": "L4", "COLAB_HIGH_MEM": "true",
+            "POLY_FAMILY": "qwen4", "POLY_MODEL": "UD-Q3_K_XL",
+            "POLY_CONTEXT": "131072", "CU_BUDGET_SOFT": "20",
+            "CU_BUDGET_HARD": "40", "IDLE_MIN": "30",
+            "MAX_SESSION_MIN": "180",
+        }})
+        with mock.patch.object(self.mod.sys, "stdin", io.StringIO(payload)):
+            code, out, err = self.run_main(["config", "apply", "--json"])
+        self.assertEqual(code, 0, err)
+        result = json.loads(out)
+        self.assertEqual(result["action"], "apply")
+        self.assertTrue(result["changed"])
+        self.assertIn("POLY_MODEL", result["keys"])
+        values = sw.parse_env_text(
+            self.mod.ENV_FILE.read_text(encoding="utf-8"))[0]
+        self.assertEqual(values["COLAB_GPU"], "L4")
+        self.assertEqual(values["POLY_MODEL"], "UD-Q3_K_XL")
+        self.assertEqual(values["POLY_CONTEXT"], "131072")
+        self.assertEqual((self.root / "colab.env.bak").stat().st_mode & 0o777,
+                         0o600)
+
+        bad_payloads = [
+            "{not-json",
+            json.dumps({}),
+            json.dumps({"updates": {"HF_TOKEN": "secret"}}),
+            json.dumps({"updates": {"TUNNEL_IDENTITY": "/tmp/key"}}),
+            json.dumps({"updates": {"UNKNOWN_KEY": "1"}}),
+            json.dumps({"updates": {"TIER": "bogus"}}),
+            json.dumps({"updates": {"POLY_FAMILY": "qwen4",
+                                    "POLY_MODEL": "UD-IQ3_XXS"}}),
+            json.dumps({"updates": {"IDLE_MIN": "600",
+                                    "MAX_SESSION_MIN": "300"}}),
+        ]
+        for bad in bad_payloads:
+            with self.subTest(bad=bad[:60]):
+                with mock.patch.object(self.mod.sys, "stdin",
+                                       io.StringIO(bad)):
+                    code, out, err = self.run_main(["config", "apply", "--json"])
+                self.assertNotEqual(code, 0)
+                self.assertIn("ERROR", err)
+        code, out, err = self.run_main(
+            ["config", "apply", "TIER=free"])
+        self.assertNotEqual(code, 0)
+        self.assertIn("no positional assignments", err)
+
     def test_config_set_creates_from_example(self):
         code, out, err = self.run_main(["config", "set", "TIER=free"])
         self.assertEqual(code, 0, err)

@@ -371,12 +371,11 @@ TTY it presents arrow-key menus (Up/Down or `j`/`k`, 1-9 jump, Enter select;
 an `INPUT` hint is shown) for the account/plan, paid GPU (T4 or L4 with
 ~CU/hr and 10/40 CU hour estimates), and model; non-TTY, `TERM=dumb`, or
 `COLABCTL_PLAIN_MENU=1` falls back to numbered prompts with an explicit
-`INPUT: type a number ... and press Enter` line. The same wizard is available
-from the TUI home screen as action `7 Settings (plan/GPU/model/limits)` when
-the session is stopped (or failed with no live session); it runs
-`colabctl setup --no-autostart` in the foreground and reloads config/status/
-cost/auth when it exits. It shows the exact allowed `colab.env` diff and
-files before writing (default **No**), and keeps the previous file as
+`INPUT: type a number ... and press Enter` line. The TUI also has its own
+native styled Settings screens (action `7 Settings (plan/GPU/model/limits)`)
+for changing the account type, model/context, CU budget and idle/wall caps
+when the session is stopped; see [Terminal UI](#terminal-ui-colabctl-app).
+Setup keeps the previous file as
 `colab.env.bak` (mode 0600). `./colabctl setup --restore` restores that backup
 and refuses symlinks. Noninteractive flags: `--plan free|paid-t4|paid-l4`,
 `--gpu T4|L4`, `--family`, `--model FAMILY/MODEL` (or a unique tier token),
@@ -786,14 +785,17 @@ Screens/actions:
 - **Stop truth:** the UI says billing stopped only after a verified teardown
   (`verified: true`, `code: OK`). `TEARDOWN_UNVERIFIED` is shown as “billing may
   still be active” with `colabctl down --all` guidance.
-- **Settings (action 7):** opens the existing interactive `colabctl setup
-  --no-autostart` wizard in the foreground to change account type (Free-shaped
-  vs Paid), paid GPU (T4/L4), model/context, CU budget and idle/wall caps; it
-  uses the same arrow-key/numbered menus, prerequisite review, `colab.env`
-  diff, default-No apply prompt and backup/restore flow. It is disabled while
-  the session is live, starting, stopping or status has not loaded yet (so
-  config changes cannot be applied under a live session); after setup exits
-  the TUI returns and reloads config, status, cost and auth.
+- **Settings (action 7):** native TUI screens in the same sectioned
+  style/`ACTION INPUT` box (no foreground setup wizard) for changing account
+  type (Free-shaped vs Paid T4/L4), model family/model, context, CU budget
+  and idle/wall caps. `6 Review & apply` shows the pending `colab.env` diff
+  and actions `1/y Apply`, `2/b Back` (keep pending changes), and
+  `3/n Cancel` (discard all changes and return home); `Esc` cancels the whole
+  settings flow and discards changes on any settings screen, and `b` goes back
+  one level. Apply writes through fixed-argv `colabctl config apply --json`
+  (validated JSON on stdin, backup kept as `colab.env.bak`), then returns home
+  and reloads config/status/cost/auth. It is disabled while the session is
+  live, starting, stopping or status has not loaded yet.
 - **Auth:** shows the exact separate-terminal command (`colab usage`), a
   **Retry** action that only re-runs the read-only `colabctl auth --json` probe,
   and an explicit **Foreground verify auth** action (`colabctl auth --verify`)
