@@ -497,6 +497,9 @@ class SanitizerAndTerminalTests(TuiBase):
         self.assertIn("Model ID:", text)
         self.assertIn("UD-Q2_K_XL", text)
         self.assertLess(text.index("Endpoint:"), text.index("Model ID:"))
+        self.assertIn("── ACTION INPUT", text)
+        self.assertIn("then press Enter", text)
+        self.assertIn("Action: [ _ ]", text)
         self.assertNotIn("\x1b[", text)  # plain fallback has no SGR codes
         self.assertIn("1 Start session", text)
         self.assertIn("2 Open chat", text)
@@ -529,9 +532,22 @@ class SanitizerAndTerminalTests(TuiBase):
             "evil\x1b[31mred\x1b]52;c;BAD\x07\x1b[0m")
         text = styled.render()
         self.assertIn("\x1b[1;36m", text)  # title/section headers are styled
+        self.assertIn("it runs immediately", text)
+        self.assertIn("\x1b[1;37m", text)  # action input box style
         self.assertIn("evilred", text)
         self.assertNotIn("\x1b[31m", text)
         self.assertNotIn("\x1b]52", text)
+
+    def test_plain_action_input_box_echoes_selection_and_waits_for_enter(self):
+        term = fakes.FakeTerminal(ansi=False)
+        app = self.make_app(terminal=term)
+        self.refresh(app)
+        app.handle_input_chunk("1")
+        self.assertEqual(app.screen, "home")
+        text = app.render()
+        self.assertIn("Action: [ 1 ]", text)
+        app.handle_input_chunk("\n")
+        self.assertEqual(app.screen, "confirm_start")
 
     def test_short_terminal_prunes_progress_and_keeps_actions_notice(self):
         term = fakes.FakeTerminal(ansi=False, size=(80, 24))
@@ -548,6 +564,11 @@ class SanitizerAndTerminalTests(TuiBase):
         self.assertLessEqual(len(lines), 23)
         self.assertIn("── ACTIONS", text)
         self.assertIn("q Quit", text)
+        self.assertIn("── ACTION INPUT", text)
+        self.assertIn("Action: [ _ ]", text)
+        self.assertIn("Endpoint:", text)
+        self.assertIn("Model ID:", text)
+        self.assertIn("UD-Q2_K_XL", text)
         self.assertIn("── NOTICE", text)
         self.assertIn("Google sign-in verified.", text)
         self.assertIn("[OFFLINE: session not running, tunnel down]", text)

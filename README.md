@@ -755,9 +755,13 @@ fallback with `select`/timeout polling (never blocking `input()`).
 Screens/actions:
 
 - **Status card:** a sectioned home screen (`STATUS`, `CONNECTION`, `USAGE`,
-  `ACTIVITY`, `ACTIONS`, `NOTICE`) with aligned fields, wrapped values and a
-  compact two-column action key map, so status, endpoint/auth, cost, activity
-  logs and actions are visually separated. Uses colour/bold ANSI styling only
+  `ACTIVITY`, `ACTIONS`, `ACTION INPUT`, `NOTICE`) with aligned fields,
+  wrapped values and a compact two-column action key map, so status,
+  endpoint/auth, cost, activity logs and actions are visually separated. An
+  `ACTION INPUT` section explains how to choose an action (type a number/key;
+  runs immediately in ANSI terminals, or type then press Enter in the plain
+  fallback) and shows an `Action: [ _ ]` input box that echoes the typed
+  selection in plain mode. Uses colour/bold ANSI styling only
   when the terminal supports it (plain output for `TERM=dumb`), and on short
   terminals prunes hints, optional details and old progress lines first while
   keeping actions and notices visible. Shows durable state/reason,

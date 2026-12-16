@@ -90,6 +90,7 @@ ANSI_STYLES = {
     "notice_info": "36",
     "notice_warning": "33",
     "notice_error": "1;91",
+    "input": "1;37",
 }
 
 # Fixed-argv thin-client allowlist. No arbitrary args, shell, URLs or paths.
@@ -2901,13 +2902,13 @@ class TuiApp:
         entries.append(self._section_entry("CONNECTION", cols, "normal"))
         entries += self._field_entries(
             "Endpoint:", self.endpoint() or "unavailable (invalid/missing TUNNEL_PORT)",
-            cols, group="normal")
+            cols, group="essential")
         live, live_label = self.endpoint_live_status()
         entries.append(("good" if live else "warn",
                         " " * (2 + FIELD_LABEL_WIDTH + 1) + _safe(live_label, 200),
                         "essential"))
         entries += self._field_entries("Model ID:", self.model_id(), cols,
-                                       group="normal")
+                                       group="essential")
         entries += self._indented_entries(ENDPOINT_SELECT_HINT, cols,
                                           style="dim", indent=4, group="hint")
         entries += self._field_entries(
@@ -2938,6 +2939,20 @@ class TuiApp:
                 entries.append(("" if idx == total - 1 else "dim", text, "progress"))
         entries.append(self._section_entry("ACTIONS", cols, "essential"))
         entries.extend(self._action_entries(cols))
+        entries.append(self._section_entry("ACTION INPUT", cols, "essential"))
+        if self.terminal.ansi:
+            how = ("How: type an action number or key (1-6, r, q); it runs "
+                   "immediately on this terminal.")
+            typed = ""
+        else:
+            how = ("How: type an action number or key (for example 1 or start), "
+                   "then press Enter.")
+            typed = _safe(self.line_buffer, 80)
+        entries += self._indented_entries(how, cols, indent=2,
+                                          style="dim", group="essential")
+        entries.append(("input",
+                        f"  Action: [ {typed if typed else '_'} ]",
+                        "essential"))
         entries.extend(self._notice_entries(cols))
         return entries
 
