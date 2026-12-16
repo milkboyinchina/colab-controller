@@ -59,8 +59,9 @@ The recommended path for a medium-low technical user is the terminal UI,
    estimates (T4 or L4), then choose a model with footprint/speed notes
    (default `qwen4 / UD-Q2_K_XL` on T4, `qwen4 / UD-Q3_K_XL @ 128K` on L4,
    `inkling / UD-Q2_K_XL` on Free-shaped, plus unmeasured upstream-estimated
-   free fits `inkling / IQ3_S` and `lfm25 / UD-Q3_K_XL`). It shows
-   plain-language spend caps,
+   free fits `inkling / IQ3_S` and `lfm25 / UD-Q3_K_XL`). See
+   **[MODELS.md](MODELS.md)** for the complete model list, defaults and
+   compatibility notes. It shows plain-language spend caps,
    every config key/file it will change before writing, and keeps
    `colab.env.bak` (mode 0600). If `setup` reports missing
    tools, run the commands it prints and re-run `setup`; optional
@@ -171,7 +172,9 @@ The recommended path for a medium-low technical user is the terminal UI,
 
 The full environment matrix — host, CLI, SSH key, account tier, per-model
 footprints, network and known limits — is in **[REQUIREMENTS.md](REQUIREMENTS.md)**.
-The model/GPU/cost matrix is in **[TIERS.md](TIERS.md)**.
+The complete setup model list, including Free-shaped options and switching
+commands, is in **[MODELS.md](MODELS.md)**. The measured model/GPU/cost matrix
+is in **[TIERS.md](TIERS.md)**.
 
 | | |
 |---|---|
@@ -403,8 +406,9 @@ elapsed time while `STARTING`).
 The defaults are valid for a paid T4 — you do **not** need to edit `POLY_MODEL`
 just to start. On a free tier, `TIER=auto` selects the `FREE_*` profile
 (Inkling) automatically. `./colabctl setup` lets you pick another model from the
-curated list (with footprint/speed notes) instead of editing by hand. Read
-[TIERS.md](TIERS.md) before changing the model.
+curated list (with footprint/speed notes) instead of editing by hand. See
+**[MODELS.md](MODELS.md)** for every offered family/tier, Free-shaped options
+and `config set` examples, and [TIERS.md](TIERS.md) before changing the model.
 
 Then prove the endpoint works before configuring a client:
 
@@ -453,7 +457,7 @@ OpenAI-compatible client at the rendered URL. When you are done:
 | `watch` | the supervisor: telemetry sampling, idle stop, hard-budget stop; auto-stop submits a thin-client Stop to the lifecycle worker |
 | `watch pause [min]` | keep the idle and budget stops armed but ignore engine restarts (default 180 min) |
 | `watch stop` | stop the supervisor — **also disables the idle and budget stops** |
-| `models [family]` | tiers known to work per family |
+| `models [family]` | tiers known to work per family; full setup list in [MODELS.md](MODELS.md) |
 | `doctor` | preflight checks, including an `.env` syntax and typo diff |
 | `lint` | scan tracked files for secrets (see [Publishing](#publishing) for known false positives) |
 | `selftest` | offline tests of the pure functions — run before you trust `up` |
@@ -565,7 +569,10 @@ The shipped fallback is **Inkling 2 Mini `UD-Q2_K_XL`** (9.7 GB, no PLE table).
 > Free T4.
 
 Which model, quant and GPU to pick, with speed and cost for each, is in
-**[TIERS.md](TIERS.md)**.
+**[TIERS.md](TIERS.md)**. The full list of setup choices — including the
+Free-shaped `inkling / UD-Q2_K_XL` default and the unmeasured
+`inkling / IQ3_S` / `lfm25 / UD-Q3_K_XL` fits — with download sizes and
+compatibility notes is in **[MODELS.md](MODELS.md)**.
 
 ## What `up` does
 
@@ -798,7 +805,10 @@ to run `colabctl down --all`; the last line of a clean teardown is
 > **Teardown truth:** `down` parses the actual bracketed `colab sessions`
 > formats (including orphaned `[?]` assignments and malformed output),
 > verifies both active assignments and listed sessions, and only prints
-> `STOP CONFIRMED` after verification. Unverified teardown returns nonzero and
+> `STOP CONFIRMED` after verification. When `colab sessions` is empty but
+> `colab usage` still briefly reports the just-stopped assignment (Colab meter
+> lag), `down` polls for up to 40s (8 × 5s) for the count to reach zero before
+> reporting `TEARDOWN_UNVERIFIED`. Unverified teardown returns nonzero and
 > preserves state under `TEARDOWN_UNVERIFIED`; verify independently with
 > `colab usage` (0 active assignments) and `colab sessions` (no sessions
 > listed) when in doubt.
@@ -861,6 +871,7 @@ tui.py                 terminal UI (stdlib only)
 setup_wizard.py        setup/auth/guided config logic
 README.md              this guide
 REQUIREMENTS.md        host, CLI, account tiers, contracts, distribution
+MODELS.md              setup model list, Free-shaped options, switching
 TIERS.md               model / GPU / speed / cost matrix
 CHANGELOG.md           release notes and version history
 docs/usability-test.md usability protocol and observation sheet (waived for 3.0.0)

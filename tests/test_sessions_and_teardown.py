@@ -39,7 +39,7 @@ class FakeColab:
 
     def __init__(self, sessions=None, assignments=0, balance_cu=10.0,
                  stop_rc=0, stop_effect=True, sessions_rc=0, usage_rc=0,
-                 sessions_output=None, usage_output=None):
+                 sessions_output=None, usage_output=None, lag_after_stop=0):
         self.sessions = list(sessions or [])
         self.assignments = assignments
         self.balance = balance_cu
@@ -49,6 +49,8 @@ class FakeColab:
         self.usage_rc = usage_rc
         self.sessions_output = sessions_output
         self.usage_output = usage_output
+        self.lag_after_stop = int(lag_after_stop)
+        self._lag_remaining = 0
         self.calls = []
 
     @staticmethod
@@ -79,8 +81,12 @@ class FakeColab:
             if self.usage_output is not None:
                 out = self.usage_output
             else:
+                reported = self.assignments
+                if self._lag_remaining > 0:
+                    reported = max(1, self.assignments + 1)
+                    self._lag_remaining -= 1
                 out = (f"Current balance: {self.balance:.2f} compute units\n"
-                       f"Active assignments: {self.assignments}\n")
+                       f"Active assignments: {reported}\n")
             return subprocess.CompletedProcess(["colab", *args], 0, out, "")
         if args[0] == "stop":
             if self.stop_rc:
@@ -97,6 +103,7 @@ class FakeColab:
                     self.assignments = max(0, self.assignments - 1)
                     if not self.sessions:
                         self.assignments = 0
+                self._lag_remaining = self.lag_after_stop
             return subprocess.CompletedProcess(["colab", *args], 0, "ok\n", "")
         raise AssertionError(f"unexpected colab call: {args!r}")
 
@@ -414,6 +421,48 @@ class DownTests(BaseCase):
         self.assertEqual(len(rows), 1)
         self.assertFalse((self.root / "state" / "teardown_unverified").exists())
         self.assertFalse((self.root / "state" / "started_at").exists())
+
+    def test_down_waits_for_assignment_lag_when_sessions_are_gone(self):
+        self.seed_state()
+        fake = FakeColab(sessions=["qwen4-t4"], assignments=1, stop_effect=True,
+                         lag_after_stop=3)
+        self.mod.colab = fake
+        sleeps = []
+        self.mod.time.sleep = lambda seconds: sleeps.append(seconds)
+        args = argparse.Namespace(all=False, operation_id="op-lag-test-0001")
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            payload, code = self.mod._cmd_down(args)
+        self.assertEqual(code, 0, err.getvalue())
+        self.assertTrue(payload["verified"])
+        self.assertEqual(payload["assignment_count"], 0)
+        self.assertEqual(payload["remaining_sessions"], [])
+        self.assertFalse((self.root / "state" / "teardown_unverified").exists())
+        self.assertFalse((self.root / "state" / "started_at").exists())
+        self.assertIn("waiting for the Colab assignment meter to settle",
+                      out.getvalue() + err.getvalue())
+        # Initial 5s settle + three lagging polls (5s each).
+        self.assertEqual(len(sleeps), 4)
+
+    def test_down_assignment_lag_wait_is_bounded(self):
+        self.seed_state()
+        fake = FakeColab(sessions=["qwen4-t4"], assignments=1, stop_effect=True,
+                         lag_after_stop=100)
+        self.mod.colab = fake
+        sleeps = []
+        self.mod.time.sleep = lambda seconds: sleeps.append(seconds)
+        args = argparse.Namespace(all=False, operation_id="op-lag-test-0002")
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            payload, code = self.mod._cmd_down(args)
+        self.assertEqual(code, 1)
+        self.assertFalse(payload["verified"])
+        self.assertEqual(payload["assignment_count"], 1)
+        self.assertIn("1 active assignment(s) remain", payload["error"])
+        self.assertEqual(len(sleeps),
+                         1 + self.mod.TEARDOWN_SETTLE_POLLS)
+        self.assertTrue((self.root / "state" / "teardown_unverified").exists())
+        self.assertTrue((self.root / "state" / "started_at").exists())
 
     def test_down_no_live_session_is_verified_noop(self):
         fake = FakeColab(sessions=[], assignments=0)

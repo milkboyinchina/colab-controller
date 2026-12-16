@@ -8,6 +8,10 @@ own additive `schema_version`.
 
 ### Added
 
+- Added `MODELS.md`: the complete setup model list (Free-shaped options,
+  paid GPU/defaults, every family/tier in `KNOWN_MODELS`, download sizes,
+  contexts, measured/upstream-estimated/unmeasured status, licence notes and
+  switching commands), linked from `README.md`.
 - `colabctl setup` now offers account, paid GPU, and model selection:
   - Interactive TTY menus use arrow keys/`j`/`k`, 1-9 jump, and Enter (with
     numbered-prompt fallback for non-TTY, `TERM=dumb`, or
@@ -30,6 +34,17 @@ own additive `schema_version`.
     existing config model is preserved. Selected keys are written to
     `POLY_*` (paid) or `FREE_*` (Free-shaped), and setup JSON adds selection
     `family`/`model`/`context`/`model_status` plus `review.gpu_cost`.
+
+### Fixed
+
+- Verified teardown no longer records a false `TEARDOWN_UNVERIFIED` / `ERROR`
+  when `colab sessions` is already empty but `colab usage` lags and still
+  reports the just-stopped session's active assignment for a few seconds.
+  `down`/`stop` now polls the assignment meter up to 8 extra times at 5s
+  intervals (40s after the initial 5s check) while sessions stay empty and no
+  stop error is present, then prints `STOP CONFIRMED` once it reads 0.
+  Durable status-state writes also invalidate `state/status_cache.json` so a
+  coalesced status read cannot keep showing a stale error snapshot.
 
 ### Changed
 

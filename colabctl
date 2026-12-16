@@ -75,6 +75,8 @@ RUNTIME_READY_TIMEOUT = 180.0
 RUNTIME_PROBE_INTERVAL = 3.0
 HEALTH_PROGRESS_INTERVAL = 60.0
 SETTLEMENT_CONFIRM_SECONDS = 180.0
+TEARDOWN_SETTLE_POLLS = 8          # extra checks when sessions are gone but usage lags
+TEARDOWN_SETTLE_DELAY = 5.0
 SSH_BUSY_RETRIES = 5
 SSH_BUSY_DELAY = 2.0
 _UNSET = object()
@@ -461,6 +463,12 @@ def write_status_state(state: str, operation_id: "str | None" = None,
     payload.update(extra)
     ensure_state_dir()
     atomic_write_json(STATE / STATUS_STATE_FILE, payload)
+    # A cached live status poll may describe the previous operation/state;
+    # drop it so a coalesced status read cannot keep showing a resolved error.
+    try:
+        (STATE / "status_cache.json").unlink(missing_ok=True)
+    except OSError:
+        pass
     return payload
 
 
@@ -3403,6 +3411,34 @@ def _cmd_down(args, lock_held: bool = False, cfg: "dict | None" = None,
         final_listing = sessions_snapshot()
         remaining_sessions = list(final_listing["names"])
         malformed = list(final_listing["malformed"])
+
+        # `colab sessions` can clear before `colab usage` drops its active
+        # assignment count (observed on a stopped Free T4: sessions empty,
+        # Active assignments still 1 for several seconds, then 0 with nothing
+        # running).  Poll briefly instead of recording a false
+        # TEARDOWN_UNVERIFIED on the first lagging snapshot.
+        lag_polls = 0
+        while (assignment_count is not None and assignment_count > 0
+               and final_listing["ok"] and not remaining_sessions
+               and not malformed and not stop_errors
+               and lag_polls < TEARDOWN_SETTLE_POLLS):
+            lag_polls += 1
+            if lag_polls == 1:
+                info(f"0 sessions listed but {assignment_count} active assignment(s) "
+                     f"still reported; waiting for the Colab assignment meter to settle "
+                     f"(up to {int(TEARDOWN_SETTLE_POLLS * TEARDOWN_SETTLE_DELAY)}s)")
+            _emit("teardown_verifying",
+                  f"waiting for assignment meter to settle ({assignment_count} active "
+                  f"reported, 0 sessions listed; {lag_polls}/{TEARDOWN_SETTLE_POLLS})",
+                  {"stop_requested": bool(stop_requested),
+                   "assignment_count": assignment_count,
+                   "remaining_sessions": remaining_sessions,
+                   "settling": True, "attempt": lag_polls})
+            time.sleep(TEARDOWN_SETTLE_DELAY)
+            assignment_count = active_assignments()
+            final_listing = sessions_snapshot()
+            remaining_sessions = list(final_listing["names"])
+            malformed = list(final_listing["malformed"])
 
         errors = list(stop_errors)
         if assignment_count is None:

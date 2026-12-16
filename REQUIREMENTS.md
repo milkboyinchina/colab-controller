@@ -279,7 +279,8 @@ not start, whatever the VRAM says.
 
 The full selection matrix — every tier, its residency, expected speed, the GPU
 ladder, the cost of CPU offloading and the compute-unit figures — is in
-**[TIERS.md](TIERS.md)**. Summary:
+**[TIERS.md](TIERS.md)**. The complete setup model list, Free-shaped choices
+and switching examples are in **[MODELS.md](MODELS.md)**. Summary:
 
 | Family | Smallest useful tier | Download | RAM floor | Paid tier required? |
 |---|---|---:|---:|:--:|
@@ -288,6 +289,7 @@ ladder, the cost of CPU offloading and the compute-unit figures — is in
 | `inkling` | `UD-Q2_K_XL` | 9.7 GB | ~13 GB | no — **measured on a free T4** |
 | `tiel` | `UD-IQ3_XXS` | 14 GB | ~18 GB | yes |
 | `qwen36` | `UD-IQ2_XS` | 13 GB | ~17 GB | yes |
+| `lfm25` | `UD-Q3_K_XL` | 10.9 GB | ~16 GB (8 GB card) | no — upstream-estimated free fit, unmeasured |
 
 Measured on a Pro T4: `qwen4 / UD-Q2_K_XL` at 64 K held **88.8–90.0 %** of routed
 experts inside **14.64 GiB of the 15.00 GiB** available, decoding 54–71 tok/s and
@@ -457,7 +459,11 @@ UI `tui.py` / `colabctl app`.
   teardown returns nonzero, preserves `started_at`, `balance_at_start`,
   `profile`, `ports`, `gpu` and billing/cost context under
   `TEARDOWN_UNVERIFIED`, and does not finalize the ledger or clear session
-  state until verified.
+  state until verified. When `colab sessions` is empty but `colab usage` still
+  briefly reports the just-stopped assignment (Colab meter lag), teardown
+  verification polls up to 8 extra times at 5s intervals (40s after the
+  initial 5s check) before declaring `TEARDOWN_UNVERIFIED`; status-cache
+  invalidation on durable state change prevents a stale error snapshot.
 - **Honest limits:** no host-side guarantee after host power loss or SIGKILL
   of all local components (worker + watchdog + supervisor); the journal records
   the active lease/state and the next launch reconciles; the UI never claims
