@@ -1,0 +1,96 @@
+# Changelog
+
+All notable changes to `colab-controller` are documented here. The version
+covers the `colabctl` CLI and terminal UI surface; JSON contracts carry their
+own additive `schema_version`.
+
+## [3.0.0] - 2026-12-16
+
+Initial public release. Version `3.0.0` is used because the terminal UI ships
+in this release (a wizard-only release would have been `2.2.0`).
+
+### Added
+
+- **Guided setup (`colabctl setup`)** — detects host prerequisites and prints
+  exact install commands without piping a remote script; offers Free, Paid T4
+  and Paid L4 profiles with plain-language spend caps; shows a review screen
+  (default **No**) with the exact config diff before writing; atomic config
+  writer with mode-0600 backup, symlink refusal and restore; strict read-only
+  offline `--dry-run`; explicit paid confirmation.
+- **Terminal UI (`colabctl app`)** — stdlib-only interactive TUI with
+  Start/Stop/Chat/Cost/status/auth/endpoint screens, non-blocking worker queues,
+  a `TERM=dumb` line-menu fallback, untrusted terminal-output sanitization,
+  bounded input/scrollback, opt-in loopback-only OSC 52 copy, and explicit
+  non-TTY fallback guidance.
+- **Built-in streaming chat** — direct loopback HTTP connection with proxies
+  ignored and redirects rejected; incremental streaming with first-token time
+  and visible-token decode speed; separate `[thinking]` display for reasoning
+  content; honest reasoning-only output; cancellation on leave/Esc.
+- **Desktop launchers** — `colabctl install-launcher` / `uninstall-launcher`
+  for Linux `.desktop` entries and macOS `.command` launchers, plus documented
+  best-effort WSL2 usage.
+- **Auth pre-check and fallback** — read-only non-interactive probe
+  (`colabctl auth`) that never starts OAuth; exact sign-in command, TUI
+  **Retry**, and explicit foreground verification (`colabctl auth --verify`)
+  for persistent `AUTH_UNKNOWN`.
+- **Lifecycle safety** — single-owner detached lifecycle worker, atomic
+  request/cancel queue and bounded rotating event journal, independent startup
+  watchdog, supervisor heartbeat/lease/deadline state, thin CLI/watch/TUI
+  clients, global Stop priority and idempotency, and verified teardown truth
+  shared by `down --json` and the TUI.
+- **Structured contracts** — versioned `status --json` (plus `status --plain`),
+  `cost --json`, `config --json`, `auth --json`, `down --json`,
+  `up --json-events`, stable error codes with plain “what happened / what it
+  means / what to do” text, and whitelist-redacted offline `diagnose`.
+- **Publication checks** — `tests/check_private_data.py` (tracked tree and Git
+  history) and `tests/check_imports.py` (AST/import allowlist for stdlib-only
+  code and no TUI/lifecycle listening-server surface).
+
+### Changed
+
+- Rewrote the README quick start around obtain/install → authenticate → open
+  TUI/launcher → Start → Chat → Stop, with prepared/fresh-host behavior,
+  launcher notes and troubleshooting.
+- `status` default output remains byte-for-byte compatible; new fields and
+  modes are additive.
+- `down` / `stop` preserve session, ledger and billing context under
+  `TEARDOWN_UNVERIFIED` until teardown is verified.
+- `down --all` forces stop-all when assignment lag remains.
+- Wizard-written configs enable `CLEANUP_ON_FAILURE=true`; the manual
+  `colab.env.example` default stays `false`.
+- Paid ledger rows are written as provisional (`settlement: pending`) and
+  reconciled by later `cost`/`down`/`start` balance checks.
+- `logs` and short `colab ssh` calls serialize through a private local lock and
+  retry HTTP 429 / another-SSH-connected responses with bounded backoff.
+
+### Fixed
+
+- Remote bootstrap Python/ensurepip shim on Colab runtimes.
+- Free-shaped cold start health timeout raised for the slower 2-vCPU path.
+- Fresh-host SSH identity handling, bounded runtime SSH readiness retry and
+  `RUNTIME_NOT_READY` reporting.
+- Verified-teardown messaging and `billing_may_be_active` state consistency.
+- Account-dependent compute-unit metering wording in status, cost, TUI and
+  setup.
+- Chat delayed response-header timeout, socket deadline handling, shutdown
+  cancellation and incremental `read1` streaming.
+- Post-stop ledger settlement under-recording through late-balance
+  reconciliation.
+- Reasoning-token display and decode-speed accounting.
+- TUI sanitizer coverage for ANSI/OSC/C0/C1/CR, invalid UTF-8 and bidi
+  controls.
+
+### Verification
+
+- Offline unittest suite, `./colabctl selftest`, `tests/check_imports.py`
+  and `tests/check_private_data.py` (tree + history, 0 blocking findings).
+- Live end-to-end TUI Start → Chat → verified Stop re-test on Linux and a
+  macOS launcher check were performed by the maintainer; no secrets were
+  logged and teardown was independently verified.
+
+### Known limitations
+
+- The planned multi-participant human usability study (P4.5) was waived by
+  the project owner and was not run; no human-gate pass is claimed.
+- WSL2 is documented best-effort and not release-gated.
+- Native Windows is not supported; use WSL2.

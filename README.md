@@ -798,6 +798,25 @@ ship.
 printf './colabctl lint || exit 1\n' > .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit
 ```
 
+Before publishing a release, run the full offline gate from the checkout or
+extracted archive:
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest discover -s tests -p 'test_*.py' -q
+PYTHONDONTWRITEBYTECODE=1 ./colabctl selftest
+PYTHONDONTWRITEBYTECODE=1 python3 -B tests/check_imports.py
+PYTHONDONTWRITEBYTECODE=1 python3 -B tests/check_private_data.py
+```
+
+`tests/check_imports.py` verifies the stdlib-only import allowlist and the
+no-server surface; `tests/check_private_data.py` scans the tracked tree and
+Git history and fails on any blocking finding.
+
+## Changelog
+
+Release notes and version history are in [CHANGELOG.md](CHANGELOG.md); the
+current release is `3.0.0` (`./colabctl --version`).
+
 ## Licence
 
 MIT — see `LICENSE`. PolyStrata is a separate work under its own licence and is

@@ -613,6 +613,8 @@ and the single-owner lifecycle worker, queue, journal and startup watchdog**
 `colabctl` is distributed as the public GitHub repository
 `https://github.com/milkboyinchina/colab-controller` (made public only after
 P0.8/P5.2). It is not a Python package and has no third-party dependencies.
+The current release version is `3.0.0` (`./colabctl --version`), with release
+notes and history in `CHANGELOG.md`.
 
 ### One-command clone path
 
