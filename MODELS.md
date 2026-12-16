@@ -141,6 +141,171 @@ revenue. LFM2.5 has no draft block and no image encoder.
 > upstream `docs/models/*.md` pages for model-specific licences and limits.
 > Check each model's licence before commercial use.
 
+## Uncensored / abliterated models
+
+`colabctl setup` only lists the upstream/measured families in `KNOWN_MODELS`.
+Uncensored and abliterated community fine-tunes are **not** setup menu entries
+and are not measured in this repository, but compatible ones can be used
+through the existing **custom / abliterated trunk overlay**:
+
+1. Configure the closest compatible base family/tier with setup (PolyStrata
+   downloads the matching engine, tokenizer, shared table/PLE and run config).
+2. Edit `colab.env` directly (the `OVERRIDE_*` keys are not in
+   `config set`'s allowlist):
+
+   ```ini
+   OVERRIDE_HF_REPO=owner/repo
+   OVERRIDE_VARIANT=quant-or-subdirectory
+   OVERRIDE_SHA256=
+   OVERRIDE_ALLOW_UNVERIFIED=false
+   KEEP_ORIGINAL=true
+   ```
+
+3. Start as usual. `bootstrap.sh` downloads shard 1 (the first `-00001-of-*`
+   shard, or the single `.gguf` for single-file families), verifies its
+   SHA-256, keeps the official file as `*.gguf.official`, and swaps the override
+   in before the engine starts.
+
+How the overlay behaves:
+
+- **Same architecture as the base family:** `qwen4exp` for `qwen4` /
+  `qwen4-gsq`, `qwen35moe` for `qwen36` / `ornith`, `inkling2_loop` for
+  `inkling`, `lfm2moe` for `lfm25`, `gemma4` for `gemma4`.
+- **Shard 1 only for split models:** `qwen4` and `qwen4-gsq` keep the base
+  model's shard 2 (the shared PLE / n-gram table); single-file families replace
+  the whole model file. Single-file all-in-one Qwen4 repos do not work with the
+  2-shard overlay.
+- **`OVERRIDE_VARIANT`** is either a directory/path prefix
+  (`unsloth/UD-Q2_K_XL`) or a filename/quant selector
+  (`Q4_K_M`, `IQ2_S`, `APEX-I-Mini-v2D-lite`); use whichever narrows the
+  repository to one shard. If several files still match, resolution fails
+  safely.
+- **Checksum:** with `OVERRIDE_SHA256=` empty, bootstrap checks
+  `SHA256SUMS.txt`, then `SHA256SUMS`, then the file's Hugging Face LFS SHA-256
+  metadata. If no checksum can be resolved the override is refused unless you
+  set `OVERRIDE_SHA256=<sha256>` or explicitly accept the risk with
+  `OVERRIDE_ALLOW_UNVERIFIED=true`.
+- **Compatibility is not measured on Colab here.** Fine-tunes can change
+  quality, output behavior, draft/MTP support, licence terms and sometimes
+  context limits; check the model card, review the licence before use, and keep
+  normal caps/budgets/teardown. Uncensored/abliterated models intentionally
+  answer without the base model's refusals.
+
+### Compatible uncensored / abliterated fine-tunes
+
+Sizes are the override file (shard 1 for split models) and fit assumes the base
+family's RAM floor and GPU class from the tables above.
+
+#### `qwen4` / `qwen4-gsq` — Qwen4-35B-A3B (paid High-RAM T4/L4)
+
+| Repository | Quant(s) / override file | Fit / notes |
+|---|---|---|
+| **`SC117/Qwen4-35B-A3B-abliterated-GSQ-RCO-GGUF`** | `IQ2_S` / `IQ3_XXS` / `IQ3_S` shard 1 (13.4 / 15.5 / 16.6 GB); `OVERRIDE_VARIANT=IQ2_S` | Matches `qwen4-gsq` file names/layout; PolyStrata community censorbench/QA benchmark ran this abliterated IQ2_S. Base `qwen4-gsq / IQ2_S` (RAM floor ~16 GB, 35.1 GB with shared table); paid T4/L4. |
+| **`huihui-ai/Huihui-Qwen4-35B-A3B-abliterated-GGUF`** | Unsloth Dynamic `UD-Q2_K_XL`, `UD-Q4_K_XL`, etc. under `unsloth/`; `OVERRIDE_VARIANT=unsloth/UD-Q2_K_XL` | Base `qwen4 / UD-Q2_K_XL` (RAM floor ~20 GB). The base PLE table shard is kept; unmeasured on Colab. |
+| `SC117/Qwen4-35B-A3B-abliterated-Strata` | `.strata` files | **Not** a GGUF overlay (different format); use the GSQ-RCO repo above for setup. |
+
+#### `inkling` — Inkling 2 Mini (Free-shaped T4 or paid)
+
+| Repository | Quant(s) / override file | Fit / notes |
+|---|---|---|
+| **`SC117/Inkling-2-Mini-abliterated-FIT-GGUF`** | `FIT-BALANCED-9G-IQ2_XXS` (9.8 GB), `FIT-QUALITY-11G-IQ3_XXS` (11.5 GB), `FIT-REFERENCE-13G-IQ3_S` (13.7 GB); `OVERRIDE_VARIANT=FIT-BALANCED-9G-IQ2_XXS` | Closest size to the measured Free-shaped `inkling / UD-Q2_K_XL` (9.7 GB); Free T4 candidate, unmeasured. Larger files on paid T4. |
+| **`jimbothigpen/Inkling-2-Mini-Caveling-Abliterated-GSQ-RCO-GGUF`** | `IQ2_S` 9.3 GB, `Q2_K_XL` 10.1 GB, `IQ3_XXS` 10.9 GB, `IQ3_S` 11.6 GB (attention Q8_0); `OVERRIDE_VARIANT=Q2_K_XL` | GSQ-RCO abliterated variants; `Q2_K_XL`/`IQ2_S` are Free T4 candidates (unmeasured). |
+| **`huihui-ai/Huihui-Inkling-2-Mini-abliterated-GGUF`** | `unsloth/Inkling-2-Mini-UD-Q2_K_XL.gguf` (9.1 GB); `OVERRIDE_VARIANT=UD-Q2_K_XL` | Same quant family/name as the base free default; replacement file is slightly smaller. Also has GSQ-RCO IQ2_S/IQ3_XXS/IQ3_S. |
+| `orcarouter/Inkling-2-Mini-abliterated-GGUF` | `Mix-12G` (11.6 GB), `Mix-16G` (15.7 GB); `OVERRIDE_VARIANT=Mix-12G` | PolyStrata community benchmark ran Mix-12G whole on a 16 GB card; Free T4 unmeasured. |
+
+#### `lfm25` — LFM2.5-24B-A2B (Free-shaped T4 upstream-estimated or paid)
+
+| Repository | Quant(s) / override file | Fit / notes |
+|---|---|---|
+| **`AtomicChat/LFM2.5-24B-A2B-Uncensored-GGUF`** | `Uncensored-AD-IQ3_M` (12.1 GB), `AD-IQ4_XS` (14.5 GB), `AD-Q4_K_M` (15.4 GB), etc.; `OVERRIDE_VARIANT=Q4_K_M` | The `AD-Q4_K_M` file is the one measured on PolyStrata (RX 7900 XT, 131K); base `lfm25 / UD-Q4_K_XL` for paid T4. Free T4 fit unmeasured. |
+| `OS-Software/LFM2.5-24B-A2B-Uncensored-Heretic-GGUF` | `Heretic-QAD-Q2_K_L` (9.5 GB), `QAD-Q4_0` (13.6 GB), `Q4_K_M` (14.5 GB); `OVERRIDE_VARIANT=QAD-Q2_K_L` | `QAD-Q2_K_L` is smaller than the free-shaped base `UD-Q3_K_XL` (10.9 GB); unmeasured Free T4 candidate. Base `lfm25 / UD-Q3_K_XL` (Free) or `QAD-Q4_0` / `UD-Q4_K_XL` (paid). |
+| `mradermacher/LFM2.5-24B-A2B-uncensored-GGUF` | `Q3_K_S` 10.4 GB, `Q3_K_M` 11.5 GB, `Q4_K_M` 14.5 GB; `OVERRIDE_VARIANT=Q3_K_M` | Additional uncensored quant family; unmeasured. |
+
+LFM Open License v1.0 applies to the base weights and may impose commercial-use
+limits; check the fine-tune's model card too. LFM2.5 has no MTP draft block and
+no image encoder.
+
+#### `qwen36` — Qwen3.6-35B-A3B (paid)
+
+| Repository | Quant(s) / override file | Fit / notes |
+|---|---|---|
+| **`HauhauCS/Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive`** | `IQ2_M` (11.7 GB), `Q2_K_P` (15.0 GB), `Q3_K_P` (19.0 GB), `Q4_K_M` (21.2 GB); `OVERRIDE_VARIANT=IQ2_M` | Mentioned in PolyStrata's FAQ/fine-tune notes; base `qwen36 / UD-Q2_K_XL` (RAM floor ~17 GB beside an 8 GB card; paid T4). |
+| **`llmfan46/Qwen3.6-35B-A3B-uncensored-heretic-Native-MTP-Preserved-GGUF`** | `Native-MTP-Preserved-Q3_K_M` (17.3 GB), `Q4_K_M` (21.8 GB), etc.; `OVERRIDE_VARIANT=Q4_K_M` | Heretic uncensored conversion with native MTP preserved; unmeasured on Colab. |
+| `huihui-ai/Huihui-Qwen3.6-35B-A3B-abliterated-MTP-GGUF` | `Q2_K` 13.2 GB, `Q3_K` 17.2 GB, `Q4_K` 21.7 GB; `OVERRIDE_VARIANT=Q2_K` | Abliterated with MTP; unmeasured on Colab. |
+| `SC117/Qwen3.6-35B-A3B-uncensored-heretic-Native-MTP-Preserved-APEX-GGUF` | `APEX-I-MINI` 14.3 GB, `Compact` 17.0 GB, `Quality` 23.5 GB; `OVERRIDE_VARIANT=APEX-I-MINI` | APEX quant variants with native MTP; unmeasured on Colab. |
+
+#### `ornith` — Ornith 1.5 35B-A3B (paid)
+
+| Repository | Quant(s) / override file | Fit / notes |
+|---|---|---|
+| **`gbuzhf/Ornith-1.5-35B-A3B-Abliterated-MTP-UD-APEX-GGUF`** | `MTPv2-APEX-I-Mini` (14.4 GB), `MTPv2-APEX-I-Compact` (17.6 GB), `MTPv2-UD-IQ4_XS` (18.7 GB), etc.; `OVERRIDE_VARIANT=MTPv2-APEX-I-Mini` | MTP-preserving abliterated files matching the base `ornith / APEX-I-MINI` (14.4 GB) or `APEX-I-COMPACT` sizes; paid T4. |
+| `PocketAiHub/Ornith-1.5-35B-A3B-Abliterated-GGUF` | `Q4_K_M` (21.2 GB), `Q8_0` (36.9 GB); `OVERRIDE_VARIANT=Q4_K_M` | Base `ornith / APEX-I-COMPACT` or a larger base; draft/MTP support unverified. |
+| `mradermacher/Ornith-1.5-35B-A3B-abliterated-GGUF` | `Q2_K` 12.9 GB, `Q4_K_M` 21.2 GB, etc.; `OVERRIDE_VARIANT=Q4_K_M` | Additional abliterated quant family; unmeasured on Colab. |
+
+#### `gemma4` — Gemma 4 26B-A4B (paid; KV caveat)
+
+Gemma 4 needs `POLY_KV=int8` or `POLY_KV=int8k` in `colab.env`; the harness
+default `q8_0` is not Gemma 4's KV format. Keep `POLY_MTP=off` unless you have
+verified draft-model compatibility for the fine-tune.
+
+| Repository | Quant(s) / override file | Fit / notes |
+|---|---|---|
+| **`HauhauCS/Gemma4-26B-A4B-QAT-Uncensored-HauhauCS-Balanced-MTP`** | `QAT-Uncensored-HauhauCS-Balanced-Q4_K_M` (16.8 GB); `OVERRIDE_VARIANT=QAT-Uncensored` | Commonly paired with Gemma 4 `int8`/`int8k` KV in PolyStrata notes (Q4_K_M uncensored test on RTX 4070 Laptop); base `gemma4 / UD-Q4_K_XL` (~16 GB), paid T4; unmeasured on Colab. |
+| `HauhauCS/Gemma4-26B-A4B-Uncensored-HauhauCS-Balanced` | `IQ2_M` 10.4 GB, `Q3_K_M` 13.3 GB, `Q4_K_M` 16.8 GB; `OVERRIDE_VARIANT=Q4_K_M` | Broader quant choice; same KV caveat. |
+
+### Example overlay setups
+
+Paid T4, abliterated Qwen4 (verified shard layout + checksums):
+
+```sh
+./colabctl setup --plan paid-t4 --family qwen4-gsq --model IQ2_S --context 65536
+# then add to colab.env:
+OVERRIDE_HF_REPO=SC117/Qwen4-35B-A3B-abliterated-GSQ-RCO-GGUF
+OVERRIDE_VARIANT=IQ2_S
+```
+
+Free-shaped T4, abliterated Inkling:
+
+```sh
+./colabctl setup --plan free --model inkling/UD-Q2_K_XL
+# then add to colab.env:
+OVERRIDE_HF_REPO=SC117/Inkling-2-Mini-abliterated-FIT-GGUF
+OVERRIDE_VARIANT=FIT-BALANCED-9G-IQ2_XXS
+```
+
+Paid T4, uncensored Qwen3.6 (base profile stays `qwen36 / UD-Q2_K_XL`; override
+replaces the single model file):
+
+```sh
+./colabctl setup --plan paid-t4 --family qwen36 --model UD-Q2_K_XL
+# then add to colab.env:
+OVERRIDE_HF_REPO=HauhauCS/Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive
+OVERRIDE_VARIANT=IQ2_M
+```
+
+Paid T4, uncensored LFM2.5:
+
+```sh
+./colabctl setup --plan paid-t4 --family lfm25 --model UD-Q4_K_XL
+# then add to colab.env:
+OVERRIDE_HF_REPO=AtomicChat/LFM2.5-24B-A2B-Uncensored-GGUF
+OVERRIDE_VARIANT=Q4_K_M
+```
+
+### Not offered here
+
+- **Qwen3.8-Flash-Next uncensored / abliterated** (`orcarouter/...`,
+  `SC117/...`): 85 GB+ manual pack models, not in `KNOWN_MODELS`, far above
+  Colab T4/L4 RAM.
+- **Ornith 1.5 122B uncensored**: 122B-class model; does not fit Colab.
+- **Flint / GLM / DeepSeek / Clover / Groot / Kolibri fine-tunes**: not in this
+  harness's `KNOWN_MODELS` setup families.
+- **Qwen4 single-file all-in-one uncensored repos** (for example
+  `OpenUncensored/...`, `HauhauCS/...`, `orcarouter/Qwen4-...-GGUF`,
+  `AtomicChat/...`): their layout replaces both shards at once and is not
+  compatible with the harness's shard-1 overlay; use the shard-based repos
+  above.
+
 ## Choosing and changing models
 
 Interactive `./colabctl setup` shows arrow-key menus on a TTY (Up/Down or

@@ -37,8 +37,13 @@ That split is why `qwen4` cannot run on a free tier (RAM) while Inkling can
 tier below, with unmeasured entries marked; Free-shaped: the measured
 `inkling / UD-Q2_K_XL @32K` default plus unmeasured upstream-estimated fits
 `inkling / IQ3_S @32K` and `lfm25 / UD-Q3_K_XL @32K`) and its paid GPU menu
-shows CU/hr and budget-hour estimates for T4 and L4. You can also set it
-directly in `colab.env`:
+shows CU/hr and budget-hour estimates for T4 and L4. Compatible uncensored and
+abliterated community fine-tunes are **not** menu entries, but can be used with
+the same-family `OVERRIDE_HF_REPO` / `OVERRIDE_VARIANT` trunk overlay; the list
+and exact setup examples are in **[MODELS.md](MODELS.md#uncensored--abliterated-models)**.
+Time caps in `setup`/`config set` accept hours as well as minutes (`1h`, `2h`,
+`90m`, `1h30m`), normalized to integer minutes in `colab.env`. You can also set
+it directly in `colab.env`:
 
 ```ini
 TIER=auto                     # picks FREE_* or POLY_* from measured RAM
@@ -397,3 +402,4 @@ files are local, so the switch costs disk, not bandwidth.
 | Groot on a T4 | **not measured** — first attempt FAILed on `--vision`; `setup.sh` does list `groot`, so a retry is possible |
 | JetBrains Mellum2.1-12B-A2.5B | **candidate, not evaluated** — no `mellum` family in PolyStrata; engine support unverified. Q4_K_M 8.1 GB would fit a T4/free tier with room |
 | Failed rows retained | p13 62 K and p14 128 K first attempts FAILed on prompt overshoot; Inkling/Tiel first attempts FAILed on `--vision`. Both re-ran; every FAIL stays in the raw JSONL. |
+| Uncensored / abliterated fine-tunes | **not measured on Colab** — compatible same-architecture options and overlay caveats are listed in [MODELS.md](MODELS.md#uncensored--abliterated-models). |

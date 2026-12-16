@@ -63,6 +63,49 @@ INT_RULES = {
     "HEALTH_TIMEOUT": (120, 7200),
 }
 
+# Time-valued config keys also accept duration strings such as `1h`, `1.5h`,
+# `90m`, `2h`, `1h30m` or `7d` (and `45m`/`2700s` for second-valued keys).
+# Values are normalized to the integer unit stored in colab.env.
+MINUTE_DURATION_KEYS = {"IDLE_MIN", "MAX_SESSION_MIN", "UNREACHABLE_STOP_MIN"}
+SECOND_DURATION_KEYS = {"WATCH_POLL", "HEALTH_TIMEOUT"}
+_DURATION_PART_RE = re.compile(r"(\d+(?:\.\d+)?)\s*([A-Za-z]+)")
+_DURATION_FULL_RE = re.compile(r"(?:\s*\d+(?:\.\d+)?\s*[A-Za-z]+\s*)+")
+_DURATION_UNIT_SECONDS = {
+    "s": 1.0, "sec": 1.0, "secs": 1.0, "second": 1.0, "seconds": 1.0,
+    "m": 60.0, "min": 60.0, "mins": 60.0, "minute": 60.0, "minutes": 60.0,
+    "h": 3600.0, "hr": 3600.0, "hrs": 3600.0, "hour": 3600.0, "hours": 3600.0,
+    "d": 86400.0, "day": 86400.0, "days": 86400.0,
+}
+
+
+def _parse_duration(value, unit: str) -> int:
+    text = str(value).strip()
+    if re.fullmatch(r"[+-]?\d+", text):
+        return int(text)
+    if not text or not _DURATION_FULL_RE.fullmatch(text):
+        raise ValueError(f"invalid duration: {value!r}")
+    total_seconds = 0.0
+    for number, suffix in _DURATION_PART_RE.findall(text):
+        factor = _DURATION_UNIT_SECONDS.get(suffix.lower())
+        if factor is None:
+            raise ValueError(f"unknown duration unit: {suffix!r}")
+        total_seconds += float(number) * factor
+    divisor = 60.0 if unit == "minutes" else 1.0
+    total = total_seconds / divisor
+    if abs(total - round(total)) > 1e-9:
+        raise ValueError(f"duration must be a whole number of {unit}")
+    return int(round(total))
+
+
+def parse_duration_minutes(value) -> int:
+    """Parse minutes or a duration like 1h, 2h, 90m, 1.5h, 1h30m or 7d."""
+    return _parse_duration(value, "minutes")
+
+
+def parse_duration_seconds(value) -> int:
+    """Parse seconds or a duration like 45m, 5m, 1h or 2700s."""
+    return _parse_duration(value, "seconds")
+
 # Keep in sync with remote/patch_config.py ALLOWED_KV.
 ALLOWED_KV = {"int8", "q4_0", "k8v4", "fp16", "q8_0", "int8k", "fp8",
               "nvfp4", "fp4"}
@@ -355,9 +398,24 @@ def validate_config_value(key: str, value, known_keys=None) -> str:
 
     if key in INT_RULES:
         text = raw.strip()
-        if not re.fullmatch(r"-?\d+", text):
-            raise SetupError(f"{key} must be an integer, got {raw!r}")
-        number = int(text)
+        if key in MINUTE_DURATION_KEYS:
+            try:
+                number = parse_duration_minutes(text)
+            except ValueError:
+                raise SetupError(
+                    f"{key} must be minutes or a duration like 1h or 90m, "
+                    f"got {raw!r}")
+        elif key in SECOND_DURATION_KEYS:
+            try:
+                number = parse_duration_seconds(text)
+            except ValueError:
+                raise SetupError(
+                    f"{key} must be seconds or a duration like 45m or 2700s, "
+                    f"got {raw!r}")
+        else:
+            if not re.fullmatch(r"-?\d+", text):
+                raise SetupError(f"{key} must be an integer, got {raw!r}")
+            number = int(text)
         low, high = INT_RULES[key]
         if number < low or (high is not None and number > high):
             bound = f">= {low}" if high is None else f"{low}-{high}"
@@ -1533,8 +1591,8 @@ def _default_selection(cfg: dict) -> dict:
         soft, hard = 20, 40
     budget = budget_choice_for(soft, hard)
     try:
-        idle = int(str(cfg.get("IDLE_MIN", "30")).strip())
-        wall = int(str(cfg.get("MAX_SESSION_MIN", "180")).strip())
+        idle = parse_duration_minutes(cfg.get("IDLE_MIN", "30"))
+        wall = parse_duration_minutes(cfg.get("MAX_SESSION_MIN", "180"))
     except ValueError:
         idle, wall = 30, 180
     return {"plan": plan, "budget": budget, "soft": soft, "hard": hard,
@@ -2260,12 +2318,14 @@ def collect_selection(paths, cfg, args, detection: dict, interactive: bool = Tru
             print("  Idle cap: stop the session after this many minutes with no "
                   "requests; 0 = no idle stop (max 10080).", file=out)
             while True:
-                ans = _choose(f"Idle cap in minutes (default {defaults['idle_min']}): ",
+                ans = _choose(f"Idle cap in minutes or hours (e.g. 30m, 1h; "
+                              f"default {defaults['idle_min']}): ",
                               str(defaults["idle_min"]), reader, out)
                 try:
-                    idle_arg = int(ans)
+                    idle_arg = parse_duration_minutes(ans)
                 except ValueError:
-                    print("  Idle cap must be an integer >= 0 (0 = no idle stop).",
+                    print("  Idle cap must be an integer >= 0 (0 = no idle stop). "
+                          "You can also enter hours, e.g. 1h, 2h or 90m.",
                           file=out)
                     continue
                 if idle_arg < 0 or idle_arg > 10080:
@@ -2273,17 +2333,24 @@ def collect_selection(paths, cfg, args, detection: dict, interactive: bool = Tru
                           "minutes.", file=out)
                     continue
                 break
-        idle_min = int(idle_arg if idle_arg is not None else defaults["idle_min"])
+        try:
+            idle_min = parse_duration_minutes(
+                idle_arg if idle_arg is not None else defaults["idle_min"])
+        except ValueError:
+            raise SetupError(
+                "--idle-min must be minutes or a duration like 1h or 90m")
         if wall_arg is None:
             print("  Wall cap: maximum session duration in minutes, even while "
                   "requests keep arriving (required, 1-10080).", file=out)
             while True:
-                ans = _choose(f"Wall cap in minutes (default {defaults['max_session_min']}): ",
+                ans = _choose(f"Wall cap in minutes or hours (e.g. 90m, 2h; "
+                              f"default {defaults['max_session_min']}): ",
                               str(defaults["max_session_min"]), reader, out)
                 try:
-                    wall_arg = int(ans)
+                    wall_arg = parse_duration_minutes(ans)
                 except ValueError:
-                    print("  Wall cap must be an integer >= 1.", file=out)
+                    print("  Wall cap must be an integer >= 1. You can also "
+                          "enter hours, e.g. 1h, 2h or 90m.", file=out)
                     continue
                 if wall_arg < 1:
                     print("  Wall cap must be at least 1 minute (0 is not "
@@ -2306,8 +2373,18 @@ def collect_selection(paths, cfg, args, detection: dict, interactive: bool = Tru
     else:
         if autostart is None:
             autostart = bool(getattr(args, "autostart", False))
-    idle_min = int(idle_arg if idle_arg is not None else defaults["idle_min"])
-    wall_min = int(wall_arg if wall_arg is not None else defaults["max_session_min"])
+    try:
+        idle_min = parse_duration_minutes(
+            idle_arg if idle_arg is not None else defaults["idle_min"])
+    except ValueError:
+        raise SetupError(
+            "--idle-min must be minutes or a duration like 1h or 90m")
+    try:
+        wall_min = parse_duration_minutes(
+            wall_arg if wall_arg is not None else defaults["max_session_min"])
+    except ValueError:
+        raise SetupError(
+            "--max-session-min must be minutes or a duration like 1h or 90m")
     validate_env_values({"IDLE_MIN": str(idle_min),
                          "MAX_SESSION_MIN": str(wall_min)})
     if interactive and idle_min == 0:

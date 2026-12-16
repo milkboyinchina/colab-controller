@@ -831,6 +831,44 @@ class SetupCliTests(unittest.TestCase):
         self.assertIn("Idle cap:      30 min (stop after no requests)", out)
         self.assertFalse((self.root / "colab.env").exists())
 
+    def test_duration_inputs_accept_hours_minutes_and_combined_units(self):
+        for raw, expected in (("30", 30), ("1h", 60), ("2h", 120),
+                              ("1.5h", 90), ("90m", 90), ("1h30m", 90),
+                              ("7d", 10080), ("60s", 1), ("0h", 0)):
+            with self.subTest(raw=raw):
+                self.assertEqual(sw.parse_duration_minutes(raw), expected)
+        self.assertEqual(sw.parse_duration_seconds("45m"), 2700)
+        self.assertEqual(sw.parse_duration_seconds("1h"), 3600)
+        self.assertEqual(sw.parse_duration_seconds("30s"), 30)
+        for bad in ("abc", "1.5m", "2h-", "1h30", "", "-1h"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    sw.parse_duration_minutes(bad)
+
+        # Interactive setup: enter idle/wall caps as hours.
+        answers = ["2", "1", "", "1", "1h", "2h", "n", "n"]
+        code, out, err = self.run_cli(
+            ["setup"], answers=answers, detection=prepared_detection())
+        self.assertEqual(code, 0, err)
+        self.assertIn("Idle cap:      60 min (stop after no requests)", out)
+        self.assertIn("Wall cap:      120 min (maximum session duration)", out)
+        self.assertIn("Idle cap in minutes or hours", out)
+        self.assertIn("Wall cap in minutes or hours", out)
+
+        # Noninteractive setup flags accept the same duration forms.
+        code, out, err = self.run_cli(
+            ["setup", "--yes", "--offline", "--plan", "paid-t4",
+             "--budget", "light", "--idle-min", "1h",
+             "--max-session-min", "2h", "--no-autostart", "--json"],
+            detection=prepared_detection())
+        self.assertEqual(code, 0, err)
+        payload = json.loads(out)
+        self.assertEqual(payload["selection"]["idle_min"], 60)
+        self.assertEqual(payload["selection"]["max_session_min"], 120)
+        values = sw.parse_env_text(self.mod.ENV_FILE.read_text(encoding="utf-8"))[0]
+        self.assertEqual(values["IDLE_MIN"], "60")
+        self.assertEqual(values["MAX_SESSION_MIN"], "120")
+
     def test_setup_reports_local_port_availability_and_next_free_suggestion(self):
         with mock.patch.object(sw, "local_port_available", return_value=True):
             code, out, err = self.run_cli(
@@ -1251,6 +1289,40 @@ class ConfigCliTests(unittest.TestCase):
             ["config", "set", "IDLE_MIN=600", "MAX_SESSION_MIN=300"])
         self.assertNotEqual(code, 0)
         self.assertIn("IDLE_MIN must not exceed MAX_SESSION_MIN", err)
+
+    def test_config_set_and_watch_pause_accept_hours(self):
+        self.mod.ENV_FILE.write_text(
+            (REPO / "colab.env.example").read_text(encoding="utf-8"),
+            encoding="utf-8")
+        code, out, err = self.run_main(
+            ["config", "set", "IDLE_MIN=45m", "MAX_SESSION_MIN=2h",
+             "UNREACHABLE_STOP_MIN=30m", "WATCH_POLL=1m",
+             "HEALTH_TIMEOUT=45m"])
+        self.assertEqual(code, 0, err)
+        values = sw.parse_env_text(self.mod.ENV_FILE.read_text(encoding="utf-8"))[0]
+        self.assertEqual(values["IDLE_MIN"], "45")
+        self.assertEqual(values["MAX_SESSION_MIN"], "120")
+        self.assertEqual(values["UNREACHABLE_STOP_MIN"], "30")
+        self.assertEqual(values["WATCH_POLL"], "60")
+        self.assertEqual(values["HEALTH_TIMEOUT"], "2700")
+        self.assertEqual(sw.validate_config_value("IDLE_MIN", "1h30m"), "90")
+
+        with mock.patch.object(self.mod.time, "time", return_value=1000):
+            code, out, err = self.run_main(["watch", "pause", "3h"])
+        self.assertEqual(code, 0, err)
+        self.assertIn("paused for 180m", out)
+        self.assertEqual((self.root / "state" / "pause_until").read_text(
+            encoding="utf-8"), str(1000 + 3 * 3600))
+        code, out, err = self.run_main(["watch", "pause", "not-a-duration"])
+        self.assertNotEqual(code, 0)
+        self.assertIn("ERROR", err)
+
+        # A hand-edited colab.env with duration strings is also understood by
+        # the runtime config reader (normalized to minutes).
+        self.mod.ENV_FILE.write_text("IDLE_MIN=1h\nMAX_SESSION_MIN=2h\n",
+                                     encoding="utf-8")
+        cfg = self.mod.load_cfg()
+        self.assertEqual(self.mod.cfg_supervision_caps(cfg), (60, 120))
 
 
 class StartAliasSafetyTests(unittest.TestCase):

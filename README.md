@@ -172,9 +172,10 @@ The recommended path for a medium-low technical user is the terminal UI,
 
 The full environment matrix — host, CLI, SSH key, account tier, per-model
 footprints, network and known limits — is in **[REQUIREMENTS.md](REQUIREMENTS.md)**.
-The complete setup model list, including Free-shaped options and switching
-commands, is in **[MODELS.md](MODELS.md)**. The measured model/GPU/cost matrix
-is in **[TIERS.md](TIERS.md)**.
+The complete setup model list, including Free-shaped options, switching
+commands and compatible uncensored/abliterated fine-tunes (via the custom
+trunk overlay), is in **[MODELS.md](MODELS.md)**. The measured model/GPU/cost
+matrix is in **[TIERS.md](TIERS.md)**.
 
 | | |
 |---|---|
@@ -520,7 +521,7 @@ Six settings are traps; the example comments each one:
 | `POLY_REF` | Default `latest-release` pins the latest stable PolyStrata release so setup downloads its matching ready-made `strata-poly` engine; `main` can be ahead of the release asset and fall back to a slow local compile. |
 | `POLY_KV` | The engine default is `int8`, not `q8_0`. Omitting it silently changes the cache format. |
 | `POLY_MODEL` | Must be valid **for** `POLY_FAMILY`. The installer accepts a union of tokens, so a mismatch only fails after the download starts. |
-| `OVERRIDE_SHA256` | An override with no resolvable checksum is **refused**, not silently accepted. |
+| `OVERRIDE_SHA256` | An override with no resolvable checksum is **refused**, not silently accepted. With it empty, bootstrap resolves `SHA256SUMS.txt`, `SHA256SUMS`, or the file's Hugging Face LFS SHA-256. See [MODELS.md](MODELS.md) for compatible uncensored/abliterated fine-tunes and `OVERRIDE_VARIANT` syntax. |
 | `TUNNEL_PORT` | Fixed on purpose: rendered client configs point at it. If it is busy, `up` fails rather than moving it. |
 
 `setup`, `config set` and preflight validate bounds: `POLY_CONTEXT`/`FREE_CONTEXT`
@@ -531,7 +532,13 @@ seconds; `PRO_MIN_RAM_GB` 4–1024; `TUNNEL_PORT` 1024–65535 (fixed, not
 `auto`); `POLY_KV` one of the engine cache types; `POLY_REF` either
 `latest-release` or a safe git tag/branch such as `v0.2.20-poly.15` or `main`;
 `COLAB_PROJECT`/`POLY_DATA` safe absolute paths (not `/` or `/content`, no `..`
-segments). Interactive
+segments). Time-valued inputs also accept duration strings and normalize to
+the stored unit: `IDLE_MIN`, `MAX_SESSION_MIN`, `UNREACHABLE_STOP_MIN` accept
+bare minutes or `30m`, `1h`, `1.5h`, `2h`, `1h30m`, `7d`; `WATCH_POLL` /
+`HEALTH_TIMEOUT` accept seconds or `45m`, `5m`, `1h`, `2700s`. The same forms
+work in interactive setup prompts, `setup --idle-min`/`--max-session-min`,
+`config set`, and `watch pause` (for example `./colabctl watch pause 3h`).
+Interactive
 setup re-asks immediately for invalid custom budget or cap values, and reviews
 warn about paid cost for long caps (`>24 h`), a disabled idle stop, or a wall
 cap that is not longer than the typical cold start for the selected plan.
@@ -572,7 +579,10 @@ Which model, quant and GPU to pick, with speed and cost for each, is in
 **[TIERS.md](TIERS.md)**. The full list of setup choices — including the
 Free-shaped `inkling / UD-Q2_K_XL` default and the unmeasured
 `inkling / IQ3_S` / `lfm25 / UD-Q3_K_XL` fits — with download sizes and
-compatibility notes is in **[MODELS.md](MODELS.md)**.
+compatibility notes is in **[MODELS.md](MODELS.md)**. Compatible uncensored and
+abliterated community fine-tunes (Qwen4, Inkling, LFM2.5, Qwen3.6, Ornith,
+Gemma 4) with overlay configuration are in the
+[uncensored / abliterated section](MODELS.md#uncensored--abliterated-models).
 
 ## What `up` does
 
@@ -828,8 +838,9 @@ can keep consuming compute units while idle until the wall cap or hard budget
 threshold stops it (and a Free-shaped profile on a metered Pro/Pro+ account has
 no local CU budget gate, so the wall cap is the backstop); the setup wizard
 prints this warning. Per-test timeouts belong in the sweeps themselves. Change
-the caps later with `./colabctl config set IDLE_MIN=0 MAX_SESSION_MIN=120`
-(example values; edits only those allowlisted keys in `colab.env` and keeps a
+the caps later with `./colabctl config set IDLE_MIN=45m MAX_SESSION_MIN=2h`
+(example values; duration forms like `1h`/`90m` are accepted and stored as
+integer minutes; edits only those allowlisted keys in `colab.env` and keeps a
 mode-0600 backup), or edit `colab.env` directly. Changes apply to the next
 session/supervisor start.
 

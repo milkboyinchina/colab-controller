@@ -15,6 +15,7 @@ import os
 import re
 import shlex
 import sys
+import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -211,34 +212,91 @@ def cmd_patch(ns) -> int:
     return 0
 
 
+def _scope_variant(paths: list, variant: str) -> list:
+    selector = (variant or "").strip().strip("/")
+    if not selector:
+        return paths
+    # A path/directory prefix behaves as before (e.g. `unsloth/UD-Q2_K_XL`).
+    prefix = selector
+    scoped = [p for p in paths
+              if p == prefix or p.startswith(prefix + "/")]
+    if scoped:
+        return scoped
+    # Otherwise treat the variant as a filename/quant selector, e.g. `Q4_K_M`,
+    # `UD-Q2_K_XL` or `APEX-I-Mini-v2D-lite`, for repos with several single-file
+    # quants at the root or in one directory.
+    token = selector[:-6] if selector.lower().endswith(".gguf") else selector
+    token = token.lower()
+    return [p for p in paths if token in Path(p).name.lower()]
+
+
 def cmd_resolve(ns) -> int:
     url = f"https://huggingface.co/api/models/{ns.repo}/tree/main?recursive=true"
     entries = json.loads(request(url).decode("utf-8"))
-    prefix = (ns.variant or "").strip("/")
-
-    def under(path: str) -> bool:
-        return not prefix or path.startswith(prefix + "/")
-
-    single = [e["path"] for e in entries
-              if e.get("path", "").endswith(".gguf") and under(e["path"])
-              and "mmproj" not in e["path"].lower()]
-    multi = [p for p in single if re.search(r"-\d{5}-of-\d{5}\.gguf$", p)]
-    first = [p for p in multi if re.search(r"-00001-of-\d{5}\.gguf$", p)]
+    variant = (ns.variant or "").strip().strip("/")
+    all_gguf = [e["path"] for e in entries
+                if e.get("path", "").endswith(".gguf")
+                and "mmproj" not in e["path"].lower()]
+    scoped = _scope_variant(all_gguf, variant)
+    multi = [p for p in scoped if re.search(r"-\d{5}-of-\d{5}\.gguf$", p)]
+    first = [p for p in multi
+             if re.search(r"-00001-of-\d{5}\.gguf$", p)]
+    singles = [p for p in scoped if p not in multi]
 
     if first:
         chosen = sorted(first)[0]
-    elif len(single) == 1:
-        chosen = single[0]
-    elif single:
-        fail(f"{len(single)} candidate .gguf files in {ns.repo}"
-             f"{' under ' + prefix if prefix else ''}; pass --variant")
+    elif len(singles) == 1:
+        chosen = singles[0]
+    elif len(scoped) == 1:
+        chosen = scoped[0]
+    elif scoped:
+        fail(f"{len(scoped)} candidate .gguf files in {ns.repo}"
+             f"{' matching ' + variant if variant else ''}; pass a narrower --variant")
     else:
-        fail(f"no .gguf found in {ns.repo}{' under ' + prefix if prefix else ''}")
+        fail(f"no .gguf found in {ns.repo}"
+             f"{' matching ' + variant if variant else ''}")
 
     encoded = urllib.parse.quote(chosen)
     print(f"https://huggingface.co/{ns.repo}/resolve/main/{encoded}")
     print(chosen, file=sys.stderr)
     return 0
+
+
+def _sha256_from_sums(repo: str, wanted: str) -> "str | None":
+    for sums_name in ("SHA256SUMS.txt", "SHA256SUMS"):
+        try:
+            text = request(
+                f"https://huggingface.co/{repo}/resolve/main/{sums_name}"
+            ).decode("utf-8")
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                continue
+            fail(f"could not fetch {sums_name} from {repo}: HTTP {exc.code}")
+        except Exception:
+            continue
+        for line in text.splitlines():
+            parts = line.split()
+            if len(parts) < 2:
+                continue
+            name = Path(parts[-1].lstrip("*")).name
+            if name == wanted:
+                return parts[0].strip().lower()
+        return None
+    return None
+
+
+def _sha256_from_tree(repo: str, wanted: str) -> "str | None":
+    url = f"https://huggingface.co/api/models/{repo}/tree/main?recursive=true"
+    entries = json.loads(request(url).decode("utf-8"))
+    for entry in entries:
+        if Path(entry.get("path", "")).name != wanted:
+            continue
+        lfs = entry.get("lfs") or {}
+        if lfs.get("oid") and len(str(lfs["oid"])) == 64:
+            return str(lfs["oid"]).lower()
+        if entry.get("sha256"):
+            return str(entry["sha256"]).lower()
+    return None
 
 
 def cmd_sha(ns) -> int:
@@ -252,16 +310,15 @@ def cmd_sha(ns) -> int:
     else:
         fail("pass --url or --path")
 
-    text = request(f"https://huggingface.co/{ns.repo}/resolve/main/SHA256SUMS.txt").decode("utf-8")
-    for line in text.splitlines():
-        parts = line.split()
-        if len(parts) < 2:
-            continue
-        name = Path(parts[-1].lstrip("*")).name
-        if name == wanted:
-            print(parts[0].strip().lower())
-            return 0
-    fail(f"{wanted} is not listed in {ns.repo}/SHA256SUMS.txt")
+    checksum = _sha256_from_sums(ns.repo, wanted)
+    if checksum:
+        print(checksum)
+        return 0
+    checksum = _sha256_from_tree(ns.repo, wanted)
+    if checksum:
+        print(checksum)
+        return 0
+    fail(f"no SHA-256 for {wanted} in {ns.repo}/SHA256SUMS(.txt) or HF LFS metadata; set OVERRIDE_SHA256")
     return 1
 
 

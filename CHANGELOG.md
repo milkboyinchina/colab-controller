@@ -8,6 +8,16 @@ own additive `schema_version`.
 
 ### Added
 
+- Time inputs now accept hours and mixed duration forms (`1h`, `2h`, `1.5h`,
+  `90m`, `1h30m`, `7d`; `45m`/`2700s` for second-valued settings) in
+  interactive setup idle/wall prompts, `setup --idle-min`/`--max-session-min`,
+  `config set IDLE_MIN`/`MAX_SESSION_MIN`/`UNREACHABLE_STOP_MIN`/
+  `WATCH_POLL`/`HEALTH_TIMEOUT`, and `watch pause`; values normalize to the
+  integer minutes/seconds stored in `colab.env`.
+- Added a compatible **uncensored / abliterated models** section to `MODELS.md`
+  covering Qwen4 (GSQ-RCO/Unsloth shard overlays), Inkling 2 Mini, LFM2.5,
+  Qwen3.6, Ornith 1.5 and Gemma 4, with sizes, fit/free-shaped notes, licence/
+  KV/MTP caveats, overlay examples and explicitly unsupported layouts.
 - Added `MODELS.md`: the complete setup model list (Free-shaped options,
   paid GPU/defaults, every family/tier in `KNOWN_MODELS`, download sizes,
   contexts, measured/upstream-estimated/unmeasured status, licence notes and
@@ -48,6 +58,12 @@ own additive `schema_version`.
 
 ### Changed
 
+- The custom/abliterated trunk overlay resolver now accepts a path prefix or a
+  filename/quant selector in `OVERRIDE_VARIANT` (for repos with several
+  single-file quants), and `patch_config.py sha` resolves checksums from
+  `SHA256SUMS.txt`, `SHA256SUMS`, or the Hugging Face LFS SHA-256 metadata
+  before refusing an unverifiable override. `doctor` reports the resolved-or-
+  refused checksum behavior accurately.
 - PolyStrata checkouts now default to `POLY_REF=latest-release`, which resolves
   the latest stable GitHub release tag before cloning. PolyStrata's ready-made
   `strata-poly` engine assets are keyed by the engine source hash; an unpinned

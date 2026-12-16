@@ -186,6 +186,12 @@ initiates OAuth; it reports `AUTH_UNKNOWN` until authentication is verified in
 a separate foreground step (separate-terminal `colab usage` + **Retry**, then
 explicit `colabctl auth --verify` fallback if needed).
 
+Time caps accept hours and other duration forms as well as bare minutes:
+`1h`, `2h`, `1.5h`, `90m`, `1h30m`, `7d` (and seconds/m/hour forms for
+`WATCH_POLL`/`HEALTH_TIMEOUT`); values normalize to integer minutes/seconds in
+`colab.env`. The same duration forms work in interactive setup prompts,
+`setup --idle-min`/`--max-session-min`, `config set`, and `watch pause`.
+
 `colabctl setup` performs read-only/offline prerequisite detection for `uv`,
 Python 3.12+, the Colab CLI, PATH, SSH and keyring (auth/keyring are reported
 as “not checked in dry-run”). It prints exact safe commands for anything
@@ -507,7 +513,10 @@ UI `tui.py` / `colabctl app`.
   the engine allowlist, `POLY_REF` either `latest-release` or a safe git
   tag/branch (validated in preflight/doctor/setup/config set), and safe
   absolute `COLAB_PROJECT`/`POLY_DATA` paths
-  (not `/` or `/content`, no `..`). Bootstrap resolves `latest-release` to the
+  (not `/` or `/content`, no `..`). Time-valued keys also accept duration
+  strings (`1h`, `2h`, `1.5h`, `90m`, `1h30m`, `7d`; seconds forms for
+  `WATCH_POLL`/`HEALTH_TIMEOUT`) and store normalized integers; `watch pause`
+  accepts the same duration forms. Bootstrap resolves `latest-release` to the
   latest stable PolyStrata release tag and clones that tag so the matching
   ready-made engine is used; it logs the resolved ref, source commit and
   `engine-poly/BUILD.json` metadata (`source=release` when prebuilt). If
@@ -523,6 +532,14 @@ UI `tui.py` / `colabctl app`.
   model choices add a review warning. Selected GPU/model/cost details are
   additive in setup review JSON (`selection.family/model/context/model_status`,
   `review.gpu_cost`).
+- **Uncensored / abliterated fine-tunes:** not setup menu entries and not
+  measured here; compatible same-architecture fine-tunes use the existing
+  `OVERRIDE_HF_REPO` / `OVERRIDE_VARIANT` / `OVERRIDE_SHA256` trunk overlay.
+  `OVERRIDE_VARIANT` accepts a path prefix or filename/quant selector; checksum
+  resolution tries `SHA256SUMS.txt`, `SHA256SUMS`, then the Hugging Face LFS
+  SHA-256 metadata and refuses unverifiable overrides unless
+  `OVERRIDE_ALLOW_UNVERIFIED=true`. Compatible repositories and caveats are in
+  `MODELS.md`.
 - **Ledger settlement reconciliation:** paid ledger rows are
   written as `settlement: pending` with `balance_start`/`balance_end_seen` and
   provisional `cu_used` (marked `*` in `ledger.md`); `cost`, `down`, and

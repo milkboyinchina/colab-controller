@@ -702,6 +702,10 @@ def cfg_str(cfg: dict, key: str) -> str:
     return str(val)
 
 
+_DURATION_MIN_KEYS = {"IDLE_MIN", "MAX_SESSION_MIN", "UNREACHABLE_STOP_MIN"}
+_DURATION_SEC_KEYS = {"WATCH_POLL", "HEALTH_TIMEOUT"}
+
+
 def cfg_int(cfg: dict, key: str) -> int:
     raw = str(cfg.get(key) or _DEFAULTS.get(key) or "").strip()
     if not raw:
@@ -709,7 +713,19 @@ def cfg_int(cfg: dict, key: str) -> int:
     try:
         return int(raw)
     except ValueError:
-        fail("CONFIG_INVALID", f"{key}={raw!r} is not an integer")
+        pass
+    if key in _DURATION_MIN_KEYS or key in _DURATION_SEC_KEYS:
+        sw = load_setup_wizard()
+        try:
+            if key in _DURATION_MIN_KEYS:
+                return sw.parse_duration_minutes(raw)
+            return sw.parse_duration_seconds(raw)
+        except ValueError:
+            pass
+    if key in _DURATION_MIN_KEYS or key in _DURATION_SEC_KEYS:
+        fail("CONFIG_INVALID",
+             f"{key}={raw!r} is not an integer or duration like 1h/90m")
+    fail("CONFIG_INVALID", f"{key}={raw!r} is not an integer")
 
 
 ALLOWED_KV = {"int8", "q4_0", "k8v4", "fp16", "q8_0", "int8k", "fp8",
@@ -3139,7 +3155,13 @@ def idle_stop_due(idle_min: int, idle_minutes: float, engine_state) -> bool:
 
 def cmd_watch(args) -> int:
     if args.action == "pause":
-        minutes = args.minutes or 180
+        sw = load_setup_wizard()
+        try:
+            minutes = sw.parse_duration_minutes(args.minutes)
+        except ValueError:
+            die("watch pause duration must be minutes or a duration like 3h or 90m", 2)
+        if minutes < 1:
+            die("watch pause duration must be at least 1 minute", 2)
         until = int(time.time() + minutes * 60)
         write_state("pause_until", until)
         info(f"supervisor paused for {minutes}m "
@@ -6023,8 +6045,15 @@ def cmd_doctor(args) -> int:
     else:
         check(True, "free-tier fallback", "not configured (TIER=pro only)")
 
-    if cfg_str(cfg, "OVERRIDE_HF_REPO") and not cfg_str(cfg, "OVERRIDE_SHA256"):
-        check(False, "OVERRIDE_SHA256", "an override without a checksum will be refused")
+    if cfg_str(cfg, "OVERRIDE_HF_REPO"):
+        if cfg_str(cfg, "OVERRIDE_SHA256"):
+            check(True, "OVERRIDE_SHA256", "pinned")
+        elif cfg_bool(cfg, "OVERRIDE_ALLOW_UNVERIFIED"):
+            check(True, "OVERRIDE_SHA256",
+                  "unverified override explicitly allowed (risk accepted)")
+        else:
+            check(True, "OVERRIDE_SHA256",
+                  "not set; bootstrap resolves SHA256SUMS(.txt) or HF LFS hash, else refuses")
 
     if ENV_FILE.exists():
         _, errors = parse_env_text(ENV_FILE.read_text(encoding="utf-8", errors="replace"), strict=True)
@@ -6678,8 +6707,10 @@ def build_parser() -> argparse.ArgumentParser:
                        help="noninteractive budget choice")
     setup.add_argument("--soft", type=int, help="custom soft CU threshold")
     setup.add_argument("--hard", type=int, help="custom hard CU threshold")
-    setup.add_argument("--idle-min", type=int, help="idle cap in minutes")
-    setup.add_argument("--max-session-min", type=int, help="wall cap in minutes")
+    setup.add_argument("--idle-min",
+                       help="idle cap: minutes (30) or duration (1h, 90m, 1h30m)")
+    setup.add_argument("--max-session-min",
+                       help="wall cap: minutes (180) or duration (2h, 120m, 1h30m)")
     setup.add_argument("--autostart", dest="autostart", action="store_true", default=None,
                        help="start after setup (disabled in --dry-run)")
     setup.add_argument("--no-autostart", dest="autostart", action="store_false",
@@ -6769,8 +6800,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     watch = sub.add_parser("watch", help="supervisor: telemetry + idle stop")
     watch.add_argument("action", nargs="?", choices=["start", "stop", "pause"], default="start")
-    watch.add_argument("minutes", nargs="?", type=int, default=180,
-                       help="pause duration (default 180); idle and budget stops stay armed")
+    watch.add_argument("minutes", nargs="?", default="180", metavar="DURATION",
+                       help="pause duration in minutes or hours, e.g. 180, 90m, 3h (default 180); idle and budget stops stay armed")
     watch.set_defaults(func=cmd_watch)
 
     return parser
