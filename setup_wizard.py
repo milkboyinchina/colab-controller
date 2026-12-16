@@ -97,10 +97,10 @@ GPU_BUDGET_HOURS = {
     40: {"T4": 18.4, "L4": 14.7},
 }
 SPEND_ESTIMATE_MINUTES = 10
-# The 2-vCPU Free shape builds the CUDA kernels far more slowly than paid
-# shapes; observed still compiling at 420s (68/155) and the full first build
-# taking ~30 minutes before engine startup. Give the Free profile a bounded
-# 45-minute health window while still allowing explicit cancellation.
+# With POLY_REF=latest-release the ready-made strata-poly engine is used, so a
+# fresh Free-shaped start observed ~4 min (weights download + setup on 2 vCPU).
+# Keep a generous 45-minute health window for slower 2-vCPU setup, downloads
+# and network variance while still allowing explicit cancellation.
 FREE_HEALTH_TIMEOUT = 2700
 
 PLAN_INFO = {
@@ -1352,12 +1352,12 @@ def short_wall_cap_warning(selection: dict) -> "str | None":
     except (TypeError, ValueError):
         return None
     if selection.get("free"):
-        limit = 30
-        typical = "~30 min Free-shaped (2 vCPU)"
+        limit = 6
+        typical = "~4-6 min Free-shaped (2 vCPU)"
     else:
-        limit = 13
+        limit = 8
         gpu = str(selection.get("gpu") or "T4").strip().upper()
-        typical = f"~5-13 min paid {gpu}"
+        typical = f"~5-8 min paid {gpu}"
     if wall <= limit:
         return (f"Wall cap ({wall} min) is not longer than the typical cold "
                 f"start ({typical}); cold start counts toward MAX_SESSION_MIN, "
@@ -1740,7 +1740,8 @@ def build_review(paths, cfg, selection: dict, updates: dict,
         warnings.append("Free-shaped profile: CU metering depends on your Colab "
                         "account (verify with `colab usage`); existing CU budget "
                         "values are unchanged. HEALTH_TIMEOUT is set to "
-                        f"{FREE_HEALTH_TIMEOUT}s for the slower 2-vCPU kernel build.")
+                        f"{FREE_HEALTH_TIMEOUT}s as a generous bound for slower "
+                        "2-vCPU setup and model downloads.")
     if selection["idle_min"] == 0:
         if selection["free"]:
             warnings.append(

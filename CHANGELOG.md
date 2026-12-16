@@ -15,6 +15,12 @@ own additive `schema_version`.
   a slow local compile. Explicit release tags or branches are also supported
   and validated, and bootstrap logs the resolved ref, source commit and engine
   build metadata (`source=release` when the prebuilt engine was used).
+  Updated cold-start estimates accordingly: paid T4 ~5–8 minutes (observed
+  ~6m45s with the ready-made engine), Free-shaped ~4–6 minutes (observed
+  4m13s on a macOS-hosted 2-vCPU Free T4); setup/doctor/wall-cap warnings,
+  CLI/TUI messages, README, REQUIREMENTS, TIERS and `colab.env.example` now
+  use these estimates, with `HEALTH_TIMEOUT=2700` kept as a generous bound
+  for slow downloads.
 - `colabctl setup` now explains **idle cap** (stop after this many minutes with
   no requests) and **wall cap** (maximum session duration, even while requests
   keep arriving) at the interactive prompts and in the review screen, and shows

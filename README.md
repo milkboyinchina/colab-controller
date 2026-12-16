@@ -110,11 +110,11 @@ The recommended path for a medium-low technical user is the terminal UI,
    starts require an explicit confirmation (default **No**); only after that
    confirmation does the TUI pass `--yes` to the lifecycle thin client
    (Free-shaped starts omit it). Progress is shown in plain language, including
-   the typical cold-start estimate and engine timeout; a fresh Pro T4 cold
-   start was measured at roughly 5–13 minutes depending on the CUDA kernel
-   build/download. The 2-vCPU Free-shaped profile took roughly 30
-   minutes on its first CUDA kernel build (the setup wizard/example default is
-   `HEALTH_TIMEOUT=2700` / 45 minutes).
+   the typical cold-start estimate and engine timeout; with the ready-made
+   PolyStrata engine a fresh paid T4 cold start is typically ~5–8 minutes
+   (observed ~6m45s), and a 2-vCPU Free-shaped start was measured at ~4m13s on
+   a macOS-hosted Free T4. The setup wizard/example default is a generous
+   `HEALTH_TIMEOUT=2700` / 45 minutes for slow downloads.
 
 6. **Chat.** Select **Chat**, send a message, and read the streamed response,
    first-token time and decode speed. The TUI connects only to the literal
@@ -141,13 +141,19 @@ The recommended path for a medium-low technical user is the terminal UI,
 
 ## Three limits to know before you start
 
-- **Cold start varies from about five to thirteen minutes** on a Pro T4
-  depending on the CUDA kernel build/download; the 2-vCPU Free-shaped profile
-  can take roughly 30 minutes on its first build (hence the 45-minute
-  `HEALTH_TIMEOUT=2700` default). The VM is ephemeral, so every `up`
-  re-downloads the weights — at the ~229 MB/s measured here that is about two
-  minutes for 27.7 GB, plus engine install, build and load. Caching on Drive is
-  slower than re-downloading: Drive reads run far below CDN throughput.
+- **Cold start is typically about 4–8 minutes with the ready-made engine:**
+  ~5–8 minutes on a paid T4 and ~4–6 minutes Free-shaped (observed ~4m13s on a
+  2-vCPU Free T4). `colabctl` defaults to `POLY_REF=latest-release`, which
+  resolves the latest stable PolyStrata release tag so `setup.sh` downloads the
+  matching prebuilt `strata-poly` engine instead of compiling locally (earlier
+  ~13–30 minute starts were local-compile fallbacks when unpinned `main` was
+  ahead of the release source hash). Pinning an explicit tag keeps this
+  reproducible; choosing `main` may compile locally. `HEALTH_TIMEOUT=2700`
+  (45 minutes) remains a generous bound for slow networks/model downloads. The
+  VM is ephemeral, so every `up` re-downloads the weights — at the ~229 MB/s
+  measured here that is about two minutes for 27.7 GB, plus engine download,
+  setup and load. Caching on Drive is slower than re-downloading: Drive reads
+  run far below CDN throughput.
 - **Decode is tens of tokens/second, not hundreds.** A Colab T4 is power-capped
   at 70 W and runs near base clock, not boost. Budget accordingly.
 - **First-token latency is prompt-bound**, not model-bound. A coding agent that
@@ -354,7 +360,7 @@ $EDITOR colab.env            # optional: GPU (T4/L4), budget, a different tier
 
 ./colabctl doctor            # preflight, zero cost
 ./colabctl selftest          # offline tests, zero cost
-./colabctl up                # ~5–13 min paid / ~30 min Free-shaped; prints the endpoint
+./colabctl up                # ~5–8 min paid / ~4–6 min Free-shaped; prints the endpoint
 ./colabctl start --verbose   # same, streams every step with elapsed timestamps
 ./colabctl status
 ```
@@ -363,8 +369,8 @@ $EDITOR colab.env            # optional: GPU (T4/L4), budget, a different tier
 Runtime, Profile, Bootstrapping, Waiting for engine, Tunnel, Supervisor), the
 cold-start estimate for your plan, and elapsed/max wait time; on an interactive
 terminal the current step line has an ASCII spinner. `Waiting for engine`
-updates about once a minute during the long model download / first CUDA kernel
-build. `--verbose` prints every step with `+m:ss` timestamps and no spinner for
+updates about once a minute during the long model download and setup.
+`--verbose` prints every step with `+m:ss` timestamps and no spinner for
 logs/pipes; `--json-events` remains the machine-readable JSONL contract.
 
 **Stopping mid-start is graceful:** while `STARTING`, open another terminal and
@@ -471,11 +477,12 @@ OpenAI-compatible client at the rendered URL. When you are done:
 missing key is never an error. The example is also the schema: `doctor` reports
 unknown keys and syntax errors, so a typo surfaces instead of silently defaulting.
 
-Five settings are traps; the example comments each one:
+Six settings are traps; the example comments each one:
 
 | Key | Trap |
 |---|---|
 | `POLY_PORT` | **Never 8080.** Colab's own `node` process owns it and answers `/health` with 404, which looks like a dead engine. `colabctl` refuses 8080. Default `auto` probes 8081–8099 inside the VM. |
+| `POLY_REF` | Default `latest-release` pins the latest stable PolyStrata release so setup downloads its matching ready-made `strata-poly` engine; `main` can be ahead of the release asset and fall back to a slow local compile. |
 | `POLY_KV` | The engine default is `int8`, not `q8_0`. Omitting it silently changes the cache format. |
 | `POLY_MODEL` | Must be valid **for** `POLY_FAMILY`. The installer accepts a union of tokens, so a mismatch only fails after the download starts. |
 | `OVERRIDE_SHA256` | An override with no resolvable checksum is **refused**, not silently accepted. |
@@ -486,8 +493,10 @@ Five settings are traps; the example comments each one:
 1–10080 and at least `IDLE_MIN` when idle stop is enabled; `WATCH_POLL` 5–600
 seconds; `UNREACHABLE_STOP_MIN` 1–1440 minutes; `HEALTH_TIMEOUT` 120–7200
 seconds; `PRO_MIN_RAM_GB` 4–1024; `TUNNEL_PORT` 1024–65535 (fixed, not
-`auto`); `POLY_KV` one of the engine cache types; `COLAB_PROJECT`/`POLY_DATA`
-safe absolute paths (not `/` or `/content`, no `..` segments). Interactive
+`auto`); `POLY_KV` one of the engine cache types; `POLY_REF` either
+`latest-release` or a safe git tag/branch such as `v0.2.20-poly.15` or `main`;
+`COLAB_PROJECT`/`POLY_DATA` safe absolute paths (not `/` or `/content`, no `..`
+segments). Interactive
 setup re-asks immediately for invalid custom budget or cap values, and reviews
 warn about paid cost for long caps (`>24 h`), a disabled idle stop, or a wall
 cap that is not longer than the typical cold start for the selected plan.
@@ -520,8 +529,9 @@ The shipped fallback is **Inkling 2 Mini `UD-Q2_K_XL`** (9.7 GB, no PLE table).
 > request), not a guarantee that the account is unmetered. A Pro/Pro+ account
 > can still consume CU on a standard T4; check `colab usage` and the ledger.
 > Use a genuinely non-metered Free account for zero-CU runs. The Free plan in
-> `setup` sets `HEALTH_TIMEOUT=2700` because the 2-vCPU kernel build can take
-> roughly 30 minutes, far longer than the paid 8-vCPU shape.
+> `setup` sets `HEALTH_TIMEOUT=2700` as a generous bound for slower 2-vCPU
+> setup and model downloads; the ready-made-engine cold start was ~4m13s on a
+> Free T4.
 
 Which model, quant and GPU to pick, with speed and cost for each, is in
 **[TIERS.md](TIERS.md)**.
@@ -787,7 +797,7 @@ finishes (just before bootstrap), so cold start **counts toward**
 `MAX_SESSION_MIN`. If the wall cap is reached while the engine is still cold,
 Start fails with `WALL_CAP`, forces verified teardown, and does not wait for
 the rest of `HEALTH_TIMEOUT`. Keep `MAX_SESSION_MIN` longer than a typical cold
-start (~5–13 min paid, ~30 min Free-shaped); setup warns otherwise. The idle
+start (~5–8 min paid, ~4–6 min Free-shaped); setup warns otherwise. The idle
 timer starts only when the supervisor activates after `/health` is ready, so
 cold start **does not consume** `IDLE_MIN` and cannot trigger an idle stop
 before the endpoint is available. `HEALTH_TIMEOUT` remains the separate bound

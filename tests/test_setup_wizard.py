@@ -697,23 +697,23 @@ class SetupCliTests(unittest.TestCase):
     def test_short_wall_cap_warns_about_cold_start_interaction(self):
         code, out, err = self.run_cli(
             ["setup", "--yes", "--offline", "--plan", "paid-t4",
-             "--budget", "light", "--idle-min", "5", "--max-session-min", "10",
+             "--budget", "light", "--idle-min", "5", "--max-session-min", "8",
              "--no-autostart", "--json"],
             detection=prepared_detection())
         self.assertEqual(code, 0, err)
         payload = json.loads(out)
         warnings = "\n".join(payload["review"]["warnings"])
-        self.assertIn("Wall cap (10 min) is not longer than the typical cold start",
+        self.assertIn("Wall cap (8 min) is not longer than the typical cold start",
                       warnings)
         self.assertIn("cold start counts toward MAX_SESSION_MIN", warnings)
 
-        answers = ["1", "5", "10", "n", "n"]
+        answers = ["1", "5", "6", "n", "n"]
         code, out, err = self.run_cli(
             ["setup"], answers=answers, detection=prepared_detection())
         self.assertEqual(code, 0, err)
-        self.assertIn("Warning: Wall cap (10 min) is not longer than the typical cold start",
+        self.assertIn("Warning: Wall cap (6 min) is not longer than the typical cold start",
                       out)
-        self.assertIn("~30 min Free-shaped", out)
+        self.assertIn("~4-6 min Free-shaped", out)
 
     def test_interactive_wall_zero_reprompts_until_valid(self):
         answers = ["2", "1", "", "0", "120", "n", "n"]

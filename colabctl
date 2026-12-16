@@ -265,7 +265,7 @@ ERROR_CATALOG = {
     "WALL_CAP": {
         "what_happened": "MAX_SESSION_MIN elapsed before startup finished.",
         "what_it_means": "The wall cap is an absolute session duration and includes cold start, so colabctl stopped instead of waiting past it.",
-        "what_to_do": "Raise MAX_SESSION_MIN so it is longer than a typical cold start (~5-13 min paid, ~30 min Free-shaped), then retry.",
+        "what_to_do": "Raise MAX_SESSION_MIN so it is longer than a typical cold start (~5-8 min paid, ~4-6 min Free-shaped), then retry.",
     },
     "SUPERVISOR_ACTIVATION": {
         "what_happened": "The supervision process did not confirm activation.",
@@ -2869,8 +2869,8 @@ class Session:
 
     def _cold_start_hint(self) -> str:
         if cfg_str(self.cfg, "TIER").strip().lower() == "free":
-            return "typical Free-shaped cold start ~30 min"
-        return "typical paid cold start ~5-13 min"
+            return "typical Free-shaped cold start ~4-6 min"
+        return "typical paid cold start ~5-8 min"
 
     def wait_health(self, timeout: int) -> bool:
         self.checkpoint()
@@ -2964,11 +2964,11 @@ def cmd_up(args) -> int:
     if not json_events:
         plan_key, gpu = effective_plan(cfg)
         if plan_key == "free":
-            estimate = ("Free-shaped cold start typically ~30 min "
-                        "(first CUDA kernel build on 2 vCPU)")
+            estimate = ("Free-shaped cold start typically ~4-6 min "
+                        "(ready-made engine; model download + setup on 2 vCPU)")
         else:
-            estimate = (f"fresh paid {gpu or 'GPU'} cold start typically ~5-13 min "
-                        "(CUDA kernel build + model download)")
+            estimate = (f"fresh paid {gpu or 'GPU'} cold start typically ~5-8 min "
+                        "(ready-made engine + model download)")
         print(f"[colabctl] {estimate}; engine wait timeout "
               f"{_format_duration_short(health_timeout)} (HEALTH_TIMEOUT). "
               "Current step and elapsed/max time update below; Ctrl-C cancels "

@@ -246,8 +246,9 @@ actually reports. `TIER=free` is a **Free-shaped profile** (12 GB T4 / inkling,
 no High-RAM request), not proof that the signed-in account is unmetered: on a
 Pro/Pro+ account the standard T4 can still consume CU. Verify actual usage with
 `colab usage` and the ledger; use a genuinely non-metered Free account for
-zero-CU runs. The Free setup profile sets `HEALTH_TIMEOUT=2700` for the slower
-2-vCPU kernel build (observed ~30 minutes; manual example default `2700`).
+zero-CU runs. The Free setup profile sets `HEALTH_TIMEOUT=2700` as a generous
+bound for slower 2-vCPU setup and model downloads (manual example default
+`2700`); the ready-made-engine cold start was measured at ~4m13s on a Free T4.
 
 > The Pro figures are from one Pro account (50 GiB RAM, 236 GB disk, 8 vCPU);
 > the free figures were measured on a free-tier T4 (12 GB RAM, 113 GB disk,
@@ -310,12 +311,17 @@ either side.
 These are properties of the target, not of the harness. They are listed so they
 are not mistaken for bugs:
 
-- **Cold start varies:** fresh Pro T4 measured ~5–13 minutes depending on the
-  155-target CUDA kernel build and download; the 2-vCPU Free-shaped profile
-  took about 30 minutes (still compiling at 7 minutes, bootstrap complete at
-  ~30 minutes). `HEALTH_TIMEOUT=2700` (45 minutes) is the default/setup Free
-  value. The VM is ephemeral; weights re-download each session. Caching on
-  Drive is slower than re-downloading.
+- **Cold start (ready-made engine):** bootstrap defaults to
+  `POLY_REF=latest-release`, which resolves the latest stable PolyStrata
+  release tag so `setup.sh` downloads the matching prebuilt `strata-poly`
+  engine instead of compiling locally. Measured: paid T4 ~6m45s (typical
+  ~5–8 minutes); 2-vCPU Free-shaped macOS-hosted run **4m13s** on 2026-12-16
+  (typical ~4–6 minutes). Earlier ~13–30 minute starts were local-compile
+  fallbacks when unpinned `main` was ahead of the release source hash; explicit
+  `POLY_REF` tags/branches other than `latest-release` (for example `main`)
+  can still compile. `HEALTH_TIMEOUT=2700` (45 minutes) remains a generous
+  default/setup Free bound for slow downloads. The VM is ephemeral; weights
+  re-download each session. Caching on Drive is slower than re-downloading.
 - **The T4 is power-capped at 70 W** and runs near base clock. Measured
   ~1 005 MHz against a 1 590 MHz boost, with no thermal throttling.
 - **Only one `colab ssh` channel per runtime.** The tunnel occupies it, so
@@ -475,8 +481,15 @@ UI `tui.py` / `colabctl app`.
   `MAX_SESSION_MIN` 1–10080 and `>= IDLE_MIN` when idle is enabled,
   `WATCH_POLL` 5–600 s, `UNREACHABLE_STOP_MIN` 1–1440 min, `HEALTH_TIMEOUT`
   120–7200 s, `PRO_MIN_RAM_GB` 4–1024, `TUNNEL_PORT` 1024–65535, `POLY_KV` in
-  the engine allowlist, and safe absolute `COLAB_PROJECT`/`POLY_DATA` paths
-  (not `/` or `/content`, no `..`). `TUNNEL_PORT` must be a fixed local port
+  the engine allowlist, `POLY_REF` either `latest-release` or a safe git
+  tag/branch (validated in preflight/doctor/setup/config set), and safe
+  absolute `COLAB_PROJECT`/`POLY_DATA` paths
+  (not `/` or `/content`, no `..`). Bootstrap resolves `latest-release` to the
+  latest stable PolyStrata release tag and clones that tag so the matching
+  ready-made engine is used; it logs the resolved ref, source commit and
+  `engine-poly/BUILD.json` metadata (`source=release` when prebuilt). If
+  resolving the latest release fails it warns and falls back to the default
+  branch. `TUNNEL_PORT` must be a fixed local port
   (no `auto`); setup/doctor probe local availability and report the next free
   suggestion without changing config. `POLY_PORT=auto` probes 8081–8099 inside
   the VM at Start; a fixed `POLY_PORT` is probed inside the VM before
@@ -537,8 +550,8 @@ UI `tui.py` / `colabctl app`.
   `MAX_SESSION_MIN`; the wall cap is enforced at bootstrap/health/tunnel
   checkpoints (including `wait_health`), failing `WALL_CAP` with forced
   verified teardown rather than waiting past the cap. Setup/review warn when
-  `MAX_SESSION_MIN` is not longer than the typical cold start (paid <= 13 min,
-  Free-shaped <= 30 min). The idle timer starts at supervisor activation
+  `MAX_SESSION_MIN` is not longer than the typical cold start (paid <= 8 min,
+  Free-shaped <= 6 min). The idle timer starts at supervisor activation
   (`last_change` in `cmd_watch`), so cold start does not consume `IDLE_MIN`
   and cannot trigger an idle stop before `/health` is ready. `HEALTH_TIMEOUT`
   remains the separate startup wait bound.

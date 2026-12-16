@@ -1969,9 +1969,9 @@ class TuiApp:
             health_timeout = 2700
         wait_timeout = max(45 * 60.0, float(max(1, health_timeout)) + 15 * 60.0)
         timeout_min = max(1, int(round(health_timeout / 60.0)))
-        estimate = ("Free-shaped cold start typically ~30 min (first CUDA kernel build)"
+        estimate = ("Free-shaped cold start typically ~4-6 min (ready-made engine)"
                     if is_free else
-                    "paid cold start typically ~5-13 min (CUDA kernel build + model download)")
+                    "paid cold start typically ~5-8 min (ready-made engine + model download)")
         self._set_notice(
             f"Start requested; {estimate}; engine timeout {timeout_min} min. "
             "Provisioning progress will appear below.", "info")

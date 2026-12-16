@@ -329,7 +329,7 @@ Per-session cost on a T4 at the measured effective rate (2.14 CU/hr):
 
 | Session | CU | Notes |
 |---|---:|---|
-| 5–13 min cold start | 0.18–0.46 | weights download + kernel build/startup |
+| 4–8 min cold start | 0.14–0.29 | weights download + ready-made engine setup/startup |
 | 30 min idle timeout | 1.07 | what `IDLE_MIN` exists to prevent |
 | 1 h working | 2.14 | |
 | 8 h overnight | 17.1 | ~2.8 % of a 600 CU balance |
