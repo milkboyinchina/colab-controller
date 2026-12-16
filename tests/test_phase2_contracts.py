@@ -291,6 +291,40 @@ class StatusContractTests(BaseCase):
         with mock.patch.object(self.mod, "pid_alive", return_value=False):
             self.assertFalse(self.mod.supervisor_is_active())
 
+    def test_idle_zero_disables_idle_deadline_but_wall_cap_remains(self):
+        cfg = self.cfg(IDLE_MIN="0", MAX_SESSION_MIN="120")
+        state = self.root / "state"
+        state.mkdir()
+        self.mod.write_supervisor_state(cfg, 1000, 1100, requests=3,
+                                        pid=os.getpid())
+        saved = json.loads((state / "supervisor.json").read_text(encoding="utf-8"))
+        self.assertIsNone(saved["idle_deadline"])
+        self.assertEqual(saved["idle_min"], 0)
+        self.assertEqual(saved["wall_deadline"], 1000 + 120 * 60)
+        (state / "watch.pid").write_text(str(os.getpid()), encoding="utf-8")
+        (state / "started_at").write_text("1000", encoding="utf-8")
+        with mock.patch.object(self.mod, "pid_alive", return_value=True):
+            self.assertTrue(self.mod.supervisor_is_active())
+            deadlines = self.mod.deadline_snapshot(cfg)
+        self.assertTrue(deadlines["idle_cap_disabled"])
+        self.assertIsNone(deadlines["idle_deadline"])
+        self.assertNotIn("idle_deadline", deadlines["unknown_fields"])
+        self.assertEqual(deadlines["estimate_source"], "supervisor")
+        self.assertTrue(deadlines["time_left"]["known"])
+        self.assertEqual(deadlines["time_left"]["source"], "wall_deadline")
+        plain = self.mod.format_status_plain({
+            "state": "READY", "reason": "SUPERVISED", "session": {},
+            "tunnel": {}, "engine": None, "supervisor": {"active": True},
+            "plan": {"free": False}, "idle_cap_disabled": True,
+            "idle_deadline": None, "wall_deadline": saved["wall_deadline"],
+            "errors": [],
+        })
+        self.assertIn("Idle deadline: disabled (no idle cap)", plain)
+        self.assertFalse(self.mod.idle_stop_due(0, 99999, "idle"))
+        self.assertTrue(self.mod.idle_stop_due(30, 31, "idle"))
+        self.assertFalse(self.mod.idle_stop_due(30, 31, "busy"))
+        self.assertFalse(self.mod.idle_stop_due(30, 29, "idle"))
+
     def test_diagnose_redacts_and_excludes_sensitive_inputs(self):
         secret_hf = _s("hf_", "a" * 24)
         bearer = _s("Bearer ", "b" * 24)

@@ -450,10 +450,13 @@ UI `tui.py` / `colabctl app`.
   `operation_id`, `reason`, `updated_at` (0600 atomic). The supervisor writes
   `state/supervisor.json` (0600 atomic) with `pid`, `started_at`,
   `last_activity_at`, `idle_deadline`, `wall_deadline`, `heartbeat_at` and
-  `estimate_source="supervisor"`. Status readers treat missing/stale state
-  (dead pid, stale heartbeat, missing fields) as unknown/null and never infer
-  an exact idle deadline from `IDLE_MIN` alone. Supervisor activation requires
-  live pid **and** that initial state write containing `started_at` and
+  `estimate_source="supervisor"`. `IDLE_MIN=0` disables the idle stop and
+  persists `idle_deadline=null` (reported as disabled, not unknown);
+  `MAX_SESSION_MIN` is required to be `>= 1` so the wall cap cannot be
+  disabled. Status readers treat missing/stale state (dead pid, stale
+  heartbeat, missing fields) as unknown/null and never infer an exact idle
+  deadline from `IDLE_MIN` alone. Supervisor activation requires live pid
+  **and** that initial state write containing `started_at` and
   `wall_deadline`.
 - **Status interfaces (P2.2/P2.7):** default `colabctl status` output remains
   byte-for-byte unchanged. `status --plain` prints the durable state,
@@ -461,9 +464,10 @@ UI `tui.py` / `colabctl app`.
   else 1). `status --json` emits `schema_version=1`, `state`, `reason`,
   `operation_id`, session/tunnel/engine/supervisor/profile, plan/metering
   (Free-shaped profiles report account-dependent metering; verify with
-  `colab usage`), balance/assignments, `started_at`, `last_activity_at`, `idle_deadline`,
-  `wall_deadline`, `estimate_source`, `time_left`, `unknown_fields`, `errors`
-  and `poll`; it exits 0 whenever a valid document is emitted, including
+  `colab usage`), balance/assignments, `started_at`, `last_activity_at`,
+  `idle_deadline` (`null` when idle stop is disabled), `wall_deadline`,
+  `idle_cap_disabled`, `estimate_source`, `time_left`, `unknown_fields`,
+  `errors` and `poll`; it exits 0 whenever a valid document is emitted, including
   `STOPPED`. Live status polls coalesce through `state/status_poll.lock` and
   `state/status_cache.json` (mode 0600) so slow Colab calls cannot overlap.
 - **Ledger settlement reconciliation:** paid ledger rows are

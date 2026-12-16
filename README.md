@@ -530,8 +530,9 @@ and records `TEARDOWN_UNVERIFIED` with preserved state if verification fails.
   session/tunnel/engine/supervisor/profile, plan/metering (Free-shaped
   profiles report account-dependent metering; verify with `colab usage`),
   balance/assignments, `started_at`, `last_activity_at`,
-  `idle_deadline`, `wall_deadline`, `estimate_source`, `time_left`,
-  `unknown_fields`, `errors` and `poll`; it exits **0 whenever it emits a
+  `idle_deadline` (`null` when idle stop is disabled), `wall_deadline`,
+  `idle_cap_disabled`, `estimate_source`, `time_left`, `unknown_fields`,
+  `errors` and `poll`; it exits **0 whenever it emits a
   valid document, including `STOPPED`** (nonzero only for command failure).
   Overlapping live polls are coalesced through a file lock and cached snapshot
   so slow Colab calls cannot stack up. `--plain` and `--json` are mutually
@@ -729,14 +730,19 @@ supervisor stops a running session the moment it is crossed. `doctor` and `cost`
 both print the standing, so an unattended session cannot quietly overspend.
 
 **Sessions also have idle and wall caps.** `IDLE_MIN` (default 30) stops the
-session after that many minutes with no requests; `MAX_SESSION_MIN` (default
-180) is the absolute maximum session duration, even if requests keep arriving.
-The supervisor stops on whichever limit is reached first, so a stranded client
-or a stalled sweep cannot bill indefinitely. Per-test timeouts belong in the
-sweeps themselves. Change the caps later with
-`./colabctl config set IDLE_MIN=45 MAX_SESSION_MIN=120` (example values; edits
-only those allowlisted keys in `colab.env` and keeps a mode-0600 backup), or
-edit `colab.env` directly. Changes apply to the next session/supervisor start.
+session after that many minutes with no requests; `IDLE_MIN=0` disables the
+idle stop for always-available use. `MAX_SESSION_MIN` (default 180, required
+≥ 1) is the absolute maximum session duration, even if requests keep arriving;
+`0` is not allowed, so a session cannot run unbounded. The supervisor stops on
+whichever enabled limit is reached first. With `IDLE_MIN=0`, a **paid** session
+can keep consuming compute units while idle until the wall cap or hard budget
+threshold stops it (and a Free-shaped profile on a metered Pro/Pro+ account has
+no local CU budget gate, so the wall cap is the backstop); the setup wizard
+prints this warning. Per-test timeouts belong in the sweeps themselves. Change
+the caps later with `./colabctl config set IDLE_MIN=0 MAX_SESSION_MIN=120`
+(example values; edits only those allowlisted keys in `colab.env` and keeps a
+mode-0600 backup), or edit `colab.env` directly. Changes apply to the next
+session/supervisor start.
 
 ## Troubleshooting
 

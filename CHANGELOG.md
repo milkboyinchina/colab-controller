@@ -13,6 +13,13 @@ own additive `schema_version`.
   keep arriving) at the interactive prompts and in the review screen, and shows
   how to change them later with `colabctl config set IDLE_MIN=... MAX_SESSION_MIN=...`
   or by editing `colab.env`; README documents both limits together.
+- `IDLE_MIN=0` is now allowed and disables the idle stop for always-available
+  use; `MAX_SESSION_MIN` remains required (`>= 1`, `0` rejected). The setup
+  wizard prints a clear warning when idle stop is disabled: a paid session can
+  keep consuming compute units while idle until the wall cap or hard budget
+  stops it, and a Free-shaped profile on a metered account has no local CU
+  budget gate. Status/JSON/TUI display idle stop disabled with wall-cap-only
+  time left.
 
 ### Documentation
 

@@ -180,6 +180,8 @@ class WriterTests(unittest.TestCase):
             {"POLY_PORT": "8080"},
             {"POLY_MODEL": "NOPE"},
             {"IDLE_MIN": "zero"},
+            {"MAX_SESSION_MIN": "0"},
+            {"IDLE_MIN": "-1"},
         ]
         for updates in bad_updates:
             with self.subTest(updates=updates):
@@ -587,8 +589,8 @@ class SetupCliTests(unittest.TestCase):
         self.assertIn("TIER: auto -> pro", out)
         self.assertIn("CU_BUDGET_HARD: 40 -> 10", out)
         self.assertIn("Not a guaranteed account cap".lower(), out.lower())
-        self.assertIn("Idle cap: stop the session after this many minutes with no requests.", out)
-        self.assertIn("Wall cap: maximum session duration in minutes, even while requests keep arriving.", out)
+        self.assertIn("Idle cap: stop the session after this many minutes with no requests; 0 = no idle stop.", out)
+        self.assertIn("Wall cap: maximum session duration in minutes, even while requests keep arriving (required, minimum 1).", out)
         self.assertIn("Idle cap:      30 min (stop after no requests)", out)
         self.assertIn("Wall cap:      180 min (maximum session duration)", out)
         self.assertIn("Change caps later: ./colabctl config set "
@@ -630,6 +632,59 @@ class SetupCliTests(unittest.TestCase):
         self.assertEqual(values["CU_BUDGET_HARD"], "17")
         self.assertEqual(values["CLEANUP_ON_FAILURE"], "true")
         self.assertFalse((self.root / "state").exists())
+
+    def test_idle_zero_disables_idle_stop_warns_paid_cost_and_wall_required(self):
+        self.assertEqual(sw.validate_config_value("IDLE_MIN", "0"), "0")
+        with self.assertRaises(sw.SetupError):
+            sw.validate_config_value("MAX_SESSION_MIN", "0")
+
+        # Interactive: idle 0 + wall 120 prints the paid cost warning and review.
+        answers = ["2", "1", "0", "120", "n", "n"]
+        code, out, err = self.run_cli(
+            ["setup"], answers=answers, detection=prepared_detection())
+        self.assertEqual(code, 0, err)
+        self.assertIn("0 = no idle stop", out)
+        self.assertIn("Warning: no idle stop", out)
+        self.assertIn("paid T4 session can keep consuming compute units while idle",
+                      out)
+        self.assertIn("Idle cap:      0 min (disabled — no idle stop)", out)
+        self.assertIn("Wall cap:      120 min", out)
+        self.assertIn("No idle stop (IDLE_MIN=0)", out)
+        self.assertFalse((self.root / "colab.env").exists())
+
+        # Noninteractive apply records IDLE_MIN=0 and rejects wall 0.
+        code, out, err = self.run_cli(
+            ["setup", "--yes", "--offline", "--plan", "paid-t4",
+             "--budget", "light", "--idle-min", "0", "--max-session-min", "120",
+             "--no-autostart", "--json"],
+            detection=prepared_detection())
+        self.assertEqual(code, 0, err)
+        payload = json.loads(out)
+        self.assertTrue(payload["applied"])
+        warnings = "\n".join(payload["review"]["warnings"])
+        self.assertIn("No idle stop (IDLE_MIN=0)", warnings)
+        self.assertIn("paid T4 session can keep consuming compute units", warnings)
+        values = sw.parse_env_text(self.mod.ENV_FILE.read_text(encoding="utf-8"))[0]
+        self.assertEqual(values["IDLE_MIN"], "0")
+        self.assertEqual(values["MAX_SESSION_MIN"], "120")
+
+        code, out, err = self.run_cli(
+            ["setup", "--yes", "--offline", "--plan", "paid-t4",
+             "--max-session-min", "0", "--no-autostart"],
+            detection=prepared_detection())
+        self.assertNotEqual(code, 0)
+        self.assertIn("MAX_SESSION_MIN must be >= 1", err)
+
+    def test_free_setup_idle_zero_warns_about_metered_accounts(self):
+        code, out, err = self.run_cli(
+            ["setup", "--dry-run", "--plan", "free", "--idle-min", "0"],
+            detection=prepared_detection())
+        self.assertEqual(code, 0, err)
+        self.assertIn("Idle cap:      0 min (disabled — no idle stop)", out)
+        self.assertIn("Free-shaped profile", out)
+        self.assertIn("No idle stop (IDLE_MIN=0)", out)
+        self.assertIn("metered", out)
+        self.assertIn("local CU thresholds do not gate", out)
 
     def test_free_setup_review_no_paid_gpu_and_account_dependent_metering(self):
         code, out, err = self.run_cli(

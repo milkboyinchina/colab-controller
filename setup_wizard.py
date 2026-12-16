@@ -52,7 +52,7 @@ INT_RULES = {
     "PRO_MIN_RAM_GB": (1, None),
     "CU_BUDGET_SOFT": (0, None),
     "CU_BUDGET_HARD": (1, None),
-    "IDLE_MIN": (1, None),
+    "IDLE_MIN": (0, None),
     "MAX_SESSION_MIN": (1, None),
     "WATCH_POLL": (1, None),
     "UNREACHABLE_STOP_MIN": (0, None),
@@ -1434,8 +1434,8 @@ def collect_selection(paths, cfg, args, detection: dict, interactive: bool = Tru
 
     if interactive:
         if idle_arg is None:
-            print("  Idle cap: stop the session after this many minutes with no requests.",
-                  file=out)
+            print("  Idle cap: stop the session after this many minutes with no "
+                  "requests; 0 = no idle stop.", file=out)
             ans = _choose(f"Idle cap in minutes (default {defaults['idle_min']}): ",
                           str(defaults["idle_min"]), reader, out)
             try:
@@ -1443,8 +1443,8 @@ def collect_selection(paths, cfg, args, detection: dict, interactive: bool = Tru
             except ValueError as exc:
                 raise SetupError("idle cap must be an integer") from exc
         if wall_arg is None:
-            print("  Wall cap: maximum session duration in minutes, even while requests keep arriving.",
-                  file=out)
+            print("  Wall cap: maximum session duration in minutes, even while "
+                  "requests keep arriving (required, minimum 1).", file=out)
             ans = _choose(f"Wall cap in minutes (default {defaults['max_session_min']}): ",
                           str(defaults["max_session_min"]), reader, out)
             try:
@@ -1462,6 +1462,15 @@ def collect_selection(paths, cfg, args, detection: dict, interactive: bool = Tru
     wall_min = int(wall_arg if wall_arg is not None else defaults["max_session_min"])
     validate_env_values({"IDLE_MIN": str(idle_min),
                          "MAX_SESSION_MIN": str(wall_min)})
+    if interactive and idle_min == 0:
+        if free:
+            print("  Warning: no idle stop — if your Colab account is metered, the "
+                  "session can keep billing while idle until the wall cap or you Stop.",
+                  file=out)
+        else:
+            print(f"  Warning: no idle stop — this paid {gpu} session can keep "
+                  f"consuming compute units while idle until the wall cap ({wall_min} min) "
+                  "or the hard budget threshold stops it; use Stop when done.", file=out)
 
     return {
         "plan": plan,
@@ -1506,9 +1515,11 @@ def updates_for_selection(selection: dict, cfg: dict, args) -> dict:
     else:
         updates["CU_BUDGET_SOFT"] = str(selection["soft"])
         updates["CU_BUDGET_HARD"] = str(selection["hard"])
-    if getattr(args, "idle_min", None) is not None:
+    # Always apply the resolved caps (interactive answers included); effective
+    # updates later drops unchanged values from the preview/apply diff.
+    if "idle_min" in selection:
         updates["IDLE_MIN"] = str(selection["idle_min"])
-    if getattr(args, "max_session_min", None) is not None:
+    if "max_session_min" in selection:
         updates["MAX_SESSION_MIN"] = str(selection["max_session_min"])
     # P2.9 gate: P2.8 verified teardown / death-recovery tests pass, so
     # wizard-written configs enable verified cleanup on failure.  The manual
@@ -1596,6 +1607,19 @@ def build_review(paths, cfg, selection: dict, updates: dict,
                         "account (verify with `colab usage`); existing CU budget "
                         "values are unchanged. HEALTH_TIMEOUT is set to "
                         f"{FREE_HEALTH_TIMEOUT}s for the slower 2-vCPU kernel build.")
+    if selection["idle_min"] == 0:
+        if selection["free"]:
+            warnings.append(
+                "No idle stop (IDLE_MIN=0): if your Colab account is metered "
+                "(Free-shaped profiles can be metered on Pro/Pro+), the session "
+                "can keep billing while idle until the wall cap or you Stop; "
+                "local CU thresholds do not gate this profile.")
+        else:
+            warnings.append(
+                f"No idle stop (IDLE_MIN=0): this paid {selection['gpu']} session "
+                "can keep consuming compute units while idle until the wall cap "
+                f"({selection['max_session_min']} min) or hard budget threshold "
+                "stops it. Check cost/time-left and Stop when done.")
     warnings.append("CLEANUP_ON_FAILURE=true is enabled for wizard-written configs: Start failures use the same verified teardown (manual colab.env.example default stays false).")
     return {
         "plan": selection["plan_label"],
@@ -1641,7 +1665,10 @@ def render_review_lines(review: dict, detection: dict,
     profile = review["profile"]
     lines.append(f"  Profile:       {profile['tier']} / {profile['family']} / "
                  f"{profile['model']} ctx={profile['context']}")
-    lines.append(f"  Idle cap:      {review['idle_cap_min']} min (stop after no requests)")
+    idle_cap = ("0 min (disabled — no idle stop)"
+                if review["idle_cap_min"] == 0 else
+                f"{review['idle_cap_min']} min (stop after no requests)")
+    lines.append(f"  Idle cap:      {idle_cap}")
     lines.append(f"  Wall cap:      {review['wall_cap_min']} min (maximum session duration)")
     lines.append("  Change caps later: ./colabctl config set IDLE_MIN=45 MAX_SESSION_MIN=120")
     lines.append("                     (example values; applies to the next session)")
@@ -2053,8 +2080,9 @@ def run_setup(paths: Paths, args, stdin=None, stdout=None, stderr=None,
                                "`./colabctl auth --verify`).")
             print(f"\nSetup complete. {next_action}", file=out)
             print("Change idle/wall caps later with `./colabctl config set "
-                  "IDLE_MIN=45 MAX_SESSION_MIN=120` (example values; applies "
-                  "to the next session), or edit colab.env directly.", file=out)
+                  "IDLE_MIN=45 MAX_SESSION_MIN=120` (0 disables idle stop; "
+                  "example values; applies to the next session), or edit "
+                  "colab.env directly.", file=out)
 
         payload = {
             "schema_version": SCHEMA_VERSION,

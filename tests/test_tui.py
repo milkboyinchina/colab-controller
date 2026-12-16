@@ -580,6 +580,15 @@ class LifecycleTuiTests(TuiBase):
         self.assertIn("Start completed", app.notice)
         self.assertFalse(app.start_in_progress)
 
+    def test_time_left_reports_no_idle_cap_when_disabled(self):
+        self.app.status_doc = status_doc(
+            idle_deadline=None, idle_cap_disabled=True,
+            time_left={"seconds": 3600, "source": "wall_deadline",
+                       "deadline": int(time.time()) + 3600, "known": True})
+        text = self.app.format_time_left()
+        self.assertIn("wall_deadline", text)
+        self.assertIn("idle stop disabled; wall cap only", text)
+
     def test_free_start_does_not_pass_yes(self):
         runner = fakes.ScriptedRunner(dict(self.default_responses))
         runner.responses[("status", "--json")] = status_doc(free=True)

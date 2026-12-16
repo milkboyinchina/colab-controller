@@ -1866,7 +1866,10 @@ class TuiApp:
             suffix = (" (" + ", ".join(_safe(x, 40) for x in unknown) + ")"
                       if isinstance(unknown, list) and unknown else "")
             return f"unknown{suffix}"
-        return f"~{format_duration(tl.get('seconds'))} ({_safe(tl.get('source') or 'unknown', 40)})"
+        text = f"~{format_duration(tl.get('seconds'))} ({_safe(tl.get('source') or 'unknown', 40)})"
+        if doc.get("idle_cap_disabled"):
+            text += " — idle stop disabled; wall cap only"
+        return text
 
     def format_engine(self) -> str:
         doc = self.status_doc

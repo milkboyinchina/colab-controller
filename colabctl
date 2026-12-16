@@ -542,12 +542,14 @@ def deadline_snapshot(cfg: dict) -> dict:
     last_activity = _int_or_none(supervisor.get("last_activity_at")) if supervisor_live_state else None
     idle_deadline = _int_or_none(supervisor.get("idle_deadline")) if supervisor_live_state else None
     wall_deadline = _int_or_none(supervisor.get("wall_deadline")) if supervisor_live_state else None
+    idle_min = _int_or_none(supervisor.get("idle_min")) if supervisor_live_state else None
+    idle_cap_disabled = bool(supervisor_live_state and idle_min == 0)
 
     if started_at is None:
         unknown_fields.append("started_at")
     if not supervisor_live_state or last_activity is None:
         unknown_fields.append("last_activity_at")
-    if not supervisor_live_state or idle_deadline is None:
+    if not supervisor_live_state or (idle_deadline is None and not idle_cap_disabled):
         unknown_fields.append("idle_deadline")
     if not supervisor_live_state or wall_deadline is None:
         unknown_fields.append("wall_deadline")
@@ -566,7 +568,8 @@ def deadline_snapshot(cfg: dict) -> dict:
         time_left = {"seconds": None, "source": "unknown", "deadline": None,
                      "known": False}
 
-    if supervisor_live_state and wall_deadline is not None and idle_deadline is not None:
+    if supervisor_live_state and wall_deadline is not None and (
+            idle_deadline is not None or idle_cap_disabled):
         estimate_source = "supervisor"
     elif session_started_at() is not None:
         estimate_source = "unknown"
@@ -578,6 +581,7 @@ def deadline_snapshot(cfg: dict) -> dict:
         "last_activity_at": last_activity,
         "idle_deadline": idle_deadline,
         "wall_deadline": wall_deadline,
+        "idle_cap_disabled": idle_cap_disabled,
         "estimate_source": estimate_source,
         "supervisor_active": bool(active),
         "unknown_fields": sorted(unknown_fields),
@@ -2792,7 +2796,8 @@ def write_supervisor_state(cfg: dict, started_at: int, last_activity_at: int,
         "heartbeat_at": now,
         "started_at": int(started_at),
         "last_activity_at": int(last_activity_at),
-        "idle_deadline": int(last_activity_at) + int(idle_min) * 60,
+        "idle_deadline": (int(last_activity_at) + int(idle_min) * 60)
+        if int(idle_min) > 0 else None,
         "wall_deadline": (int(started_at) + int(max_session) * 60) if int(max_session) > 0 else None,
         "idle_min": int(idle_min),
         "max_session_min": int(max_session),
@@ -2864,6 +2869,12 @@ def supervisor_request_stop(source: str = "watch") -> int:
                 pass
 
 
+def idle_stop_due(idle_min: int, idle_minutes: float, engine_state) -> bool:
+    """Return True when the idle cap is enabled and has elapsed."""
+    return (int(idle_min) > 0 and float(idle_minutes) >= int(idle_min) and
+            (engine_state or "idle") == "idle")
+
+
 def cmd_watch(args) -> int:
     if args.action == "pause":
         minutes = args.minutes or 180
@@ -2904,7 +2915,8 @@ def cmd_watch(args) -> int:
     write_supervisor_state(cfg, started, int(last_change), requests=None,
                            phase="activating", pid=os.getpid())
     unreachable_since = None
-    info(f"supervisor: idle>{idle_min}m, unreachable>{unreachable_stop}m, poll {poll}s")
+    idle_desc = f">{idle_min}m" if idle_min > 0 else "disabled"
+    info(f"supervisor: idle {idle_desc}, unreachable>{unreachable_stop}m, poll {poll}s")
 
     tunnel_retry_at = 0.0
     try:
@@ -2967,7 +2979,8 @@ def cmd_watch(args) -> int:
 
             if count != last_count:
                 last_count, last_change = count, now
-            elif (now - last_change) / 60.0 >= idle_min and (live.get("state") or "idle") == "idle":
+            elif idle_stop_due(idle_min, (now - last_change) / 60.0,
+                               live.get("state")):
                 # `watch pause` suppresses restart-noise only. It must NOT extend
                 # the idle timeout: a paused sweep that dies still bills.
                 info(f"idle {(now - last_change) / 60.0:.0f}m with no new requests; stopping")
@@ -4268,6 +4281,7 @@ def build_status_document(cfg: dict, probes: dict, poll_meta: "dict | None" = No
         "last_activity_at": deadlines["last_activity_at"],
         "idle_deadline": deadlines["idle_deadline"],
         "wall_deadline": deadlines["wall_deadline"],
+        "idle_cap_disabled": deadlines.get("idle_cap_disabled", False),
         "estimate_source": deadlines["estimate_source"],
         "time_left": deadlines["time_left"],
         "unknown_fields": sorted(set(unknown_fields)),
@@ -4403,7 +4417,10 @@ def format_status_plain(doc: dict) -> str:
         lines.append("Balance: unknown")
     lines.append(f"Started: {_fmt_ts(doc.get('started_at'))}")
     lines.append(f"Last activity: {_fmt_ts(doc.get('last_activity_at'))}")
-    lines.append(f"Idle deadline: {_fmt_ts(doc.get('idle_deadline'))}")
+    if doc.get("idle_cap_disabled"):
+        lines.append("Idle deadline: disabled (no idle cap)")
+    else:
+        lines.append(f"Idle deadline: {_fmt_ts(doc.get('idle_deadline'))}")
     lines.append(f"Wall deadline: {_fmt_ts(doc.get('wall_deadline'))}")
     tl = doc.get("time_left", {})
     if tl.get("known"):
