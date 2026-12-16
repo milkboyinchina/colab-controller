@@ -786,6 +786,134 @@ class ErrorMappingTests(BaseCase):
         self.assertEqual(ctx.exception.error_code, "CONFIG_INVALID")
 
 
+class BenchCommandTests(BaseCase):
+    @classmethod
+    def setUpClass(cls):
+        tests_dir = str(REPO / "tests")
+        if tests_dir not in sys.path:
+            sys.path.insert(0, tests_dir)
+        if str(REPO) not in sys.path:
+            sys.path.insert(0, str(REPO))
+        import fakes  # noqa: F401
+        import tui  # noqa: F401
+        cls.fakes = fakes
+        cls.tui = tui
+
+    def _cfg(self, port, **updates):
+        cfg = self.cfg(TUNNEL_PORT=str(port), **updates)
+        return cfg
+
+    def test_bench_human_and_json_contract_with_loopback_server(self):
+        server = self.fakes.FakeChatServer(
+            mode="ok", chunks=["small ", "reply"],
+            usage_completion_tokens=8, delay=0.01)
+        try:
+            cfg = self._cfg(server.port, TIER="pro",
+                            POLY_MODEL="UD-Q2_K_XL")
+            out = io.StringIO()
+            with mock.patch.object(self.mod, "load_cfg", return_value=cfg), \
+                    contextlib.redirect_stdout(out):
+                code = self.mod.main(["bench"])
+            self.assertEqual(code, 0)
+            text = out.getvalue()
+            self.assertIn("endpoint     http://127.0.0.1:",
+                          text)
+            self.assertIn("vm/engine    reachable (HTTP 200", text)
+            self.assertIn("engine       state=idle", text)
+            self.assertIn("ctx=65536", text)
+            self.assertIn("model        UD-Q2_K_XL", text)
+            self.assertIn("TTFT", text)
+            self.assertIn("decode", text)
+            self.assertIn("tok/s", text)
+            self.assertIn("8 tokens", text)
+            self.assertIn("summary      median TTFT", text)
+            lines = [item["line"] for item in server.requests]
+            self.assertEqual(lines[0], "GET /health HTTP/1.1")
+            self.assertEqual(lines[1], "GET /metrics HTTP/1.1")
+            self.assertEqual(lines[2], "POST /v1/chat/completions HTTP/1.1")
+            body = json.loads(server.requests[2]["body"].decode("utf-8"))
+            self.assertEqual(body["model"], "UD-Q2_K_XL")
+            self.assertEqual(body["max_tokens"], 96)
+            self.assertTrue(body["stream"])
+
+            out = io.StringIO()
+            with mock.patch.object(self.mod, "load_cfg", return_value=cfg), \
+                    contextlib.redirect_stdout(out):
+                code = self.mod.main([
+                    "bench", "--json", "--runs", "2",
+                    "--max-tokens", "32", "--timeout", "30",
+                ])
+            self.assertEqual(code, 0)
+            doc = json.loads(out.getvalue())
+            self.assertEqual(doc["schema_version"], 1)
+            self.assertEqual(doc["command"], "bench")
+            self.assertTrue(doc["ok"])
+            self.assertEqual(doc["model"], "UD-Q2_K_XL")
+            self.assertEqual(doc["requested"],
+                             {"runs": 2, "max_tokens": 32,
+                              "timeout_seconds": 30.0})
+            self.assertTrue(doc["probes"]["health"]["ok"])
+            self.assertTrue(doc["probes"]["metrics"]["ok"])
+            self.assertEqual(doc["engine"]["engine_state"], "idle")
+            self.assertEqual(len(doc["runs"]), 2)
+            self.assertEqual(doc["summary"]["ok_runs"], 2)
+            self.assertEqual(doc["summary"]["median_completion_tokens"], 8)
+            self.assertEqual(
+                sum(1 for item in server.requests
+                    if item["line"].startswith("POST ")), 3)
+        finally:
+            server.stop()
+
+    def test_bench_failure_exit_json_and_human(self):
+        server = self.fakes.FakeChatServer(mode="ok", health_status=503)
+        try:
+            cfg = self._cfg(server.port)
+            out = io.StringIO()
+            with mock.patch.object(self.mod, "load_cfg", return_value=cfg), \
+                    contextlib.redirect_stdout(out):
+                code = self.mod.main(["bench", "--json"])
+            self.assertEqual(code, 1)
+            doc = json.loads(out.getvalue())
+            self.assertFalse(doc["ok"])
+            self.assertIn("health check failed: HTTP 503", doc["error"])
+            self.assertEqual(doc["runs"], [])
+            self.assertFalse(any(item["line"].startswith("POST ")
+                                 for item in server.requests))
+
+            out = io.StringIO()
+            with mock.patch.object(self.mod, "load_cfg", return_value=cfg), \
+                    contextlib.redirect_stdout(out):
+                code = self.mod.main(["bench"])
+            self.assertEqual(code, 1)
+            text = out.getvalue()
+            self.assertIn("vm/engine    unreachable (HTTP 503)", text)
+            self.assertIn("error        health check failed: HTTP 503", text)
+        finally:
+            server.stop()
+
+    def test_bench_validation_and_model_state_fallback(self):
+        cfg = self._cfg(18081, TIER="free",
+                        FREE_MODEL="UD-Q2_K_XL", POLY_MODEL="UD-Q3_K_XL")
+        self.assertEqual(self.mod._bench_model_id(cfg), "UD-Q2_K_XL")
+        state = self.root / "state"
+        state.mkdir(parents=True, exist_ok=True)
+        (state / "profile").write_text(
+            json.dumps({"family": "inkling", "model": "IQ3_S"}),
+            encoding="utf-8")
+        self.assertEqual(self.mod._bench_model_id(cfg), "IQ3_S")
+        for argv in (["bench", "--runs", "0"],
+                     ["bench", "--runs", "6"],
+                     ["bench", "--max-tokens", "7"],
+                     ["bench", "--max-tokens", "513"],
+                     ["bench", "--timeout", "4"],
+                     ["bench", "--timeout", "601"]):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err), \
+                    self.assertRaises(self.mod.ColabctlError):
+                self.mod.main(argv)
+            self.assertTrue(err.getvalue().strip())
+
+
 class PidVerificationTests(BaseCase):
     def test_malformed_pids_fail_closed(self):
         for pid in (None, "", "abc", "12;rm", -5, 0, 1, True, 2 ** 40, "1.5"):

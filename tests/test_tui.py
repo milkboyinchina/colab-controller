@@ -2041,6 +2041,205 @@ class ChatTests(TuiBase):
         self.assertEqual(app.screen, "home")
 
 
+class BenchmarkTests(TuiBase):
+    def test_benchmark_suite_probes_health_metrics_and_measures_completion(self):
+        server = fakes.FakeChatServer(
+            mode="ok", chunks=["hello ", "world", "!"],
+            usage_completion_tokens=12, delay=0.01)
+        try:
+            result = tui.run_benchmark_suite(
+                server.endpoint, model="UD-Q2_K_XL", max_tokens=32)
+            self.assertTrue(result["ok"])
+            self.assertEqual(result["endpoint"], server.endpoint)
+            self.assertEqual(result["model"], "UD-Q2_K_XL")
+            self.assertIsNone(result["error"])
+            health = result["probes"]["health"]
+            self.assertTrue(health["ok"])
+            self.assertEqual(health["status"], 200)
+            self.assertGreaterEqual(health["latency_ms"], 0.0)
+            metrics = result["probes"]["metrics"]
+            self.assertTrue(metrics["ok"])
+            self.assertEqual(metrics["status"], 200)
+            engine = result["engine"]
+            self.assertEqual(engine["engine_state"], "idle")
+            self.assertEqual(engine["context"], 65536)
+            self.assertEqual(engine["engine_model"], "UD-Q2_K_XL")
+            self.assertEqual(engine["vram_used_mib"], 10240)
+            self.assertEqual(engine["vram_total_mib"], 15360)
+            self.assertEqual(engine["experts_resident"], 900)
+            self.assertEqual(engine["experts_total"], 1000)
+            self.assertEqual(len(result["runs"]), 1)
+            run = result["runs"][0]
+            self.assertEqual(run["run"], 1)
+            self.assertTrue(run["ok"])
+            self.assertEqual(run["completion_tokens"], 12)
+            self.assertEqual(run["visible_tokens"], 12)
+            self.assertEqual(run["reasoning_tokens"], 0)
+            self.assertFalse(run["tokens_estimated"])
+            self.assertIsNotNone(run["ttft_seconds"])
+            self.assertGreaterEqual(run["ttft_seconds"], 0.0)
+            self.assertGreaterEqual(run["total_seconds"], run["ttft_seconds"])
+            self.assertGreater(run["decode_tokens_per_second"], 0.0)
+            self.assertGreater(run["overall_tokens_per_second"], 0.0)
+            self.assertTrue(run["saw_done"])
+            self.assertFalse(run["disconnected"])
+            self.assertEqual(run["warnings"], [])
+            summary = result["summary"]
+            self.assertEqual(summary["runs"], 1)
+            self.assertEqual(summary["ok_runs"], 1)
+            self.assertEqual(summary["median_completion_tokens"], 12)
+            self.assertEqual(summary["median_ttft_seconds"],
+                             run["ttft_seconds"])
+            lines = [item["line"] for item in server.requests]
+            self.assertEqual(lines[0], "GET /health HTTP/1.1")
+            self.assertEqual(lines[1], "GET /metrics HTTP/1.1")
+            self.assertEqual(lines[2], "POST /v1/chat/completions HTTP/1.1")
+            req = server.requests[2]
+            self.assertNotIn("authorization", req["headers"])
+            self.assertNotIn("cookie", req["headers"])
+            body = json.loads(req["body"].decode("utf-8"))
+            self.assertTrue(body["stream"])
+            self.assertEqual(body["model"], "UD-Q2_K_XL")
+            self.assertEqual(body["max_tokens"], 32)
+            self.assertIn("paragraph", body["messages"][-1]["content"])
+            notice = tui.format_benchmark_notice(result)
+            self.assertIn("Benchmark OK", notice)
+            self.assertIn("health 200", notice)
+            self.assertIn("engine idle ctx=65536", notice)
+            self.assertIn("TTFT", notice)
+            self.assertIn("decode", notice)
+            self.assertIn("tok/s", notice)
+        finally:
+            server.stop()
+
+    def test_benchmark_health_failure_stops_before_completion(self):
+        server = fakes.FakeChatServer(mode="ok", health_status=503)
+        try:
+            result = tui.run_benchmark_suite(server.endpoint, model="m")
+            self.assertFalse(result["ok"])
+            self.assertIn("health check failed: HTTP 503", result["error"])
+            self.assertIn("colabctl status", result["error"])
+            self.assertFalse(result["probes"]["health"]["ok"])
+            self.assertEqual(result["runs"], [])
+            self.assertFalse(any(item["line"].startswith("POST ")
+                                 for item in server.requests))
+            notice = tui.format_benchmark_notice(result)
+            self.assertIn("Benchmark failed", notice)
+        finally:
+            server.stop()
+
+    def test_benchmark_metrics_failure_continues_and_runs_median(self):
+        server = fakes.FakeChatServer(
+            mode="ok", chunks=["abcd", "efgh", "ijkl"],
+            usage_completion_tokens=8, metrics_status=503, delay=0.005)
+        try:
+            result = tui.run_benchmark_suite(
+                server.endpoint, model="m", runs=3, max_tokens=16)
+            self.assertTrue(result["ok"])
+            self.assertFalse(result["probes"]["metrics"]["ok"])
+            self.assertEqual(result["engine"], {})
+            self.assertEqual(len(result["runs"]), 3)
+            self.assertTrue(all(run["ok"] for run in result["runs"]))
+            self.assertEqual(result["summary"]["runs"], 3)
+            self.assertEqual(result["summary"]["ok_runs"], 3)
+            self.assertEqual(result["summary"]["median_completion_tokens"], 8)
+            self.assertEqual(
+                sum(1 for item in server.requests
+                    if item["line"].startswith("POST ")), 3)
+            notice = tui.format_benchmark_notice(result)
+            self.assertIn("3/3 runs", notice)
+        finally:
+            server.stop()
+
+    def test_benchmark_reasoning_only_and_invalid_inputs(self):
+        server = fakes.FakeChatServer(
+            mode="ok", chunks=["Ok."], reasoning_chunks=["think ", "hard"],
+            usage_completion_tokens=20, usage_reasoning_tokens=19)
+        try:
+            result = tui.run_light_benchmark(server.endpoint, model="m")
+            self.assertTrue(result["ok"])
+            self.assertEqual(result["completion_tokens"], 20)
+            self.assertEqual(result["visible_tokens"], 1)
+            self.assertEqual(result["reasoning_tokens"], 19)
+            self.assertGreater(result["decode_tokens_per_second"], 0.0)
+        finally:
+            server.stop()
+        bad = tui.run_light_benchmark(
+            "http://localhost:18081/v1", model="m")
+        self.assertFalse(bad["ok"])
+        self.assertIn("invalid loopback endpoint", bad["error"])
+        too_many = tui.run_light_benchmark(
+            "http://127.0.0.1:18081/v1", model="m", max_tokens=9999)
+        self.assertFalse(too_many["ok"])
+        self.assertIn("max_tokens", too_many["error"])
+        suite = tui.run_benchmark_suite("http://localhost:18081/v1")
+        self.assertFalse(suite["ok"])
+        self.assertEqual(suite["endpoint"], None)
+        self.assertEqual(suite["runs"], [])
+
+    def test_tui_action8_runs_light_benchmark_when_ready(self):
+        server = fakes.FakeChatServer(
+            mode="ok", chunks=["bench", " reply"],
+            usage_completion_tokens=6)
+        try:
+            runner = fakes.ScriptedRunner(dict(self.default_responses))
+            runner.responses[("config", "--json")] = config_doc(port=server.port)
+            status = status_doc()
+            status["profile"] = {"family": "qwen4", "model": "UD-Q2_K_XL",
+                                 "context": "65536", "tier": "pro"}
+            runner.responses[("status", "--json")] = status
+            app = self.make_app(runner=runner)
+            self.refresh(app)
+            text = app.render()
+            self.assertIn("8 Speed check (light benchmark)", text)
+            self.assertIn("1-8, r, q", text)
+            app.handle_input_chunk("8")
+            self.assertTrue(app.benchmark_in_progress)
+            self.assertIn("Running light benchmark", app.notice)
+            self.assertTrue(app.pump_until(
+                lambda: not app.benchmark_in_progress, timeout=3.0))
+            self.assertIn("Benchmark OK:", app.notice)
+            self.assertIn("health 200", app.notice)
+            self.assertIn("TTFT", app.notice)
+            self.assertIn("decode", app.notice)
+            self.assertIn("tok/s", app.notice)
+            self.assertIn("Benchmark OK", app.render())
+            self.assertEqual(
+                server.requests[-1]["line"],
+                "POST /v1/chat/completions HTTP/1.1")
+            self.assertFalse(any(
+                args[0] in ("start", "stop")
+                for _kind, args in runner.calls))
+        finally:
+            server.stop()
+
+    def test_tui_action8_unavailable_when_not_ready(self):
+        app = self.app
+        self.refresh(app)
+        app.status_doc = status_doc(state="STOPPED", live=False)
+        app.handle_input_chunk("8")
+        self.assertFalse(app.benchmark_in_progress)
+        self.assertIn("Benchmark unavailable", app.notice)
+        self.assertIn("STOPPED", app.notice)
+        # Use a port that is guaranteed closed rather than assuming 18081 is.
+        closed = fakes.FakeChatServer(mode="ok")
+        closed_port = closed.port
+        closed.stop()
+        runner2 = fakes.ScriptedRunner(dict(self.default_responses))
+        runner2.responses[("config", "--json")] = config_doc(port=closed_port)
+        runner2.responses[("status", "--json")] = status_doc(
+            state="READY", live=True)
+        plain = fakes.FakeTerminal(ansi=False)
+        app2 = self.make_app(runner=runner2, terminal=plain)
+        self.refresh(app2)
+        app2.handle_input_chunk("benchmark\n")
+        self.assertTrue(app2.benchmark_in_progress)
+        self.assertTrue(app2.pump_until(
+            lambda: not app2.benchmark_in_progress, timeout=3.0))
+        # Unreachable loopback endpoint: benchmark fails cleanly with notice.
+        self.assertIn("Benchmark failed:", app2.notice)
+
+
 class JournalAndIntegrationTests(TuiBase):
     def _write_journal(self, records, malformed_tail=True):
         ldir = self.state / "lifecycle"

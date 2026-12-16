@@ -136,8 +136,11 @@ The recommended path for a medium-low technical user is the terminal UI,
    a macOS-hosted Free T4. The setup wizard/example default is a generous
    `HEALTH_TIMEOUT=2700` / 45 minutes for slow downloads.
 
-6. **Chat.** Select **Chat**, send a message, and read the streamed response,
-   first-token time and decode speed. The TUI connects only to the literal
+6. **Chat / check speed.** Select **Chat**, send a message, and read the
+   streamed response, first-token time and decode speed. Or press **8 Speed
+   check (light benchmark)** (or run `./colabctl bench`) to check the loopback
+   `/health` + `/metrics` and measure one short bounded completion without
+   leaving the TUI. The TUI connects only to the literal
    loopback endpoint `http://127.0.0.1:18081/v1` (proxies ignored, redirects
    rejected, no credentials sent). Cost so far and time-left are shown with
    local-threshold wording and honest `unknown` labels when deadlines are
@@ -438,7 +441,10 @@ curl -s --max-time 120 "$OPENAI_BASE_URL/chat/completions" \
   -d "{\"model\":\"$OPENAI_MODEL\",\"messages\":[{\"role\":\"user\",\"content\":\"Say ok\"}],\"max_tokens\":8}"
 ```
 
-`curl` is only for this check — `colabctl` itself does not need it. Point any
+`curl` is only for this check — `colabctl` itself does not need it. For a
+one-command light check of VM/engine reachability plus real inference speed,
+run `./colabctl bench` (TTFT, decode/overall tok/s, token counts; `--runs`,
+`--max-tokens`, `--timeout`, `--json`). Point any
 OpenAI-compatible client at the rendered URL. When you are done:
 
 ```sh
@@ -454,7 +460,7 @@ OpenAI-compatible client at the rendered URL. When you are done:
 
 | | |
 |---|---|
-| `app` | interactive terminal UI (`tui.py`, TTY only): status card, Start/Stop, Cost/time-left, auth command + Retry + foreground fallback, endpoint copy (opt-in OSC 52), minimal streaming chat; non-TTY prints CLI fallback; never holds the lifecycle lock |
+| `app` | interactive terminal UI (`tui.py`, TTY only): status card, Start/Stop, Cost/time-left, auth command + Retry + foreground fallback, endpoint copy (opt-in OSC 52), minimal streaming chat, and action `8` light speed benchmark; non-TTY prints CLI fallback; never holds the lifecycle lock |
 | `install-launcher` | install user-level Linux `.desktop` (`Terminal=true`) or macOS `.command` launcher for `colabctl app`; refuses symlinks; WSL2 prints direct-run guidance |
 | `uninstall-launcher` | remove the user-level launcher (idempotent; WSL2 reports nothing installed) |
 | `up` | provision → install → start → tunnel → supervise → render clients; thin client of the detached worker; paid start needs interactive confirmation or `--yes`; human mode prints the current step and cold-start estimate, with an elapsed/max spinner on a TTY; `--verbose` streams every step with elapsed timestamps (no spinner); `--json-events` emits JSONL journal events (not with `--verbose`) |
@@ -467,6 +473,7 @@ OpenAI-compatible client at the rendered URL. When you are done:
 | `status` | default output unchanged: session, health, VRAM, residency, supervisor; `--plain` adds durable state/deadlines/time-left and the current operation step/elapsed while starting/stopping; `--json` is the versioned app contract (exit 0 even when STOPPED; additive `operation` progress field) |
 | `diagnose` | offline-by-default, whitelist-based, redacted diagnostic bundle; `--json`, `--live` (read-only auth probe only), `--output FILE` (mode 0600) |
 | `metrics` | `/metrics` summary plus a per-request prefill/decode table |
+| `bench` | light local VM/engine check: loopback `/health` + `/metrics`, then short bounded streaming completion(s) reporting TTFT, decode/overall tok/s and token counts; `--runs` 1-5, `--max-tokens` 8-512, `--timeout` 5-600 s, `--json`; never starts/stops the VM (a small completion uses GPU time); exit 1 when unreachable/failed |
 | `cost` | current accrual + history; `--month`, `--session`, `--json` (versioned; existing `records`/`current` keys preserved additively) |
 | `clients` | re-render `clients/` into `clients-out/` |
 | `shell [cmd]` | `colab ssh`; closes the tunnel first, reopens it after. With `cmd`, runs one command |
@@ -859,6 +866,13 @@ Screens/actions:
   The explicit copy action emits OSC 52 only
   when `COLABCTL_OSC52=1`/true and `TERM` is known (not `dumb`/empty), and only
   ever copies that validated endpoint—never model/log/status text.
+- **Speed check (action 8):** runs the same light benchmark as
+  `colabctl bench` in a worker when the session is `READY`/live: probes the
+  loopback `/health` and `/metrics`, sends one short bounded streaming
+  completion to `/v1/chat/completions`, and reports reachability, engine
+  state/context, TTFT, decode tok/s and token count in the `NOTICE` section.
+  It never starts or stops the session and refuses to run while stopped,
+  starting or stopping.
 - **Chat:** direct loopback streaming (`127.0.0.1:<TUNNEL_PORT>/v1/chat/completions`)
   with proxies ignored, redirects rejected, no credentials, bounded request
   input/history, bounded sanitized scrollback, cancellation-aware timeouts,

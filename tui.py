@@ -64,6 +64,16 @@ EVENT_QUEUE_SIZE = 256
 MAX_PROGRESS_LINES = 6
 MAX_CHAT_HISTORY_MESSAGES = 12
 MAX_CHAT_HISTORY_CHARS = 12000
+BENCHMARK_DEFAULT_MAX_TOKENS = 96
+BENCHMARK_MAX_TOKENS = 512
+BENCHMARK_RUNS_LIMIT = 5
+BENCHMARK_DEFAULT_TIMEOUT = 120.0
+BENCHMARK_PROBE_TIMEOUT = 5.0
+BENCHMARK_MAX_PROBE_BYTES = 256 * 1024
+BENCHMARK_PROMPT = (
+    "Write one short plain paragraph (about 80 words) describing what a GPU "
+    "does. Do not use markdown or lists."
+)
 
 MAX_UNTRUSTED_CHARS = 4096
 MAX_UNTRUSTED_LINE = 1000
@@ -1971,6 +1981,439 @@ class ChatClient:
 
 
 # ───────────────────────────────────────────────────────────────────────────
+# Light benchmark: loopback reachability + one bounded streaming completion
+# ───────────────────────────────────────────────────────────────────────────
+
+def _bench_err(value, limit: int = 300) -> str:
+    return sanitize_untrusted(str(value or ""), limit, limit).strip()
+
+
+def _bench_int(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return int(value)
+
+
+def summarize_engine_metrics(snapshot) -> dict:
+    """Pull the few engine/hardware fields the benchmark reports."""
+    if not isinstance(snapshot, dict):
+        return {}
+    engine = snapshot.get("engine") if isinstance(snapshot.get("engine"), dict) else {}
+    hardware = snapshot.get("hardware") if isinstance(snapshot.get("hardware"), dict) else {}
+    live = snapshot.get("live") if isinstance(snapshot.get("live"), dict) else {}
+    totals = snapshot.get("totals") if isinstance(snapshot.get("totals"), dict) else {}
+    used = _bench_int(hardware.get("gpu_mem_used"))
+    total = _bench_int(hardware.get("gpu_mem_total"))
+    state = live.get("state")
+    model = engine.get("model")
+    return {
+        "engine_state": _bench_err(state, 60) if state is not None else None,
+        "engine_model": _bench_err(model, 120) if model is not None else None,
+        "context": _bench_int(engine.get("max_context")),
+        "requests": _bench_int(totals.get("requests")),
+        "vram_used_mib": max(0, used // (1024 * 1024)) if used is not None else None,
+        "vram_total_mib": max(0, total // (1024 * 1024)) if total is not None else None,
+        "experts_resident": _bench_int(engine.get("expert_slots")),
+        "experts_total": _bench_int(engine.get("experts")),
+        "gpu_temp_c": _bench_int(hardware.get("gpu_temp")),
+        "gpu_power_w": _bench_int(hardware.get("gpu_power")),
+    }
+
+
+def benchmark_http_get(endpoint: str, path: str, *,
+                       timeout: float = BENCHMARK_PROBE_TIMEOUT,
+                       expect_json: bool = False, clock=None) -> dict:
+    """Small bounded GET to the validated loopback endpoint (no proxy/redirect)."""
+    validated = validate_loopback_endpoint(endpoint)
+    if validated is None:
+        return {"ok": False, "status": None, "latency_ms": None,
+                "error": "invalid loopback endpoint", "json": None}
+    if (not isinstance(path, str) or not path.startswith("/")
+            or path.startswith("//") or "\r" in path or "\n" in path):
+        return {"ok": False, "status": None, "latency_ms": None,
+                "error": "invalid probe path", "json": None}
+    m = _LOOPBACK_ENDPOINT_RE.fullmatch(validated)
+    port = int(m.group(1))
+    clock = clock or time.monotonic
+    start = clock()
+    conn = http.client.HTTPConnection(
+        "127.0.0.1", port, timeout=max(0.1, float(timeout)))
+    try:
+        conn.request("GET", path, headers={
+            "Accept": "application/json",
+            "Connection": "close",
+        })
+        resp = conn.getresponse()
+        raw = resp.read(BENCHMARK_MAX_PROBE_BYTES + 1)
+        status = int(resp.status)
+        elapsed = max(0.0, clock() - start)
+        result = {"ok": False, "status": status,
+                  "latency_ms": round(elapsed * 1000.0, 1),
+                  "error": None, "json": None}
+        if len(raw) > BENCHMARK_MAX_PROBE_BYTES:
+            result["error"] = "response too large"
+            return result
+        if status != 200:
+            result["error"] = f"HTTP {status}"
+            return result
+        if expect_json:
+            try:
+                obj = json.loads(raw.decode("utf-8", errors="replace"))
+            except (json.JSONDecodeError, TypeError):
+                result["error"] = "invalid JSON response"
+                return result
+            if not isinstance(obj, dict):
+                result["error"] = "unexpected JSON response"
+                return result
+            result["json"] = obj
+        result["ok"] = True
+        return result
+    except (OSError, socket.timeout, http.client.HTTPException) as exc:
+        elapsed = max(0.0, clock() - start)
+        return {"ok": False, "status": None,
+                "latency_ms": round(elapsed * 1000.0, 1),
+                "error": _bench_err(type(exc).__name__, 80), "json": None}
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def probe_benchmark_endpoint(endpoint: str, *,
+                             timeout: float = BENCHMARK_PROBE_TIMEOUT,
+                             clock=None) -> dict:
+    """Check /health (must be 200) and best-effort /metrics on loopback."""
+    validated = validate_loopback_endpoint(endpoint)
+    if validated is None:
+        failed = {"ok": False, "status": None, "latency_ms": None,
+                  "error": "invalid loopback endpoint"}
+        return {"ok": False, "endpoint": None,
+                "health": dict(failed), "metrics": dict(failed),
+                "engine": {}}
+    health = benchmark_http_get(validated, "/health", timeout=timeout,
+                                expect_json=False, clock=clock)
+    metrics = benchmark_http_get(validated, "/metrics", timeout=timeout,
+                                 expect_json=True, clock=clock)
+    public_health = {key: health.get(key)
+                     for key in ("ok", "status", "latency_ms", "error")}
+    public_metrics = {key: metrics.get(key)
+                      for key in ("ok", "status", "latency_ms", "error")}
+    engine = (summarize_engine_metrics(metrics.get("json"))
+              if metrics.get("ok") else {})
+    public_metrics["engine"] = engine
+    return {
+        "ok": bool(health.get("ok")),
+        "endpoint": validated,
+        "health": public_health,
+        "metrics": public_metrics,
+        "engine": engine,
+    }
+
+
+def run_light_benchmark(endpoint: str, *, model: str = "default",
+                        max_tokens: int = BENCHMARK_DEFAULT_MAX_TOKENS,
+                        prompt: str = BENCHMARK_PROMPT,
+                        timeout: float = BENCHMARK_DEFAULT_TIMEOUT,
+                        client_factory=None, clock=None,
+                        cancel_event=None) -> dict:
+    """Run one bounded streaming completion and report TTFT/decode speed."""
+    base = {
+        "ok": False,
+        "error": None,
+        "ttft_seconds": None,
+        "total_seconds": None,
+        "completion_tokens": None,
+        "visible_tokens": None,
+        "reasoning_tokens": None,
+        "tokens_estimated": False,
+        "decode_tokens_per_second": None,
+        "overall_tokens_per_second": None,
+        "output_chars": 0,
+        "reasoning_chars": 0,
+        "saw_done": False,
+        "disconnected": False,
+        "warnings": [],
+    }
+    validated = validate_loopback_endpoint(endpoint)
+    if validated is None:
+        base["error"] = "invalid loopback endpoint"
+        return base
+    if (not isinstance(max_tokens, int) or isinstance(max_tokens, bool)
+            or max_tokens < 1 or max_tokens > BENCHMARK_MAX_TOKENS):
+        base["error"] = f"max_tokens must be 1-{BENCHMARK_MAX_TOKENS}"
+        return base
+    safe_model = _bench_err(model or "default", 120) or "default"
+    clock = clock or time.monotonic
+    cancel_event = cancel_event or threading.Event()
+    try:
+        body = build_chat_request(
+            safe_model, [{"role": "user", "content": prompt}],
+            max_tokens=max_tokens)
+    except ChatError as exc:
+        base["error"] = _bench_err(exc, 200) or "invalid request"
+        return base
+
+    first_at = None
+    content_chars = 0
+    reasoning_chars = 0
+
+    def note(text, visible: bool) -> None:
+        nonlocal first_at, content_chars, reasoning_chars
+        if not text:
+            return
+        if first_at is None:
+            first_at = clock()
+        if visible:
+            content_chars += len(text)
+        else:
+            reasoning_chars += len(text)
+
+    def on_delta(text):
+        note(text, True)
+
+    def on_reasoning(text):
+        note(text, False)
+
+    factory = client_factory or (
+        lambda ep: ChatClient(ep, timeout=max(0.1, float(timeout))))
+    client = None
+    start = clock()
+    try:
+        client = factory(validated)
+        meta = client.stream_chat(body, cancel_event, on_delta,
+                                  on_reasoning=on_reasoning)
+        if not isinstance(meta, dict):
+            meta = {}
+    except ChatCancelled:
+        end = clock()
+        base.update({
+            "error": "cancelled",
+            "ttft_seconds": round(max(0.0, first_at - start), 4)
+            if first_at is not None else None,
+            "total_seconds": round(max(0.0, end - start), 4),
+        })
+        return base
+    except Exception as exc:
+        end = clock()
+        base.update({
+            "error": _bench_err(exc, 300) or type(exc).__name__,
+            "ttft_seconds": round(max(0.0, first_at - start), 4)
+            if first_at is not None else None,
+            "total_seconds": round(max(0.0, end - start), 4),
+        })
+        return base
+    finally:
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                pass
+
+    end = clock()
+    total = max(0.0, end - start)
+    ttft = max(0.0, first_at - start) if first_at is not None else None
+    decode_span = max(0.001, end - (first_at if first_at is not None else start))
+    usage_ct = meta.get("completion_tokens")
+    if isinstance(usage_ct, int) and not isinstance(usage_ct, bool) and usage_ct > 0:
+        completion_tokens = usage_ct
+        estimated = False
+    else:
+        chars = content_chars + reasoning_chars
+        completion_tokens = max(1, (chars + 3) // 4) if chars else 0
+        estimated = bool(chars)
+    usage_rt = meta.get("reasoning_tokens")
+    if isinstance(usage_rt, int) and not isinstance(usage_rt, bool) and usage_rt >= 0:
+        reasoning_tokens = usage_rt
+    else:
+        reasoning_tokens = (max(1, (reasoning_chars + 3) // 4)
+                            if reasoning_chars else 0)
+    if completion_tokens > 0 and reasoning_tokens > completion_tokens:
+        reasoning_tokens = completion_tokens
+    visible_tokens = max(0, completion_tokens - reasoning_tokens)
+    if estimated:
+        visible_tokens = (max(1, (content_chars + 3) // 4)
+                          if content_chars else 0)
+        if not reasoning_chars:
+            reasoning_tokens = 0
+    speed_tokens = visible_tokens if content_chars else reasoning_tokens
+    decode_speed = (speed_tokens / decode_span
+                    if (speed_tokens > 0 and first_at is not None) else None)
+    overall_speed = (completion_tokens / total
+                     if (completion_tokens > 0 and total > 0) else None)
+    raw_warnings = meta.get("warnings")
+    warnings = ([_bench_err(item, 200) for item in raw_warnings[:10]
+                 if isinstance(item, str) and item.strip()]
+                if isinstance(raw_warnings, list) else [])
+    saw_any = bool(content_chars or reasoning_chars or completion_tokens)
+    disconnected = bool(meta.get("disconnected"))
+    error = None
+    if not saw_any:
+        error = warnings[0] if warnings else "no completion content returned"
+    elif disconnected:
+        error = warnings[0] if warnings else "stream disconnected before completion"
+    base.update({
+        "ok": error is None,
+        "error": error,
+        "ttft_seconds": round(ttft, 4) if ttft is not None else None,
+        "total_seconds": round(total, 4),
+        "completion_tokens": int(completion_tokens),
+        "visible_tokens": int(visible_tokens),
+        "reasoning_tokens": int(reasoning_tokens),
+        "tokens_estimated": estimated,
+        "decode_tokens_per_second": round(decode_speed, 2)
+        if decode_speed is not None else None,
+        "overall_tokens_per_second": round(overall_speed, 2)
+        if overall_speed is not None else None,
+        "output_chars": int(content_chars),
+        "reasoning_chars": int(reasoning_chars),
+        "saw_done": bool(meta.get("saw_done")),
+        "disconnected": disconnected,
+        "warnings": warnings,
+    })
+    return base
+
+
+def _benchmark_median(values):
+    vals = sorted(float(v) for v in values
+                  if isinstance(v, (int, float)) and not isinstance(v, bool))
+    if not vals:
+        return None
+    mid = len(vals) // 2
+    if len(vals) % 2:
+        return vals[mid]
+    return (vals[mid - 1] + vals[mid]) / 2.0
+
+
+def _benchmark_summary(runs: list) -> dict:
+    valid = [run for run in runs if isinstance(run, dict) and run.get("ok")]
+
+    def collect(key):
+        return [run.get(key) for run in valid
+                if isinstance(run.get(key), (int, float))
+                and not isinstance(run.get(key), bool)]
+
+    med_ttft = _benchmark_median(collect("ttft_seconds"))
+    med_total = _benchmark_median(collect("total_seconds"))
+    med_tokens = _benchmark_median(collect("completion_tokens"))
+    med_decode = _benchmark_median(collect("decode_tokens_per_second"))
+    med_overall = _benchmark_median(collect("overall_tokens_per_second"))
+    return {
+        "runs": len(runs),
+        "ok_runs": len(valid),
+        "median_ttft_seconds": (round(med_ttft, 4)
+                                if med_ttft is not None else None),
+        "median_total_seconds": (round(med_total, 4)
+                                 if med_total is not None else None),
+        "median_completion_tokens": (int(round(med_tokens))
+                                     if med_tokens is not None else None),
+        "median_decode_tokens_per_second": (round(med_decode, 2)
+                                            if med_decode is not None else None),
+        "median_overall_tokens_per_second": (round(med_overall, 2)
+                                             if med_overall is not None else None),
+    }
+
+
+def run_benchmark_suite(endpoint: str, *, model: str = "default",
+                        runs: int = 1,
+                        max_tokens: int = BENCHMARK_DEFAULT_MAX_TOKENS,
+                        timeout: float = BENCHMARK_DEFAULT_TIMEOUT,
+                        probe_timeout: float = BENCHMARK_PROBE_TIMEOUT,
+                        client_factory=None, clock=None,
+                        cancel_event=None) -> dict:
+    """Probe loopback /health + /metrics, then run bounded completion(s)."""
+    try:
+        run_count = int(runs)
+    except (TypeError, ValueError):
+        run_count = 1
+    run_count = max(1, min(BENCHMARK_RUNS_LIMIT, run_count))
+    safe_model = _bench_err(model or "default", 120) or "default"
+    validated = validate_loopback_endpoint(endpoint)
+    suite = {
+        "ok": False,
+        "endpoint": validated,
+        "model": safe_model,
+        "probes": {},
+        "engine": {},
+        "runs": [],
+        "summary": _benchmark_summary([]),
+        "error": None,
+    }
+    if validated is None:
+        suite["error"] = "invalid loopback endpoint"
+        return suite
+    probe = probe_benchmark_endpoint(validated, timeout=probe_timeout,
+                                     clock=clock)
+    suite["probes"] = {"health": probe["health"], "metrics": probe["metrics"]}
+    suite["engine"] = probe["engine"]
+    if not probe["ok"]:
+        health = probe["health"]
+        detail = (health.get("error")
+                  or (f"HTTP {health.get('status')}"
+                      if health.get("status") is not None else "unreachable"))
+        suite["error"] = (
+            f"health check failed: {detail} "
+            "(is the session running? try `colabctl status`)")
+        return suite
+    for index in range(run_count):
+        if cancel_event is not None and cancel_event.is_set():
+            run = {"ok": False, "error": "cancelled"}
+        else:
+            run = run_light_benchmark(
+                validated, model=safe_model, max_tokens=max_tokens,
+                timeout=timeout, client_factory=client_factory,
+                clock=clock, cancel_event=cancel_event)
+        run = dict(run)
+        run["run"] = index + 1
+        suite["runs"].append(run)
+        if not run.get("ok"):
+            break
+    valid = [run for run in suite["runs"] if run.get("ok")]
+    suite["summary"] = _benchmark_summary(suite["runs"])
+    suite["ok"] = bool(valid) and len(valid) == run_count
+    if not suite["ok"] and not suite.get("error"):
+        failed = next((run for run in suite["runs"]
+                       if not run.get("ok")), None)
+        suite["error"] = (failed or {}).get("error") or "benchmark failed"
+    return suite
+
+
+def format_benchmark_notice(result: dict) -> str:
+    """One-line TUI notice summary for a benchmark suite result."""
+    if not isinstance(result, dict) or not result.get("ok"):
+        err = (result or {}).get("error") if isinstance(result, dict) else None
+        return f"Benchmark failed: {_bench_err(err or 'unknown error', 300)}"
+    probes = result.get("probes") if isinstance(result.get("probes"), dict) else {}
+    health = probes.get("health") if isinstance(probes.get("health"), dict) else {}
+    engine = result.get("engine") if isinstance(result.get("engine"), dict) else {}
+    summary = result.get("summary") if isinstance(result.get("summary"), dict) else {}
+    parts = []
+    latency = health.get("latency_ms")
+    lat_text = (f", {float(latency):.0f}ms"
+                if isinstance(latency, (int, float)) and not isinstance(latency, bool)
+                else "")
+    parts.append(f"VM/engine reachable (health 200{lat_text})")
+    state = engine.get("engine_state")
+    if state:
+        ctx = engine.get("context")
+        parts.append(f"engine {state}" + (f" ctx={ctx}" if ctx is not None else ""))
+    ttft = summary.get("median_ttft_seconds")
+    speed = summary.get("median_decode_tokens_per_second")
+    total = summary.get("median_total_seconds")
+    tokens = summary.get("median_completion_tokens")
+    if ttft is not None:
+        parts.append(f"TTFT {float(ttft):.2f}s")
+    if speed is not None:
+        parts.append(f"decode {float(speed):.1f} tok/s")
+    if tokens is not None and total is not None:
+        parts.append(f"{int(tokens)} tokens in {float(total):.2f}s")
+    runs = result.get("runs") if isinstance(result.get("runs"), list) else []
+    if len(runs) > 1:
+        parts.append(f"{summary.get('ok_runs', 0)}/{len(runs)} runs")
+    return "Benchmark OK: " + " · ".join(parts)
+
+
+# ───────────────────────────────────────────────────────────────────────────
 # UI helpers
 # ───────────────────────────────────────────────────────────────────────────
 
@@ -2098,6 +2541,8 @@ class TuiApp:
         self.chat_worker = None
         self.chat_had_reasoning = False
         self.chat_had_content = False
+        self.benchmark_in_progress = False
+        self.benchmark_cancel_event = threading.Event()
 
         self.tasks: dict = {}
         self.worker_threads: list = []
@@ -2487,6 +2932,21 @@ class TuiApp:
             self._set_notice(
                 f"Chat error: {sanitize_untrusted(event.get('error') or 'failed', 300, 300)}",
                 "error")
+            return
+        if kind == "bench_done":
+            self.benchmark_in_progress = False
+            if self.stop_in_progress:
+                return
+            result = event.get("result") if isinstance(event.get("result"), dict) else {}
+            if result.get("ok"):
+                self._set_notice(format_benchmark_notice(result), "info")
+                self._schedule_task("status")
+                self._schedule_task("cost")
+            else:
+                self._set_notice(
+                    f"Benchmark failed: "
+                    f"{sanitize_untrusted(result.get('error') or 'unknown error', 300, 300)}",
+                    "error")
             return
 
     def _set_notice(self, text: str, kind: str = "info") -> None:
@@ -2895,6 +3355,7 @@ class TuiApp:
         if quit_after:
             self.quit_after_stop = True
         self.cancel_chat()
+        self.benchmark_cancel_event.set()
         if self.stop_in_progress:
             self._set_notice("Stop already in progress (duplicate request ignored).",
                              "info")
@@ -4210,6 +4671,58 @@ class TuiApp:
         self.worker_threads.append(thread)
         thread.start()
 
+    def run_benchmark(self) -> None:
+        if self.benchmark_in_progress:
+            self._set_notice("A benchmark is already running; wait for it to finish.",
+                             "info")
+            return
+        endpoint = self.endpoint()
+        if endpoint is None:
+            self._set_notice("Benchmark unavailable: no valid loopback endpoint.",
+                             "error")
+            return
+        state, _reason = self.status_summary()
+        session = (self.status_doc or {}).get("session") if isinstance(
+            self.status_doc, dict) else {}
+        live = bool(isinstance(session, dict) and session.get("live"))
+        if self.stop_in_progress or state == "STOPPING":
+            self._set_notice("Benchmark unavailable while stopping.", "warning")
+            return
+        if state != "READY" or not live:
+            self._set_notice(
+                f"Benchmark unavailable: session is {state}, not READY/running. "
+                "Start the session and wait for READY.", "warning")
+            return
+        model = self.model_id()
+        if not model or model == "unknown":
+            model = "default"
+        self.benchmark_in_progress = True
+        self.benchmark_cancel_event = threading.Event()
+        cancel_event = self.benchmark_cancel_event
+        self._set_notice(
+            f"Running light benchmark ({BENCHMARK_DEFAULT_MAX_TOKENS} max tokens) "
+            "against the loopback endpoint...", "info")
+
+        def worker():
+            try:
+                result = run_benchmark_suite(
+                    endpoint, model=model,
+                    max_tokens=BENCHMARK_DEFAULT_MAX_TOKENS,
+                    timeout=BENCHMARK_DEFAULT_TIMEOUT,
+                    cancel_event=cancel_event)
+                self.events.put({"type": "bench_done", "result": result})
+            except Exception as exc:
+                self.events.put({
+                    "type": "bench_done",
+                    "result": {"ok": False,
+                               "error": sanitize_untrusted(str(exc), 300, 300)},
+                })
+
+        thread = threading.Thread(target=worker, daemon=True,
+                                  name="tui-benchmark")
+        self.worker_threads.append(thread)
+        thread.start()
+
     def request_quit(self) -> None:
         if self.screen != "confirm_quit":
             self.previous_screen = self.screen
@@ -4337,6 +4850,8 @@ class TuiApp:
             self.foreground_verify()
         elif ch == "7":
             self.open_settings()
+        elif ch == "8":
+            self.run_benchmark()
         elif ch in ("r", "R"):
             self.refresh_all()
             self._set_notice("Refreshing status, cost, config and auth...", "info")
@@ -4397,6 +4912,8 @@ class TuiApp:
             self.foreground_verify()
         elif lower in ("7", "setup", "settings"):
             self.open_settings()
+        elif lower in ("8", "bench", "benchmark", "speed", "speedtest"):
+            self.run_benchmark()
         elif lower in ("r", "refresh"):
             self.refresh_all()
             self._set_notice("Refreshing status, cost, config and auth...", "info")
@@ -4508,6 +5025,9 @@ class TuiApp:
                 else:
                     short_settings = "disabled"
             settings_label += f" [disabled: {short_settings}]"
+        bench_label = "Speed check (light benchmark)"
+        if self.benchmark_in_progress:
+            bench_label += " [running]"
         items = [
             ("1", start_label),
             ("2", "Open chat"),
@@ -4516,6 +5036,7 @@ class TuiApp:
             ("5", "Retry auth check (read-only)"),
             ("6", "Foreground verify auth"),
             ("7", settings_label),
+            ("8", bench_label),
             ("r", "Refresh status/cost/auth"),
             ("q", "Quit (keep running default or Stop)"),
         ]
@@ -4799,7 +5320,7 @@ class TuiApp:
         entries.extend(self._action_entries(cols))
         entries.extend(self._action_input_entries(
             cols,
-            how_ansi=("How: type an action number or key (1-7, r, q); it runs "
+            how_ansi=("How: type an action number or key (1-8, r, q); it runs "
                       "immediately on this terminal."),
             how_plain=("How: type an action number or key (for example 1 or start), "
                        "then press Enter.")))
@@ -5489,6 +6010,7 @@ class TuiApp:
     def _shutdown_workers(self) -> None:
         self._shutdown_event.set()
         self._start_cancel_event.set()
+        self.benchmark_cancel_event.set()
         self.cancel_chat()
         for _ in range(2):
             pass

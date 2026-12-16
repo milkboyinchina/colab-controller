@@ -15,6 +15,7 @@ Stdlib only (Python 3.9+). No third-party imports.
     colabctl auth        read-only auth probe; --verify foreground fallback
     colabctl status      one screen: session, health, VRAM, residency
     colabctl metrics     /metrics summary
+    colabctl bench       light VM/engine reachability + speed check
     colabctl cost        current session + history
     colabctl clients     render client configs from templates
     colabctl watch       supervisor (telemetry + idle stop); `watch stop` ends it
@@ -57,6 +58,7 @@ COST_SCHEMA_VERSION = 1
 DOWN_SCHEMA_VERSION = 1
 EVENT_SCHEMA_VERSION = 1
 DIAGNOSE_SCHEMA_VERSION = 1
+BENCH_SCHEMA_VERSION = 1
 
 SUPERVISOR_HEARTBEAT_FILE = "supervisor.json"
 STATUS_STATE_FILE = "status.json"
@@ -5144,6 +5146,168 @@ def cmd_metrics(args) -> int:
     return 0
 
 
+def _bench_model_id(cfg: dict) -> str:
+    """Served/configured model id for the benchmark request (local state only)."""
+    raw = read_state("profile")
+    if raw:
+        try:
+            profile = json.loads(raw)
+        except (json.JSONDecodeError, TypeError):
+            profile = None
+        if isinstance(profile, dict) and isinstance(profile.get("model"), str):
+            model = profile["model"].strip()
+            if model:
+                return model[:120]
+    tier = cfg_str(cfg, "TIER").strip().lower()
+    prefixes = ("FREE", "POLY") if tier == "free" else ("POLY", "FREE")
+    for prefix in prefixes:
+        candidate = str(cfg.get(f"{prefix}_MODEL") or "").strip()
+        if candidate:
+            return candidate[:120]
+    return "default"
+
+
+def format_bench_human(doc: dict) -> str:
+    lines = [f"endpoint     {doc.get('endpoint') or 'unavailable'}"]
+    probes = doc.get("probes") if isinstance(doc.get("probes"), dict) else {}
+    health = probes.get("health") if isinstance(probes.get("health"), dict) else {}
+    if health:
+        latency = health.get("latency_ms")
+        if health.get("ok"):
+            lat_text = (f", {float(latency):.0f} ms"
+                        if isinstance(latency, (int, float))
+                        and not isinstance(latency, bool) else "")
+            lines.append(f"vm/engine    reachable (HTTP {health.get('status')}{lat_text})")
+        else:
+            status = health.get("status")
+            detail = (f"HTTP {status}" if status is not None
+                      else (health.get("error") or "unreachable"))
+            lines.append(f"vm/engine    unreachable ({detail})")
+    metrics = probes.get("metrics") if isinstance(probes.get("metrics"), dict) else {}
+    engine = doc.get("engine") if isinstance(doc.get("engine"), dict) else {}
+    if metrics:
+        if metrics.get("ok"):
+            parts = []
+            if engine.get("engine_state"):
+                parts.append(f"state={engine.get('engine_state')}")
+            if engine.get("context") is not None:
+                parts.append(f"ctx={engine.get('context')}")
+            if engine.get("engine_model"):
+                parts.append(f"model={engine.get('engine_model')}")
+            if engine.get("vram_total_mib") is not None:
+                parts.append(f"vram={engine.get('vram_used_mib')}/"
+                             f"{engine.get('vram_total_mib')} MiB")
+            if engine.get("experts_total") is not None:
+                parts.append(f"experts={engine.get('experts_resident')}/"
+                             f"{engine.get('experts_total')}")
+            if (engine.get("gpu_temp_c") is not None or
+                    engine.get("gpu_power_w") is not None):
+                parts.append(f"gpu={engine.get('gpu_temp_c')}C/"
+                             f"{engine.get('gpu_power_w')}W")
+            lines.append("engine       " + ("  ".join(parts)
+                                            if parts else "reachable"))
+        else:
+            detail = (metrics.get("error")
+                      or ("HTTP %s" % metrics.get("status")
+                          if metrics.get("status") is not None else "unreachable"))
+            lines.append(f"engine       metrics unavailable ({detail})")
+    lines.append(f"model        {doc.get('model')}")
+    for idx, run in enumerate(doc.get("runs") or [], 1):
+        if not isinstance(run, dict):
+            continue
+        if run.get("ok"):
+            parts = []
+            ttft = run.get("ttft_seconds")
+            decode = run.get("decode_tokens_per_second")
+            overall = run.get("overall_tokens_per_second")
+            tokens = run.get("completion_tokens")
+            total = run.get("total_seconds")
+            parts.append(f"TTFT {float(ttft):.2f}s" if ttft is not None
+                         else "TTFT n/a")
+            if decode is not None:
+                parts.append(f"decode {float(decode):.1f} tok/s")
+            if overall is not None:
+                parts.append(f"overall {float(overall):.1f} tok/s")
+            tok_text = (f"{tokens} tokens" if tokens is not None
+                        else "tokens n/a")
+            if run.get("tokens_estimated"):
+                tok_text += " (estimated)"
+            if run.get("reasoning_tokens"):
+                tok_text += f" (+{run.get('reasoning_tokens')} reasoning)"
+            if total is not None:
+                tok_text += f" in {float(total):.2f}s"
+            parts.append(tok_text)
+            lines.append(f"run {idx:<8} " + " · ".join(parts))
+            for warning in run.get("warnings") or []:
+                lines.append(f"  warning    {warning}")
+        else:
+            lines.append(f"run {idx:<8} FAILED: "
+                         f"{run.get('error') or 'unknown error'}")
+    if doc.get("ok") and doc.get("runs"):
+        summary = doc.get("summary") if isinstance(doc.get("summary"), dict) else {}
+        parts = []
+        if summary.get("median_ttft_seconds") is not None:
+            parts.append(f"median TTFT "
+                         f"{float(summary['median_ttft_seconds']):.2f}s")
+        if summary.get("median_decode_tokens_per_second") is not None:
+            parts.append(f"median decode "
+                         f"{float(summary['median_decode_tokens_per_second']):.1f} tok/s")
+        if summary.get("median_overall_tokens_per_second") is not None:
+            parts.append(f"median overall "
+                         f"{float(summary['median_overall_tokens_per_second']):.1f} tok/s")
+        if parts:
+            lines.append("summary      " + " · ".join(parts))
+    if not doc.get("ok") and doc.get("error"):
+        lines.append(f"error        {doc.get('error')}")
+    return "\n".join(lines) + "\n"
+
+
+def cmd_bench(args) -> int:
+    """Light benchmark: local loopback probes + a small streaming completion."""
+    runs = int(getattr(args, "runs", 1))
+    max_tokens = int(getattr(args, "max_tokens", 96))
+    timeout = float(getattr(args, "timeout", 120.0))
+    if runs < 1 or runs > 5:
+        die("--runs must be between 1 and 5", 2)
+    if max_tokens < 8 or max_tokens > 512:
+        die("--max-tokens must be between 8 and 512", 2)
+    if timeout < 5.0 or timeout > 600.0:
+        die("--timeout must be between 5 and 600 seconds", 2)
+    cfg = load_cfg()
+    port = port_of(cfg, "TUNNEL_PORT")
+    if not isinstance(port, int):
+        die("TUNNEL_PORT must be a fixed port 1024-65535", 2)
+    endpoint = f"http://127.0.0.1:{port}/v1"
+    model = _bench_model_id(cfg)
+    tu = load_tui()
+    result = tu.run_benchmark_suite(
+        endpoint, model=model, runs=runs, max_tokens=max_tokens,
+        timeout=timeout)
+    doc = {
+        "schema_version": BENCH_SCHEMA_VERSION,
+        "command": "bench",
+        "ok": bool(result.get("ok")),
+        "endpoint": result.get("endpoint") or endpoint,
+        "model": result.get("model") or model,
+        "requested": {
+            "runs": runs,
+            "max_tokens": max_tokens,
+            "timeout_seconds": timeout,
+        },
+        "probes": result.get("probes") or {},
+        "engine": result.get("engine") or {},
+        "runs": result.get("runs") or [],
+        "summary": result.get("summary") or {},
+        "error": result.get("error"),
+    }
+    if getattr(args, "json", False):
+        sys.stdout.write(json.dumps(doc, indent=2, sort_keys=True) + "\n")
+    else:
+        sys.stdout.write(format_bench_human(doc))
+    sys.stdout.flush()
+    return 0 if doc.get("ok") else 1
+
+
 def ensure_tunnel(cfg: dict) -> None:
     """Reopen a dead tunnel so telemetry (not the safety stops) can resume."""
     if tunnel_pid(cfg):
@@ -6675,6 +6839,22 @@ def cmd_selftest(args) -> int:
               tu.validate_loopback_endpoint(ep) == ep and
               tu.validate_loopback_endpoint("http://localhost:18081/v1") is None and
               tu.validate_loopback_endpoint(non_loopback) is None)
+        bench_bad = tu.run_light_benchmark("http://localhost:18081/v1")
+        bench_summary = tu._benchmark_summary([
+            {"ok": True, "ttft_seconds": 0.2, "total_seconds": 1.0,
+             "completion_tokens": 10, "decode_tokens_per_second": 12.5,
+             "overall_tokens_per_second": 10.0},
+            {"ok": True, "ttft_seconds": 0.4, "total_seconds": 2.0,
+             "completion_tokens": 20, "decode_tokens_per_second": 15.0,
+             "overall_tokens_per_second": 10.0},
+        ])
+        check("tui benchmark validation and median summary",
+              not bench_bad["ok"] and
+              "invalid loopback endpoint" in bench_bad["error"] and
+              bench_summary["ok_runs"] == 2 and
+              bench_summary["median_completion_tokens"] == 15 and
+              bench_summary["median_ttft_seconds"] == 0.3 and
+              bench_summary["median_decode_tokens_per_second"] == 13.75)
         check("tui OSC 52 explicit opt-in and loopback only",
               tu.osc52_sequence(ep, {"TERM": "xterm"}) is None and
               tu.osc52_sequence(ep, {"TERM": "dumb",
@@ -6895,6 +7075,18 @@ def build_parser() -> argparse.ArgumentParser:
                               help="versioned machine-readable status on stdout (exit 0 even when STOPPED)")
     status_p.set_defaults(func=cmd_status)
     sub.add_parser("metrics", help="/metrics summary").set_defaults(func=cmd_metrics)
+    bench = sub.add_parser(
+        "bench",
+        help="light local VM/engine reachability + speed check (small completion)")
+    bench.add_argument("--json", action="store_true",
+                       help="emit versioned machine-readable result on stdout")
+    bench.add_argument("--runs", type=int, default=1,
+                       help="completion runs, 1-5 (default 1)")
+    bench.add_argument("--max-tokens", dest="max_tokens", type=int, default=96,
+                       help="max completion tokens per run, 8-512 (default 96)")
+    bench.add_argument("--timeout", type=float, default=120.0,
+                       help="per-run timeout seconds, 5-600 (default 120)")
+    bench.set_defaults(func=cmd_bench)
     sub.add_parser("clients", help="render client configs from clients/").set_defaults(func=cmd_clients)
     diagnose_p = sub.add_parser(
         "diagnose", help="offline-by-default whitelist-based redacted diagnostic bundle")

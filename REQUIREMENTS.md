@@ -534,6 +534,26 @@ UI `tui.py` / `colabctl app`.
   historical-only, and `remaining_soft`/`remaining_hard` are per-session;
   free-shaped uses `scope`/`budget_scope`/`state="account_dependent"`, null
   soft/hard/remaining/totals, and a Google Colab VM-stop `warning`.
+- **Light benchmark (`colabctl bench` / TUI action 8):** a local, lightweight
+  reachability + performance check. It probes only the configured loopback
+  endpoint (`GET /health`, best-effort `GET /metrics`) and then sends a short
+  bounded streaming chat completion (`BENCHMARK_DEFAULT_MAX_TOKENS=96`,
+  prompt asking for a short paragraph) through the same direct-loopback
+  `ChatClient` path used by TUI chat (proxies ignored, redirects rejected, no
+  credentials). It reports TTFT (first content/reasoning delta), decode
+  tokens/second, overall tokens/second, completion/visible/reasoning tokens
+  (usage-based or estimated when absent), probe latencies and engine summary
+  (state/context/VRAM/experts). `--runs` is 1-5 (default 1), `--max-tokens`
+  8-512 (default 96), `--timeout` 5-600 s (default 120); `--json` emits
+  `schema_version=1`, `command="bench"`, `ok`, endpoint/model, requested
+  options, probes, engine, runs, summary and error (exit 1 when health fails
+  or a run fails; health failure makes no completion request). `/metrics`
+  failure is non-fatal and reported. It never starts/stops the VM and makes
+  no `colab sessions`/`usage` cloud calls; a small paid completion consumes
+  GPU time, so it is not free. TUI action `8 Speed check (light benchmark)`
+  requires `READY`/live status, runs in a worker thread, and reports the
+  result or failure in `NOTICE`; it is unavailable while stopped/starting/
+  stopping.
 - **Config validation bounds:** `setup`/`config set`/preflight validate
   `POLY_CONTEXT`/`FREE_CONTEXT` 1024–1048576, `IDLE_MIN` 0–10080,
   `MAX_SESSION_MIN` 1–10080 and `>= IDLE_MIN` when idle is enabled,
@@ -752,7 +772,9 @@ UI `tui.py` / `colabctl app`.
   fallback use `FREE_FAMILY`/`FREE_MODEL`/`FREE_CONTEXT` for Free-shaped and
   `POLY_*` for paid (with fallback to the other prefix), while a live status
   profile remains authoritative; closing Settings with no pending changes
-  reports no pending changes. Settings are allowed only when status is loaded
+  reports no pending changes. Action `8 Speed check (light benchmark)` runs
+  the light loopback probe + short completion and reports TTFT/decode speed in
+  the notice when the session is READY/live. Settings are allowed only when status is loaded
   and the session is stopped/not live (or failed with no live session).
   Review shows pending `colab.env` changes and overlay checksum/Gemma-4 KV
   caveats; `1/y` applies via fixed-argv `colabctl config apply --json` with

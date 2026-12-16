@@ -8,6 +8,24 @@ own additive `schema_version`.
 
 ### Added
 
+- Added a light benchmark tool for checking VM/engine reachability and real
+  inference speed with minimal tokens:
+  - CLI `colabctl bench` probes the loopback `/health` (required) and
+    `/metrics` (best-effort), then runs a short bounded streaming completion
+    via the direct-loopback chat client and reports health/metrics latency,
+    engine state/context/VRAM/experts, TTFT, decode and overall tokens/second,
+    completion/visible/reasoning token counts, and warnings. Options:
+    `--runs 1-5` (default 1), `--max-tokens 8-512` (default 96), `--timeout
+    5-600` seconds, and `--json` (`schema_version=1`, `command="bench"`).
+    Unreachable/failed checks exit 1; health failure makes no completion
+    request; `/metrics` failure is non-fatal. It never starts/stops the VM and
+    makes no `colab sessions`/`usage` calls, but the small completion does use
+    GPU time (on paid accounts that is metered).
+  - TUI home now shows `8 Speed check (light benchmark)`; it runs the same
+    light benchmark in a worker when the session is `READY`/live and shows
+    reachability, engine state/context, TTFT, decode tok/s and token count in
+    the `NOTICE` section. It refuses to run while stopped/starting/stopping
+    and never starts or stops the session.
 - Time inputs now accept hours and mixed duration forms (`1h`, `2h`, `1.5h`,
   `90m`, `1h30m`, `7d`; `45m`/`2700s` for second-valued settings) in
   interactive setup idle/wall prompts, `setup --idle-min`/`--max-session-min`,
