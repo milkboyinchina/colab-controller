@@ -533,7 +533,7 @@ Six settings are traps; the example comments each one:
 | `POLY_REF` | Default `latest-release` pins the latest stable PolyStrata release so setup downloads its matching ready-made `strata-poly` engine; `main` can be ahead of the release asset and fall back to a slow local compile. |
 | `POLY_KV` | The engine default is `int8`, not `q8_0`. Omitting it silently changes the cache format. |
 | `POLY_MODEL` | Must be valid **for** `POLY_FAMILY`. The installer accepts a union of tokens, so a mismatch only fails after the download starts. |
-| `OVERRIDE_SHA256` | An override with no resolvable checksum is **refused**, not silently accepted. With it empty, bootstrap resolves `SHA256SUMS.txt`, `SHA256SUMS`, or the file's Hugging Face LFS SHA-256. See [MODELS.md](MODELS.md#using-your-own-model) for using your own model, compatible uncensored/abliterated fine-tunes and `OVERRIDE_VARIANT` syntax. |
+| `OVERRIDE_SHA256` | An override with no resolvable checksum is **refused**, not silently accepted. With it empty, bootstrap resolves `SHA256SUMS.txt`, `SHA256SUMS`, or the file's Hugging Face LFS SHA-256. See [MODELS.md](MODELS.md#using-your-own-model-of-choice) for using uncurated Hugging Face models, your own model, compatible uncensored/abliterated fine-tunes and `OVERRIDE_VARIANT` syntax. |
 | `TUNNEL_PORT` | Fixed on purpose: rendered client configs point at it. If it is busy, `up` fails rather than moving it. |
 
 `setup`, `config set` and preflight validate bounds: `POLY_CONTEXT`/`FREE_CONTEXT`
@@ -596,22 +596,26 @@ abliterated community fine-tunes (Qwen4, Inkling, LFM2.5, Qwen3.6, Ornith,
 Gemma 4) with overlay configuration are in the
 [uncensored / abliterated section](MODELS.md#uncensored--abliterated-models).
 
-## Using your own model
+## Using your own model of choice
 
 `colabctl setup` only lists the curated `KNOWN_MODELS` choices. You can still
-run your own same-architecture fine-tune, quantization or abliterated model
-with the **custom trunk overlay**:
+run **existing Hugging Face ready-made GGUF models we did not curate** as well
+as your own fine-tune, quantization or abliterated model with the **custom
+trunk overlay**:
 
-1. Configure the closest same-architecture base family/tier with `setup`
-   (for example `--plan paid-t4 --family qwen36 --model UD-Q2_K_XL` or
+1. Check the GGUF's architecture matches a supported base family (see
+   [MODELS.md](MODELS.md#using-your-own-model-of-choice)) and choose that base
+   family/tier with `setup` (for example
+   `--plan paid-t4 --family qwen36 --model UD-Q2_K_XL` or
    `--plan free --model inkling/UD-Q2_K_XL`).
-2. Put your GGUF in a Hugging Face repository (private/gated repositories need
-   `HF_TOKEN` in `colab.env`).
+2. Point at the Hugging Face repository containing the ready-made GGUF
+   (`owner/repo`); private/gated repositories need `HF_TOKEN` in `colab.env`.
 3. Edit `colab.env` directly — `OVERRIDE_*` keys are not in `config set`'s
    allowlist — setting `OVERRIDE_HF_REPO`, `OVERRIDE_VARIANT` (path prefix or
    filename/quant selector such as `Q4_K_M`), and optionally
    `OVERRIDE_SHA256` (empty means resolve from `SHA256SUMS.txt`,
-   `SHA256SUMS`, or HF LFS metadata; unresolved checksums are refused).
+   `SHA256SUMS`, or HF LFS metadata; unresolved checksums are refused; pin the
+   hash for uncurated repos whose files may change).
 4. Run `./colabctl doctor` then `./colabctl start`. Bootstrap resolves the
    file, verifies SHA-256 before replacing anything, keeps the official file
    as `*.gguf.official`, and logs the result; check `./colabctl logs` if needed.
@@ -625,9 +629,9 @@ in `colab.env`; `setup`/`config set` intentionally reject names outside the
 built-in list. Local GGUF files on your computer are not uploaded by
 bootstrap — host them on Hugging Face for the overlay, or copy them to the VM
 and run PolyStrata manually via `colabctl shell`. Full step-by-step
-instructions (including multi-shard Qwen4 rules, checksum commands, examples
-and caveats) are in
-**[MODELS.md](MODELS.md#using-your-own-model)**.
+instructions (including compatible uncurated Hugging Face models, multi-shard
+Qwen4 rules, checksum commands, examples and caveats) are in
+**[MODELS.md](MODELS.md#using-your-own-model-of-choice)**.
 
 ## What `up` does
 

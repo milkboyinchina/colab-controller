@@ -11,8 +11,9 @@ before editing `POLY_MODEL`.
 > engine/model support, releases, files, checksums, names and licences at any
 > time without notice. Fit, speed, residency, cost and behavior can differ;
 > verify current Colab pricing/terms and model licences before relying on
-> them. For using your own model or fine-tune, see
-> [MODELS.md](MODELS.md#using-your-own-model).
+> them. For using existing uncurated Hugging Face models or your own
+> model/fine-tune, see
+> [MODELS.md](MODELS.md#using-your-own-model-of-choice).
 
 Everything here traces to one of three sources, marked throughout:
 

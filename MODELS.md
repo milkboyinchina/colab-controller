@@ -4,7 +4,8 @@ This is the setup-focused list of models `colabctl setup` offers and that the
 harness validates through `KNOWN_MODELS`. For measured throughput, residency,
 offloading and the GPU ladder, see **[TIERS.md](TIERS.md)**; for setup and
 operations, see **[README.md](README.md)**. For using your own fine-tune,
-quantization or another model, see [Using your own model](#using-your-own-model).
+quantization, an uncurated Hugging Face model or another model, see
+[Using your own model of choice](#using-your-own-model-of-choice).
 
 > **No measurement guarantee / upstream changes:** nothing in this repository is
 > a guarantee or commitment. Download sizes, fit estimates, speeds, residency,
@@ -315,66 +316,91 @@ OVERRIDE_VARIANT=Q4_K_M
 - **Ornith 1.5 122B uncensored**: 122B-class model; does not fit Colab.
 - **Flint / GLM / DeepSeek / Clover / Groot / Kolibri fine-tunes**: not in this
   harness's `KNOWN_MODELS` setup families; if upstream PolyStrata's `setup.sh`
-  supports the family you want, see [Using your own model](#using-your-own-model)
-  for manual `POLY_FAMILY`/`POLY_MODEL` configuration.
+  supports the family you want, see
+  [Using your own model of choice](#using-your-own-model-of-choice) for manual
+  `POLY_FAMILY`/`POLY_MODEL` configuration.
 - **Qwen4 single-file all-in-one uncensored repos** (for example
   `OpenUncensored/...`, `HauhauCS/...`, `orcarouter/Qwen4-...-GGUF`,
   `AtomicChat/...`): their layout replaces both shards at once and is not
   compatible with the harness's shard-1 overlay; use the shard-based repos
   above.
 
-## Using your own model
+## Using your own model of choice
 
-`colabctl setup` only offers the curated `KNOWN_MODELS` list. There are three
-ways to run your own model; choose the one that matches what you have.
+`colabctl setup` only offers the curated `KNOWN_MODELS` list. You can still run
+**existing Hugging Face ready-made GGUF models that we did not curate** —
+community fine-tunes, abliterated/uncensored models, alternative quantizations,
+or newer models of a supported architecture — as well as your own model. There
+are three ways; choose the one that matches what you have.
 
-### A. Same-architecture GGUF (your fine-tune, abliterated model or own quantization) — recommended
+### A. Existing Hugging Face or your own same-architecture GGUF — recommended
 
 This uses the **custom / abliterated trunk overlay** described above and works
-for single-file families (`inkling`, `lfm25`, `qwen36`, `ornith`, `gemma4`) and
-for shard 1 of the 2-shard Qwen4 families (`qwen4`, `qwen4-gsq`).
+for public/private Hugging Face GGUFs we did not curate, your own uploaded GGUF,
+and the uncensored/abliterated options listed above. It supports single-file
+families (`inkling`, `lfm25`, `qwen36`, `ornith`, `gemma4`) and shard 1 of the
+2-shard Qwen4 families (`qwen4`, `qwen4-gsq`).
+
+**Before configuring, check compatibility:**
+
+- Find the model's architecture (`general.architecture` in the GGUF metadata or
+  the model card) and match it to a supported base family; do not assume a
+  model is compatible from its name alone. `qwen4exp` → `qwen4`/`qwen4-gsq`,
+  `qwen35moe` → `qwen36`/`ornith`, `inkling2_loop` → `inkling`, `lfm2moe` →
+  `lfm25`, `gemma4` → `gemma4`.
+- Check the repository has a GGUF file (not only safetensors), its quant size
+  against RAM/VRAM/context limits above, its shard layout, licence and any
+  tokenizer/chat-template/draft-model or KV-format differences. Repositories
+  that only publish `.strata` files or single-file all-in-one Qwen4 repos do
+  not work with this overlay.
+- Check the upstream PolyStrata `docs/models/*.md` and model card for caveats;
+  outside the curated list, compatibility/quality/speed are unverified here.
 
 1. **Configure the closest same-architecture base family/tier with setup.**
    PolyStrata needs its matching engine, tokenizer, shared table/PLE, draft
    model and run config; the overlay only swaps the model weights.
 
    ```sh
-   # Example: your own Qwen3.6 GGUF
+   # Example: an existing or your own Qwen3.6 GGUF
    ./colabctl setup --plan paid-t4 --family qwen36 --model UD-Q2_K_XL --context 65536
 
-   # Example: Free-shaped Inkling fine-tune
+   # Example: Free-shaped Inkling/fine-tune base
    ./colabctl setup --plan free --model inkling/UD-Q2_K_XL
    ```
 
-   Choose a base whose architecture matches your file:
-   `qwen4exp` for `qwen4`/`qwen4-gsq`, `qwen35moe` for `qwen36`/`ornith`,
-   `inkling2_loop` for `inkling`, `lfm2moe` for `lfm25`, `gemma4` for `gemma4`.
    For `qwen4`/`qwen4-gsq`, your file must be a compatible shard 1; shard 2
-   (the shared PLE / n-gram table) stays from the base model.
+   (the shared PLE / n-gram table) stays from the base model. For single-file
+   families the whole model file is replaced.
 
-2. **Put the GGUF in a Hugging Face repository.** Public repositories work as
-   is; private or gated repositories need `HF_TOKEN` in `colab.env` (or the
-   environment). The repository can have one `.gguf` or several quant files:
-   `OVERRIDE_VARIANT` selects one by directory/path prefix
+2. **Point at the Hugging Face repository.** Use the repository id
+   `owner/repo` (the suffix of the Hugging Face URL), not a full URL. Public
+   repositories work as is; private or gated repositories need `HF_TOKEN` in
+   `colab.env` (or the environment). The repository can have one `.gguf` or
+   several quant files: `OVERRIDE_VARIANT` selects one by directory/path prefix
    (`unsloth/UD-Q2_K_XL`) or by filename/quant token (`Q4_K_M`, `IQ2_S`). If
-   several files match, resolution fails safely instead of guessing.
+   several files match, resolution fails safely instead of guessing; narrow it
+   with a token from the listed filenames.
 
    You can check resolution and checksum lookup on the host with read-only
    metadata (no weights are downloaded):
 
    ```sh
    PYTHONDONTWRITEBYTECODE=1 python3 -B remote/patch_config.py resolve \
-     --repo your-account/your-model-GGUF --variant Q4_K_M
+     --repo some-org/some-ready-model-GGUF --variant Q4_K_M
    PYTHONDONTWRITEBYTECODE=1 python3 -B remote/patch_config.py sha \
-     --repo your-account/your-model-GGUF \
-     --path your-model-Q4_K_M.gguf
+     --repo some-org/some-ready-model-GGUF \
+     --path some-model-Q4_K_M.gguf
    ```
+
+   The uncensored/abliterated section above is a curated subset of ready-made
+   Hugging Face GGUFs with verified example overlay settings; the same procedure
+   applies to any other uncurated Hugging Face GGUF of a matching architecture.
 
 3. **Edit `colab.env` directly** (`OVERRIDE_*` keys are deliberately not in
    `config set`'s allowlist):
 
    ```ini
-   OVERRIDE_HF_REPO=your-account/your-model-GGUF
+   OVERRIDE_HF_REPO=some-org/some-ready-model-GGUF
    OVERRIDE_VARIANT=Q4_K_M
    OVERRIDE_SHA256=
    OVERRIDE_ALLOW_UNVERIFIED=false
@@ -388,7 +414,8 @@ for shard 1 of the 2-shard Qwen4 families (`qwen4`, `qwen4-gsq`).
      metadata. If none exists (or you want to pin a specific hash), paste the
      `sha256sum` of your file into `OVERRIDE_SHA256`. With no checksum the
      override is refused unless you explicitly accept the risk with
-     `OVERRIDE_ALLOW_UNVERIFIED=true` (not recommended).
+     `OVERRIDE_ALLOW_UNVERIFIED=true` (not recommended). Pinning the checksum
+     protects you if an uncurated repository's `main` branch changes later.
    - `KEEP_ORIGINAL=true` keeps the official first shard as
      `*.gguf.official` on the VM; `false` skips that backup to save disk.
 
@@ -405,7 +432,9 @@ for shard 1 of the 2-shard Qwen4 families (`qwen4`, `qwen4-gsq`).
    `override installed`, and keeps the official file when `KEEP_ORIGINAL=true`.
    A bad checksum or unresolved variant aborts before the engine starts. The
    base model is still downloaded first by PolyStrata `setup.sh`; the override
-   adds its own download/disk cost.
+   adds its own download/disk cost. `doctor` checks config shape, not whether an
+   uncurated model actually fits or runs; confirm readiness from Start/`logs`
+   and test the endpoint before relying on it.
 
 5. **Switch or revert.** Each Start provisions a fresh ephemeral VM. To go back
    to the official model, clear `OVERRIDE_HF_REPO`, `OVERRIDE_VARIANT` and
@@ -453,7 +482,8 @@ POLY_MTP=on                  # set off if the model has no compatible MTP/draft
 PolyStrata's `--gguf-dir` / `--custom-gguf` flags. Options are:
 
 - Upload the GGUF to a Hugging Face repository (private/gated is fine with
-  `HF_TOKEN`) and use path A above; or
+  `HF_TOKEN`) and use path A above (including for existing uncurated Hugging
+  Face GGUFs); or
 - Copy it to the VM yourself and run PolyStrata's own `setup.sh --gguf-dir` /
   `--custom-gguf` and engine commands manually via `colabctl shell`. That is
   outside `colabctl`'s managed Start/health/tunnel path, so you must manage
@@ -461,8 +491,8 @@ PolyStrata's `--gguf-dir` / `--custom-gguf` flags. Options are:
   / `colab usage`) before leaving the VM.
 
 In all cases, model files and licences are your responsibility; review the
-model card and licence, and never assume a community model performed like the
-numbers in this repository.
+model card and licence, and never assume an uncurated Hugging Face model or a
+community fine-tune performed like the numbers in this repository.
 
 ## Choosing and changing models
 

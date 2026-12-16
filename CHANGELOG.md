@@ -18,10 +18,12 @@ own additive `schema_version`.
   covering Qwen4 (GSQ-RCO/Unsloth shard overlays), Inkling 2 Mini, LFM2.5,
   Qwen3.6, Ornith 1.5 and Gemma 4, with sizes, fit/free-shaped notes, licence/
   KV/MTP caveats, overlay examples and explicitly unsupported layouts.
-- Added **Using your own model** instructions (`MODELS.md`, summarized in
-  `README.md`): same-architecture fine-tune/quantization via the `OVERRIDE_*`
-  trunk overlay, manual `POLY_FAMILY`/`POLY_MODEL` config for upstream
-  PolyStrata families not in `KNOWN_MODELS`, and local GGUF options/caveats.
+- Added **Using your own model of choice** instructions (`MODELS.md`,
+  summarized in `README.md`): existing uncurated Hugging Face ready-made GGUFs
+  as well as own fine-tune/quantization via the `OVERRIDE_*` trunk overlay
+  (compatibility checks, HF repo/private `HF_TOKEN`, variant/checksum rules),
+  manual `POLY_FAMILY`/`POLY_MODEL` config for upstream PolyStrata families not
+  in `KNOWN_MODELS`, and local GGUF options/caveats.
 - Added an explicit **no measurement guarantee / upstream changes** disclaimer
   to `README.md`, `MODELS.md`, `TIERS.md` and `REQUIREMENTS.md`: measurements,
   speeds, fits, CU costs/rates, GPU power caps, VM specs, quotas and upstream
