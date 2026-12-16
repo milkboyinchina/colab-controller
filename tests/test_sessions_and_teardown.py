@@ -115,6 +115,8 @@ class BaseCase(unittest.TestCase):
         self.mod = load_colabctl()
         self.mod.ROOT = self.root
         self.mod.ENV_FILE = self.root / "colab.env"
+        self.mod.ENV_FILE.write_text("COLAB_SESSION=qwen4-t4\n",
+                                     encoding="utf-8")
         self.mod.ENV_EXAMPLE = REPO / "colab.env.example"
         self.mod.STATE = self.root / "state"
         self.mod.TELEMETRY = self.root / "telemetry"
@@ -172,6 +174,11 @@ class BaseCase(unittest.TestCase):
 
 
 class ParseSessionsTests(BaseCase):
+    def test_example_default_session_name_is_neutral(self):
+        env = self.mod.parse_env(REPO / "colab.env.example")
+        self.assertEqual(env["COLAB_SESSION"], "colab-gpu")
+        self.assertNotIn("qwen", env["COLAB_SESSION"])
+
     def test_bracketed_line_and_orphan_assignment(self):
         text = (
             "[qwen4-t4] ep-1 | Hardware: T4 | Shape: Standard | Variant: GPU\n"

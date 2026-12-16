@@ -508,8 +508,10 @@ def validate_config_value(key: str, value, known_keys=None) -> str:
 
     if key == "COLAB_SESSION":
         val = raw.strip()
-        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", val):
-            raise SetupError("COLAB_SESSION must be a simple session name")
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", val):
+            raise SetupError(
+                "COLAB_SESSION must be a simple session name "
+                "(letters/digits/._-, max 64 chars)")
         return val
 
     if key == "POLY_REPO":

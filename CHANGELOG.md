@@ -8,6 +8,14 @@ own additive `schema_version`.
 
 ### Added
 
+- Neutral default Colab session name: `colab.env.example` now defaults
+  `COLAB_SESSION=colab-gpu` instead of model-specific `qwen4-t4` (existing
+  configs keep their value until changed). TUI Settings `7` → `1 Account type
+  / GPU` shows the current session name and adds `4 Change session name`
+  (validated simple name, max 64 chars; custom text input, review diff and
+  apply via `config apply --json`); the name can also be changed with
+  `colabctl config set COLAB_SESSION=my-name` or `colab.env`, and applies to
+  the next Start (stop an old-name session before renaming).
 - TUI chat readability and scrollback:
   - Streamed response/reasoning chunks now append to the current line (breaking
     only on actual model newlines) instead of putting every few words on a new

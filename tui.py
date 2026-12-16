@@ -47,6 +47,7 @@ APP_LOCK_NAME = "app-instance.lock"
 MAX_INPUT_CHARS = 2000
 MAX_SCROLLBACK_LINES = 200
 MAX_SCROLLBACK_CHARS = 80000
+DEFAULT_SESSION_NAME = "colab-gpu"
 MAX_CHAT_RESPONSE_CHARS = 24000
 MAX_CHAT_REQUEST_BYTES = 64 * 1024
 MAX_CHAT_LINE_BYTES = 64 * 1024
@@ -772,6 +773,15 @@ def _tui_parse_budget_input(text) -> tuple:
     if soft > hard:
         raise ValueError("soft CU budget must not exceed hard CU budget")
     return soft, hard
+
+
+def _tui_parse_session_input(text) -> str:
+    value = str(text).strip()
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", value):
+        raise ValueError(
+            "session name must start with a letter/digit and use letters, "
+            "digits, '.', '_' or '-' (max 64 characters)")
+    return value
 
 
 def _tui_parse_overlay_input(text) -> tuple:
@@ -3675,6 +3685,8 @@ class TuiApp:
             "plan": plan_key,
             "tier": tier,
             "gpu": gpu,
+            "session": str(pick(settings.get("COLAB_SESSION"),
+                                default=DEFAULT_SESSION_NAME)).strip(),
             "family": family,
             "model": model,
             "context": context,
@@ -3735,6 +3747,7 @@ class TuiApp:
         return {
             "TIER": orig["tier"],
             "COLAB_GPU": orig["gpu"],
+            "COLAB_SESSION": str(orig.get("session") or DEFAULT_SESSION_NAME),
             "COLAB_HIGH_MEM": "true" if orig["tier"] == "pro" else "false",
             "FREE_FAMILY": free_family,
             "FREE_MODEL": free_model,
@@ -3758,6 +3771,7 @@ class TuiApp:
         result = {
             "TIER": draft["tier"],
             "COLAB_GPU": draft["gpu"],
+            "COLAB_SESSION": str(draft.get("session") or DEFAULT_SESSION_NAME),
             "COLAB_HIGH_MEM": "true" if draft["tier"] == "pro" else "false",
             f"{prefix}_FAMILY": draft["family"],
             f"{prefix}_MODEL": draft["model"],
@@ -3824,6 +3838,7 @@ class TuiApp:
             "settings_caps_custom": "settings_caps",
             "settings_context_custom": "settings_context",
             "settings_budget_custom": "settings_budget",
+            "settings_session_custom": "settings_account",
             "settings_account": "settings",
             "settings_family": "settings",
             "settings_context": "settings",
@@ -3964,6 +3979,18 @@ class TuiApp:
     def _settings_text_submit(self, raw: str) -> None:
         text = str(raw).strip()
         draft = self.settings_draft
+        if self.screen == "settings_session_custom":
+            try:
+                session = _tui_parse_session_input(text)
+            except ValueError as exc:
+                self._set_notice(f"Session name not changed: {exc}.", "warning")
+                return
+            draft["session"] = session
+            self._settings_notify_draft(
+                f"Session name set to {session} (applies to the next Start; "
+                "stop an existing old-name session first). Choose 6 Review & "
+                "apply to save.")
+            return
         if self.screen == "settings_caps_custom":
             try:
                 idle, wall = _tui_parse_caps_input(text)
@@ -4209,7 +4236,8 @@ class TuiApp:
             self._settings_cancel()
             return
         if self.screen in ("settings_caps_custom", "settings_context_custom",
-                           "settings_budget_custom", "settings_overlay_custom"):
+                           "settings_budget_custom", "settings_overlay_custom",
+                           "settings_session_custom"):
             self._handle_settings_text_key(ch)
             return
         if ch in ("b", "B"):
@@ -4257,6 +4285,11 @@ class TuiApp:
                 self._settings_choose_plan("paid-t4")
             elif ch == "3":
                 self._settings_choose_plan("paid-l4")
+            elif ch == "4":
+                self._settings_open_text_screen(
+                    "settings_session_custom",
+                    "Enter a Colab CLI session name (letters/digits/._-, max "
+                    "64). Neutral default: colab-gpu.")
             return
         if self.screen == "settings_family":
             draft = self.settings_draft or {}
@@ -4378,7 +4411,8 @@ class TuiApp:
             self._settings_cancel()
             return
         if self.screen in ("settings_caps_custom", "settings_context_custom",
-                           "settings_budget_custom", "settings_overlay_custom"):
+                           "settings_budget_custom", "settings_overlay_custom",
+                           "settings_session_custom"):
             if lower == "":
                 self._settings_back()
                 return
@@ -4417,6 +4451,13 @@ class TuiApp:
                     self.screen = "settings_review"
             return
         if self.screen == "settings_account":
+            if lower in ("4", "session", "name", "session-name",
+                         "session_name"):
+                self._settings_open_text_screen(
+                    "settings_session_custom",
+                    "Enter a Colab CLI session name (letters/digits/._-, max "
+                    "64). Neutral default: colab-gpu.")
+                return
             mapping = {"1": "free", "free": "free",
                        "2": "paid-t4", "paid-t4": "paid-t4", "t4": "paid-t4",
                        "3": "paid-l4", "paid-l4": "paid-l4", "l4": "paid-l4"}
@@ -4424,8 +4465,9 @@ class TuiApp:
             if plan_key:
                 self._settings_choose_plan(plan_key)
             else:
-                self._set_notice("Choose 1 Free-shaped, 2 Paid T4, 3 Paid L4.",
-                                 "warning")
+                self._set_notice(
+                    "Choose 1 Free-shaped, 2 Paid T4, 3 Paid L4, or 4 "
+                    "Session name.", "warning")
             return
         if self.screen == "settings_family":
             draft = self.settings_draft or {}
@@ -5925,6 +5967,10 @@ class TuiApp:
                 "Account:", f"{plan_info['label']} — {plan_info['detail']}",
                 cols, group="normal")
             body += self._field_entries(
+                "Session:", f"{draft['session']} — Colab CLI session name "
+                "(change in 1 Account type / GPU; applies next Start)", cols,
+                group="normal")
+            body += self._field_entries(
                 "Model:", f"{draft['family']} / {draft['model']} @ context "
                 f"{self._settings_context_text(draft['context'])}", cols,
                 group="essential")
@@ -5969,6 +6015,10 @@ class TuiApp:
             body += self._field_entries(
                 "Current:", TUI_PLANS[draft["plan"]]["label"], cols,
                 group="normal")
+            body += self._field_entries(
+                "Session:", f"{draft['session']} — Colab CLI session name "
+                f"(default {DEFAULT_SESSION_NAME}, not tied to a model)",
+                cols, group="normal")
             rows = []
             for idx, key in enumerate(("free", "paid-t4", "paid-l4"), 1):
                 info = TUI_PLANS[key]
@@ -5978,13 +6028,38 @@ class TuiApp:
                 body += self._indented_entries(
                     f"{idx} {info['label']}{mark} — {info['detail']}",
                     cols, indent=2, group="essential")
+            body += self._indented_entries(
+                "4 Change session name — Colab CLI session name (simple "
+                "letters/digits/._-; neutral default colab-gpu; applies to "
+                "next Start; stop an old-name session first)",
+                cols, indent=2, group="essential")
             body.append(("", "  b Back to settings   Esc Cancel all changes",
                          "essential"))
             return self._settings_screen(
                 "SETTINGS — ACCOUNT / GPU", body, cols,
-                how_ansi="How: type 1-3; b = back; Esc = cancel all changes.",
-                how_plain=("How: type 1-3 (or free/paid-t4/paid-l4), b/back, "
-                           "or esc/cancel, then press Enter."))
+                how_ansi="How: type 1-4; b = back; Esc = cancel all changes.",
+                how_plain=("How: type 1-4 (or free/paid-t4/paid-l4/session), "
+                           "b/back, or esc/cancel, then press Enter."))
+        if self.screen == "settings_session_custom":
+            body = []
+            body += self._field_entries(
+                "Current:", draft["session"], cols, group="normal")
+            body += self._field_entries(
+                "Format:", "simple name: starts with letter/digit then "
+                "letters/digits/._- (max 64 chars); used by `colab ssh -s "
+                "NAME` and `colab stop -s NAME`", cols, group="normal")
+            body += self._field_entries(
+                "Notes:", "Default is neutral colab-gpu (not tied to a model "
+                "or GPU). The change applies to the next Start; it does not "
+                "rename an already-running old session — stop that session "
+                "first.", cols, group="normal")
+            return self._settings_screen(
+                "SETTINGS — SESSION NAME", body, cols,
+                how_ansi=("How: type a session name; Enter = apply; Backspace "
+                          "= edit; empty Enter = back; Esc = cancel all changes."),
+                how_plain=("How: type a session name then press Enter (empty "
+                           "Enter = back); Esc/cancel discards all changes."),
+                text_input=True)
         if self.screen == "settings_family":
             families = self._settings_families()
             overlay_active = bool(draft.get("override_repo"))
@@ -6369,6 +6444,8 @@ class TuiApp:
         body += self._field_entries(
             "Account:", TUI_PLANS[draft["plan"]]["label"], cols,
             group="normal")
+        body += self._field_entries(
+            "Session:", draft["session"], cols, group="normal")
         body += self._field_entries(
             "Model:", f"{draft['family']} / {draft['model']} @ context "
             f"{self._settings_context_text(draft['context'])}", cols,

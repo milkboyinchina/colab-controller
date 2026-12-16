@@ -6988,6 +6988,10 @@ def cmd_selftest(args) -> int:
               len(chat_wrapped) > 1 and
               all(len(line) <= 40 for line in chat_wrapped) and
               chat_wrapped[1].startswith(" " * len("assistant> ")))
+        check("neutral default session name and TUI session-name parser",
+              _DEFAULTS.get("COLAB_SESSION") == "colab-gpu" and
+              tu._tui_parse_session_input("colab-gpu") == "colab-gpu" and
+              tu.DEFAULT_SESSION_NAME == "colab-gpu")
         free_big = {"plan": "free", "gpu": "T4", "family": "inkling",
                     "model": "UD-Q4_K_XL", "context": 32768}
         check("tui allows >VRAM models that fit combined memory with warning",

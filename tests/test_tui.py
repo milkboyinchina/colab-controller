@@ -754,6 +754,81 @@ class SettingsActionTests(TuiBase):
         self.assertIsNone(app.settings_draft)
         self.assertIn("Settings cancelled", app.notice)
 
+    def test_settings_session_name_custom_input_and_apply(self):
+        self.assertEqual(tui._tui_parse_session_input("colab-gpu"),
+                         "colab-gpu")
+        self.assertEqual(tui._tui_parse_session_input("my_gpu.1"),
+                         "my_gpu.1")
+        for bad in ("", "-bad", "has space", "qwen/slash", "a" * 65):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    tui._tui_parse_session_input(bad)
+
+        app, runner = self._stopped_app()
+        runner.responses[("config", "apply", "--json")] = {
+            "schema_version": 1, "command": "config", "action": "apply",
+            "applied": True, "changed": True, "created": False,
+            "backup_created": True,
+            "keys": ["COLAB_SESSION"], "file": "colab.env",
+        }
+        app.handle_input_chunk("7")
+        self.assertIn("Session:", app.render())
+        app.handle_input_chunk("1")
+        self.assertEqual(app.screen, "settings_account")
+        account_text = app.render()
+        self.assertIn("qwen4-t4", account_text)
+        self.assertIn("4 Change session name", account_text)
+        app.handle_input_chunk("4")
+        self.assertEqual(app.screen, "settings_session_custom")
+        self.assertIn("SETTINGS — SESSION NAME", app.render())
+        self.assertIn("not tied to a model", app.render())
+        app.handle_input_chunk("bad name")
+        app.handle_input_chunk("\r")
+        self.assertEqual(app.screen, "settings_session_custom")
+        self.assertIn("Session name not changed", app.notice)
+        app.handle_input_chunk("colab-gpu")
+        app.handle_input_chunk("\r")
+        self.assertEqual(app.screen, "settings")
+        self.assertEqual(app.settings_draft["session"], "colab-gpu")
+        self.assertIn("Session name set to colab-gpu", app.notice)
+        self.assertIn("Session:", app.render())
+        app.handle_input_chunk("6")
+        review = app.render()
+        self.assertIn("COLAB_SESSION: qwen4-t4 -> colab-gpu", review)
+        app.handle_input_chunk("y")
+        self.assertTrue(app.pump_until(
+            lambda: not app.settings_apply_in_progress and
+            app.screen == "home"))
+        payloads = [json.loads(text) for args, text in runner.json_inputs
+                    if args == ("config", "apply", "--json")]
+        self.assertEqual(len(payloads), 1)
+        self.assertEqual(payloads[0]["updates"]["COLAB_SESSION"], "colab-gpu")
+
+        # Plain mode supports the same session-name screen and empty Enter
+        # backs out; a config without COLAB_SESSION falls back to the neutral
+        # name colab-gpu.
+        term = fakes.FakeTerminal(ansi=False, size=(100, 40))
+        runner2 = fakes.ScriptedRunner(dict(self.default_responses))
+        runner2.responses[("status", "--json")] = status_doc(
+            state="STOPPED", live=False)
+        cfg_doc = config_doc()
+        cfg_doc["settings"].pop("COLAB_SESSION", None)
+        runner2.responses[("config", "--json")] = cfg_doc
+        plain = self.make_app(runner=runner2, terminal=term)
+        self.refresh(plain)
+        plain.handle_input_chunk("7\n1\n")
+        self.assertEqual(plain.screen, "settings_account")
+        self.assertIn("colab-gpu", plain.render())
+        plain.handle_input_chunk("4\n")
+        self.assertEqual(plain.screen, "settings_session_custom")
+        plain.handle_input_chunk("my-gpu\n")
+        self.assertEqual(plain.screen, "settings")
+        self.assertEqual(plain.settings_draft["session"], "my-gpu")
+        plain.handle_input_chunk("1\n4\n")
+        self.assertEqual(plain.screen, "settings_session_custom")
+        plain.handle_input_chunk("\n")  # empty Enter goes back
+        self.assertEqual(plain.screen, "settings_account")
+
     def test_settings_model_catalog_covers_known_models_and_overlays(self):
         import setup_wizard as sw
         for family, models in sw.KNOWN_MODELS.items():

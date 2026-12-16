@@ -756,6 +756,9 @@ UI `tui.py` / `colabctl app`.
   copies model/log/status text. The Settings action (`7`) opens native
   sectioned TUI screens for account/plan/GPU, model family/model/overlay,
   context, CU budget and idle/wall caps, styled like the rest of the TUI.
+  Account/GPU also displays the Colab CLI session name and offers `4 Change
+  session name` (`COLAB_SESSION`, validated simple name, max 64 chars; default
+  neutral `colab-gpu` independent of model/GPU; applies to next Start).
   Model menus cover every curated family/tier in `MODELS.md` for both
   Free-shaped and paid plans with concise size/status notes and n/p pagination
   on short terminals, plus the uncensored/abliterated overlay catalog (`u`), a

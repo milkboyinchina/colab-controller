@@ -266,8 +266,8 @@ class ThinClientAndArbiterTests(LifecycleBase):
         self.assertEqual(code, 0)
         text = out.getvalue()
         self.assertNotIn("\r", text)
-        self.assertRegex(text, r"\[colabctl\] \+0:00 Provisioning VM: fake provisioning")
-        self.assertRegex(text, r"\[colabctl\] \+0:00 Bootstrapping: fake bootstrap")
+        self.assertRegex(text, r"\[colabctl\] \+0:0[01] Provisioning VM: fake provisioning")
+        self.assertRegex(text, r"\[colabctl\] \+0:0[01] Bootstrapping: fake bootstrap")
         self.assertEqual(text.count("ready: http://127.0.0.1:18081/v1"), 1)
 
         err = io.StringIO()

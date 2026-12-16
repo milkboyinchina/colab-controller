@@ -96,7 +96,7 @@ class StatusContractTests(BaseCase):
                 contextlib.redirect_stdout(out):
             code = self.mod.main(["status"])
         expected = (
-            "session      qwen4-t4: running\n"
+            "session      colab-gpu: running\n"
             "tunnel       up (pid 123)\n"
             "engine       idle  ctx=65536  requests=3\n"
             "vram         1000 / 15360 MiB (6.5%)\n"
@@ -1284,7 +1284,7 @@ class JournalAndContractsTests(BaseCase):
             if args[0] == "sessions":
                 return subprocess.CompletedProcess(
                     args, 0,
-                    "[qwen4-t4] ep-1 | Hardware: T4 | Shape: Standard | Variant: GPU\n",
+                    "[colab-gpu] ep-1 | Hardware: T4 | Shape: Standard | Variant: GPU\n",
                     "")
             if args[0] == "usage":
                 out = (_s("Current ", "balance: ", "5.00", " compute units\n")

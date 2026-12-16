@@ -548,6 +548,14 @@ OpenAI-compatible client at the rendered URL. When you are done:
 missing key is never an error. The example is also the schema: `doctor` reports
 unknown keys and syntax errors, so a typo surfaces instead of silently defaulting.
 
+`COLAB_SESSION` defaults to the neutral name **`colab-gpu`** (not tied to a
+model or GPU, so running Inkling/LFM/etc. is not labeled `qwen4-t4`). Change it
+with TUI Settings `7` → `1 Account type / GPU` → `4 Change session name`,
+`./colabctl config set COLAB_SESSION=my-name`, or by editing `colab.env`; it
+applies to the next Start. An existing local `colab.env` that already has
+`COLAB_SESSION=qwen4-t4` keeps that value until changed. Stop an existing
+session before renaming it (the setting does not rename a live runtime).
+
 Six settings are traps; the example comments each one:
 
 | Key | Trap |
@@ -817,8 +825,11 @@ Screens/actions:
   still be active” with `colabctl down --all` guidance.
 - **Settings (action 7):** native TUI screens in the same sectioned
   style/`ACTION INPUT` box (no foreground setup wizard) for changing account
-  type (Free-shaped vs Paid T4/L4), model family/model, context, CU budget
-  and idle/wall caps. The model picker lists every family/tier in
+  type (Free-shaped vs Paid T4/L4), Colab CLI session name, model family/model,
+  context, CU budget and idle/wall caps. Account type / GPU also offers
+  `4 Change session name` (`COLAB_SESSION`; neutral default `colab-gpu`, not
+  tied to the model/GPU; applies to the next Start and does not rename an
+  already-running old session). The model picker lists every family/tier in
   [MODELS.md](MODELS.md) for both Free-shaped and paid plans, with its size
   and measured/upstream-estimated/unmeasured note (paginated with `n`/`p` on
   short terminals); the family screen also offers `u` for the curated
