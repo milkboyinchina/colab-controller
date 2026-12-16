@@ -381,7 +381,10 @@ class Terminal:
             return
         try:
             self._saved_attrs = termios.tcgetattr(self._in_fd)
-            tty.setraw(self._in_fd)
+            # cbreak: no echo/canonical line buffering, but keep OPOST+ONLCR
+            # output processing so '\n' moves to column 0. Raw mode disables
+            # OPOST and makes every screen line stair-step/garbled.
+            tty.setcbreak(self._in_fd)
         except (OSError, termios.error, ValueError):
             self._saved_attrs = None
 

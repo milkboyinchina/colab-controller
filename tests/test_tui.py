@@ -20,6 +20,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import termios
 import threading
 import time
 import unittest
@@ -354,6 +355,42 @@ class SanitizerAndTerminalTests(TuiBase):
             self.assertIn("colabctl stop", out)
             self.assertNotIn("\x1b[", out)
         self.assertFalse((REPO / "__pycache__").exists())
+
+    def test_terminal_enter_keeps_output_processing_so_newlines_render(self):
+        master, slave = os.openpty()
+        try:
+            saved = termios.tcgetattr(slave)
+            before = [list(part) if isinstance(part, list) else part
+                      for part in saved]
+            before[3] = before[3] | termios.OPOST | termios.ONLCR | \
+                termios.ECHO | termios.ICANON
+            termios.tcsetattr(slave, termios.TCSANOW, before)
+            with os.fdopen(os.dup(slave), "r", encoding="utf-8",
+                           errors="replace") as infile, \
+                    os.fdopen(os.dup(slave), "w", encoding="utf-8",
+                              errors="replace") as outfile:
+                term = tui.Terminal(stdin=infile, stdout=outfile,
+                                    env={"TERM": "xterm-256color"})
+                with mock.patch.object(tui.os, "get_terminal_size",
+                                       return_value=os.terminal_size((100, 40))):
+                    self.assertTrue(term.is_tty)
+                    self.assertTrue(term.ansi)
+                    term.enter()
+                    during = termios.tcgetattr(slave)
+                    lflag = during[3]
+                    self.assertTrue(lflag & termios.OPOST,
+                                    "OPOST must stay enabled in the TUI")
+                    self.assertTrue(lflag & termios.ONLCR,
+                                    "ONLCR must stay enabled so \\n becomes CRLF")
+                    self.assertFalse(lflag & termios.ECHO)
+                    self.assertFalse(lflag & termios.ICANON)
+                    term.leave()
+                    after = termios.tcgetattr(slave)
+                    self.assertTrue(after[3] & termios.OPOST)
+                    self.assertTrue(after[3] & termios.ONLCR)
+        finally:
+            os.close(master)
+            os.close(slave)
 
     def test_term_dumb_select_polling_never_blocks_input(self):
         r_fd, w_fd = os.pipe()
