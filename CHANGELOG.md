@@ -69,6 +69,16 @@ own additive `schema_version`.
 
 ### Changed
 
+- TUI home screen now has a `7 Settings (plan/GPU/model/limits)` action that
+  opens the existing interactive `colabctl setup --no-autostart` wizard in the
+  foreground to change account type, paid GPU, model/context, CU budget and
+  idle/wall caps, then returns and reloads config/status/cost/auth. It is
+  disabled while the session is live, starting/stopping or status has not
+  loaded yet, and uses the fixed-argv foreground allowlist.
+- Setup wizard TTY menus now include an `── INPUT ──` hint section
+  (`Up/Down or j/k move · 1-9 jump · Enter select · Esc cancel`) and plain
+  fallback output includes an explicit `INPUT: type a number ... and press
+  Enter.` instruction.
 - TUI home screen now includes an `ACTION INPUT` section with a clear
   instruction on how to choose an action (type a number/key; immediate in
   ANSI terminals, or press Enter in the plain fallback) and an

@@ -701,8 +701,14 @@ UI `tui.py` / `colabctl app`.
   verified teardown completes; navigation keys are ignored there. OSC 52 copy is
   explicit-only, requires `COLABCTL_OSC52=1/true/yes/on`, a known non-dumb
   `TERM`, and a validated `http://127.0.0.1:<port>/v1` endpoint; it never
-  copies model/log/status text. MVP has no Settings, remote log tail or
-  in-app diagnostics.
+  copies model/log/status text. The Settings action (`7`) opens the existing
+  interactive `colabctl setup --no-autostart` wizard in the foreground for
+  account/plan, GPU, model/context, CU budget and idle/wall caps changes; it
+  is allowed only when status is loaded and the session is stopped/not live
+  (or failed with no live session), reuses setup's prerequisite review,
+  diff/apply/backup flow, and reloads config/status/cost/auth when it exits.
+  There is no separate in-app config editor, remote log tail or in-app
+  diagnostics.
 - **Lifecycle progress (P3.3):** Start uses fixed-argv
   `start --json-events [--yes]` (paid `--yes` only after explicit TUI
   confirmation; Free omits it), Stop uses `stop --json`, and status/config/

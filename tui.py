@@ -104,6 +104,7 @@ CLI_ARGS_ALLOWLIST = (
     ("start", "--json-events", "--yes"),
     ("stop", "--json"),
     ("down", "--all", "--json"),
+    ("setup", "--no-autostart"),
 )
 
 _LOOPBACK_ENDPOINT_RE = re.compile(r"^http://127\.0\.0\.1:(\d{1,5})/v1$")
@@ -830,9 +831,10 @@ class SubprocessRunner:
 
     def run_foreground(self, args, timeout=None) -> int:
         values = validate_cli_args(args)
-        if values != ("auth", "--verify"):
-            raise CommandError("foreground execution only allows auth --verify",
-                               "NOT_ALLOWED")
+        if values not in (("auth", "--verify"), ("setup", "--no-autostart")):
+            raise CommandError(
+                "foreground execution only allows auth --verify or "
+                "setup --no-autostart", "NOT_ALLOWED")
         argv = [self.python, "-B", str(self.cli_path), *values]
         env = dict(self.env)
         env.setdefault("PYTHONDONTWRITEBYTECODE", "1")
@@ -1913,6 +1915,24 @@ class TuiApp:
             return "auth not verified"
         return None
 
+    def settings_disabled_reason(self) -> "str | None":
+        if self.start_in_progress:
+            return "start in progress"
+        if self.stop_in_progress:
+            return "stop in progress"
+        if not isinstance(self.status_doc, dict):
+            return "status not loaded yet"
+        state, _reason = self.status_summary()
+        if state in ("STARTING", "STOPPING"):
+            return f"session is {state}"
+        doc = self.status_doc if isinstance(self.status_doc, dict) else {}
+        session = doc.get("session") if isinstance(doc.get("session"), dict) else {}
+        if session.get("live"):
+            return "session is running"
+        if state not in ("STOPPED", "ERROR"):
+            return f"session state is {state}"
+        return None
+
     def format_cost_parts(self) -> tuple:
         """Return (summary, caveat) for the home-screen Cost field."""
         doc = self.cost_doc
@@ -2160,6 +2180,34 @@ class TuiApp:
         self._set_notice("Retrying read-only auth check (never launches OAuth)...",
                          "info")
         self._schedule_task("auth")
+
+    def open_settings(self) -> None:
+        reason = self.settings_disabled_reason()
+        if reason:
+            self._set_notice(
+                f"Settings unavailable: {reason}. Stop the session first; "
+                "account/GPU/model/limit changes apply to the next Start.",
+                "warning")
+            return
+        self.terminal.leave()
+        try:
+            self.terminal.write(
+                "\nOpening setup wizard: colabctl setup --no-autostart\n"
+                "Change account/plan, GPU, model/context, CU budget and idle/wall caps.\n"
+                "Review the diff and answer y to apply; setup returns here when it exits.\n\n")
+            try:
+                rc = self.runner.run_foreground(("setup", "--no-autostart"))
+                self._set_notice(
+                    f"Setup finished (exit {rc}); reloading config, status, cost "
+                    "and auth.", "info" if rc == 0 else "warning")
+            except Exception as exc:
+                self._set_notice(
+                    f"Setup failed: {sanitize_untrusted(str(exc), 300, 300)}",
+                    "error")
+        finally:
+            self.terminal.enter()
+        self.refresh_all()
+        self._dirty = True
 
     def foreground_verify(self) -> None:
         if self.auth_authenticated():
@@ -2570,6 +2618,8 @@ class TuiApp:
             self.retry_auth()
         elif ch == "6":
             self.foreground_verify()
+        elif ch == "7":
+            self.open_settings()
         elif ch in ("r", "R"):
             self.refresh_all()
             self._set_notice("Refreshing status, cost, config and auth...", "info")
@@ -2624,6 +2674,8 @@ class TuiApp:
             self.retry_auth()
         elif lower in ("6", "verify", "foreground"):
             self.foreground_verify()
+        elif lower in ("7", "setup", "settings"):
+            self.open_settings()
         elif lower in ("r", "refresh"):
             self.refresh_all()
             self._set_notice("Refreshing status, cost, config and auth...", "info")
@@ -2717,6 +2769,23 @@ class TuiApp:
         stop_label = "Stop session (verified teardown)"
         if self.stop_in_progress:
             stop_label += " [stopping]"
+        settings_disabled = self.settings_disabled_reason()
+        settings_label = "Settings (plan/GPU/model/limits)"
+        if settings_disabled:
+            short_settings = {
+                "start in progress": "busy",
+                "stop in progress": "stopping",
+                "session is running": "live",
+                "status not loaded yet": "loading",
+            }.get(settings_disabled)
+            if short_settings is None:
+                if settings_disabled.startswith("session is "):
+                    short_settings = settings_disabled.split(" ", 2)[-1]
+                elif settings_disabled.startswith("session state is "):
+                    short_settings = settings_disabled.split(" is ", 1)[-1]
+                else:
+                    short_settings = "disabled"
+            settings_label += f" [disabled: {short_settings}]"
         items = [
             ("1", start_label),
             ("2", "Open chat"),
@@ -2724,20 +2793,21 @@ class TuiApp:
             ("4", "Copy endpoint"),
             ("5", "Retry auth check (read-only)"),
             ("6", "Foreground verify auth"),
+            ("7", settings_label),
             ("r", "Refresh status/cost/auth"),
             ("q", "Quit (keep running default or Stop)"),
         ]
         cells = [f"{key} {label}" for key, label in items]
-        left = cells[0::2]
-        right = cells[1::2]
-        left_w = max(len(cell) for cell in left)
-        right_w = max(len(cell) for cell in right)
+        rows = [(cells[i], cells[i + 1] if i + 1 < len(cells) else "")
+                for i in range(0, len(cells), 2)]
+        left_w = max(len(left) for left, _right in rows)
+        right_w = max(len(right) for _left, right in rows)
         gap = 3
         entries = []
         if 2 + left_w + gap + right_w <= int(cols):
-            for lcell, rcell in zip(left, right):
-                entries.append(("", "  " + lcell.ljust(left_w) + " " * gap + rcell,
-                                "essential"))
+            for lcell, rcell in rows:
+                line = ("  " + lcell.ljust(left_w) + " " * gap + rcell).rstrip()
+                entries.append(("", line, "essential"))
         else:
             for cell in cells:
                 entries.append(("", _safe("  " + cell, int(cols)), "essential"))
@@ -2981,7 +3051,7 @@ class TuiApp:
         entries.extend(self._action_entries(cols))
         entries.extend(self._action_input_entries(
             cols,
-            how_ansi=("How: type an action number or key (1-6, r, q); it runs "
+            how_ansi=("How: type an action number or key (1-7, r, q); it runs "
                       "immediately on this terminal."),
             how_plain=("How: type an action number or key (for example 1 or start), "
                        "then press Enter.")))

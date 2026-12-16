@@ -231,9 +231,10 @@ class ScriptedRunner:
     def run_foreground(self, args, timeout=None):
         args = tuple(args)
         tui.validate_cli_args(args)
-        if args != ("auth", "--verify"):
-            raise tui.CommandError("foreground only allows auth --verify",
-                                   "NOT_ALLOWED")
+        if args not in (("auth", "--verify"), ("setup", "--no-autostart")):
+            raise tui.CommandError(
+                "foreground only allows auth --verify or setup --no-autostart",
+                "NOT_ALLOWED")
         with self._lock:
             self.foreground_calls.append(args)
         script = self.foreground

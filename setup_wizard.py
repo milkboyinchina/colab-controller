@@ -1789,7 +1789,8 @@ def _run_tty_menu(prompt: str, options: list, default: int, out, stdin) -> int:
                 lines.extend(_wrap_menu_text(
                     _option_text(options[idx]), cols, prefix=prefix,
                     cont_prefix=" " * len(prefix)))
-            hint = "   Up/Down or j/k move; 1-9 jump; Enter select"
+            lines.extend(_wrap_menu_text("── INPUT ──", cols))
+            hint = "  Up/Down or j/k move · 1-9 jump · Enter select · Esc cancel"
             if n > visible:
                 hint += f" (showing {start + 1}-{end} of {n})"
             lines.extend(_wrap_menu_text(hint, cols))
@@ -1895,6 +1896,8 @@ def interactive_menu(prompt: str, options: list, default: int = 0,
     print(prompt, file=out)
     for idx, opt in enumerate(options, 1):
         print(f"  {idx}) {_option_text(opt)}", file=out)
+    print(f"  INPUT: type a number 1-{len(options)} (or an option id) "
+          "and press Enter.", file=out)
     while True:
         answer = _choose(
             f"Choose [1-{len(options)}] (default {default + 1}): ",

@@ -365,6 +365,7 @@ class BudgetSpendTests(unittest.TestCase):
             reader=lambda _p: next(answers), out=out)
         self.assertEqual(idx, 1)
         self.assertIn("Choose a number 1-2 or an option id", out.getvalue())
+        self.assertIn("INPUT: type a number 1-2", out.getvalue())
         self.assertNotIn("\x1b[", out.getvalue())
         out2 = io.StringIO()
         idx2 = sw.interactive_menu(
@@ -1159,6 +1160,8 @@ class SetupCliTests(unittest.TestCase):
                 data += chunk
             self.assertIn(b"\x1b[?25l", data)
             self.assertIn(b"\x1b[?25h", data)
+            self.assertIn(b"INPUT", data)
+            self.assertIn(b"Enter select", data)
             self.assertIn("Pick: B".encode("utf-8"), data)
         finally:
             os.close(master)

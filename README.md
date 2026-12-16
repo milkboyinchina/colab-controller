@@ -367,10 +367,15 @@ Run these from this `colab-controller/` directory. The guided setup path is:
 ```
 
 `setup` detects prerequisites without installing anything automatically. On a
-TTY it presents arrow-key menus (Up/Down or `j`/`k`, 1-9 jump, Enter select)
-for the account/plan, paid GPU (T4 or L4 with ~CU/hr and 10/40 CU hour
-estimates), and model; non-TTY, `TERM=dumb`, or `COLABCTL_PLAIN_MENU=1` falls
-back to numbered prompts. It shows the exact allowed `colab.env` diff and
+TTY it presents arrow-key menus (Up/Down or `j`/`k`, 1-9 jump, Enter select;
+an `INPUT` hint is shown) for the account/plan, paid GPU (T4 or L4 with
+~CU/hr and 10/40 CU hour estimates), and model; non-TTY, `TERM=dumb`, or
+`COLABCTL_PLAIN_MENU=1` falls back to numbered prompts with an explicit
+`INPUT: type a number ... and press Enter` line. The same wizard is available
+from the TUI home screen as action `7 Settings (plan/GPU/model/limits)` when
+the session is stopped (or failed with no live session); it runs
+`colabctl setup --no-autostart` in the foreground and reloads config/status/
+cost/auth when it exits. It shows the exact allowed `colab.env` diff and
 files before writing (default **No**), and keeps the previous file as
 `colab.env.bak` (mode 0600). `./colabctl setup --restore` restores that backup
 and refuses symlinks. Noninteractive flags: `--plan free|paid-t4|paid-l4`,
@@ -781,6 +786,14 @@ Screens/actions:
 - **Stop truth:** the UI says billing stopped only after a verified teardown
   (`verified: true`, `code: OK`). `TEARDOWN_UNVERIFIED` is shown as “billing may
   still be active” with `colabctl down --all` guidance.
+- **Settings (action 7):** opens the existing interactive `colabctl setup
+  --no-autostart` wizard in the foreground to change account type (Free-shaped
+  vs Paid), paid GPU (T4/L4), model/context, CU budget and idle/wall caps; it
+  uses the same arrow-key/numbered menus, prerequisite review, `colab.env`
+  diff, default-No apply prompt and backup/restore flow. It is disabled while
+  the session is live, starting, stopping or status has not loaded yet (so
+  config changes cannot be applied under a live session); after setup exits
+  the TUI returns and reloads config, status, cost and auth.
 - **Auth:** shows the exact separate-terminal command (`colab usage`), a
   **Retry** action that only re-runs the read-only `colabctl auth --json` probe,
   and an explicit **Foreground verify auth** action (`colabctl auth --verify`)

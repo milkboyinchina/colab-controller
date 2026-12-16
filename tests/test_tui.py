@@ -299,6 +299,8 @@ class SanitizerAndTerminalTests(TuiBase):
             ("shell", "id"),
             ("auth", "--verify", "extra"),
             ("config", "set", "TIER=free"),
+            ("setup", "--yes"),
+            ("setup", "--no-autostart", "--extra"),
             "status --json",
         ):
             with self.assertRaises(ValueError):
@@ -596,6 +598,60 @@ class SanitizerAndTerminalTests(TuiBase):
         tall = app.render()
         self.assertIn("Progress:", tall)
         self.assertIn("phase5", tall)
+
+
+class SettingsActionTests(TuiBase):
+    def test_settings_requires_stopped_session_and_launches_setup_foreground(self):
+        app = self.make_app()
+        self.refresh(app)
+        text = app.render()
+        self.assertIn("7 Settings (plan/GPU/model/limits) [disabled: live]", text)
+        app.open_settings()
+        self.assertEqual(app.runner.foreground_calls, [])
+        self.assertIn("Settings unavailable", app.notice)
+        self.assertEqual(app.screen, "home")
+
+        runner = fakes.ScriptedRunner(dict(self.default_responses))
+        runner.responses[("status", "--json")] = status_doc(
+            state="STOPPED", live=False)
+        stopped = self.make_app(runner=runner)
+        self.refresh(stopped)
+        self.assertIn("7 Settings (plan/GPU/model/limits)",
+                      stopped.render())
+        self.assertNotIn("[disabled:", stopped.render().split(
+            "7 Settings", 1)[1].split("\n", 1)[0])
+        stopped.handle_input_chunk("7")
+        self.assertEqual(runner.foreground_calls,
+                         [("setup", "--no-autostart")])
+        self.assertEqual(stopped.screen, "home")
+        self.assertIn("Setup finished", stopped.notice)
+        self.assertGreaterEqual(stopped.terminal.leaves, 1)
+        self.assertGreaterEqual(stopped.terminal.enters, 1)
+
+        # Plain line mode accepts 7 / setup / settings with Enter; failures
+        # are reported without leaving the app broken.
+        term = fakes.FakeTerminal(ansi=False)
+        runner2 = fakes.ScriptedRunner(dict(self.default_responses))
+        runner2.responses[("status", "--json")] = status_doc(
+            state="STOPPED", live=False)
+        runner2.foreground = tui.CommandError("setup failed")
+        plain = self.make_app(runner=runner2, terminal=term)
+        self.refresh(plain)
+        plain.handle_input_chunk("7\n")
+        self.assertEqual(runner2.foreground_calls,
+                         [("setup", "--no-autostart")])
+        self.assertIn("Setup failed", plain.notice)
+        self.assertGreaterEqual(term.leaves, 1)
+        self.assertGreaterEqual(term.enters, 1)
+
+    def test_settings_blocked_while_starting_or_stopping(self):
+        app = self.make_app()
+        self.refresh(app)
+        app.stop_in_progress = True
+        self.assertEqual("stop in progress", app.settings_disabled_reason())
+        app.stop_in_progress = False
+        app.start_in_progress = True
+        self.assertIn("start in progress", app.settings_disabled_reason())
 
 
 class AuthAndOsc52Tests(TuiBase):
