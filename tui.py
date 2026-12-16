@@ -1863,6 +1863,22 @@ class TuiApp:
                     f"{_safe(settings.get('POLY_MODEL') or '?', 100)} (configured)")
         return "unknown"
 
+    def model_id(self) -> str:
+        """Return the served model id clients should use at /v1."""
+        profile = (self.status_doc or {}).get("profile")
+        if isinstance(profile, dict) and profile.get("model"):
+            return _safe(profile.get("model"), 120)
+        settings = (self.config_doc or {}).get("settings")
+        settings = settings if isinstance(settings, dict) else {}
+        keys = (("FREE_MODEL", "POLY_MODEL")
+                if self.current_plan().get("free")
+                else ("POLY_MODEL", "FREE_MODEL"))
+        for key in keys:
+            value = settings.get(key)
+            if value:
+                return _safe(value, 120)
+        return "unknown"
+
     def status_summary(self) -> tuple:
         doc = self.status_doc
         if not isinstance(doc, dict):
@@ -2104,8 +2120,13 @@ class TuiApp:
             return
         self.stop_in_progress = True
         self.stop_verified = None
-        self._set_notice("Stop requested; verifying teardown. Billing may continue "
-                         "until verification completes.", "warning")
+        if quit_after:
+            self._set_notice("Stopping session and verifying teardown before exit. "
+                             "Billing may continue until verification completes.",
+                             "warning")
+        else:
+            self._set_notice("Stop requested; verifying teardown. Billing may continue "
+                             "until verification completes.", "warning")
         if self.screen in ("confirm_quit", "confirm_start"):
             self.screen = "home"
 
@@ -2446,13 +2467,16 @@ class TuiApp:
         self._dirty = True
 
     def quit_with_stop(self) -> None:
-        self._set_notice("Stopping session and verifying teardown before exit...",
-                         "warning")
+        self.screen = "quitting_stop"
+        self.input_buffer = ""
+        self.line_buffer = ""
         if self.stop_in_progress:
             self.quit_after_stop = True
-        else:
-            self.trigger_stop(quit_after=True)
-        self.screen = "home"
+            self._set_notice("Stop already in progress; waiting for verified "
+                             "teardown before exit...", "warning")
+            self._dirty = True
+            return
+        self.trigger_stop(quit_after=True)
 
     # ── input handling ───────────────────────────────────────────────────
 
@@ -2487,6 +2511,10 @@ class TuiApp:
     def _handle_key(self, ch: str) -> None:
         if ch == "\x18":  # Ctrl-X: global Stop from every screen
             self.trigger_stop()
+            return
+        if self.screen == "quitting_stop":
+            # Dedicated stop-before-quit screen owns the flow until teardown
+            # verifies (or fails) and the UI exits automatically.
             return
         if ch == "\x03":  # Ctrl-C in raw mode: deliberate quit confirmation
             self.request_quit()
@@ -2550,6 +2578,8 @@ class TuiApp:
     def _handle_line(self, line: str) -> None:
         value = line.strip()
         lower = value.lower()
+        if self.screen == "quitting_stop":
+            return
         if self.screen == "confirm_quit":
             if lower in ("", "k", "keep"):
                 self.quit_keep_running()
@@ -2771,6 +2801,8 @@ class TuiApp:
         entries += self._field_entries(
             "Endpoint:", f"{endpoint or 'unavailable'}  {live_label}", cols,
             style="good" if live else "warn", group="normal")
+        entries += self._field_entries("Model ID:", self.model_id(), cols,
+                                       group="normal")
         entries += self._indented_entries(ENDPOINT_SELECT_HINT, cols,
                                           style="dim", indent=4, group="normal")
         entries.append(("dim", SECTION_RULE_CHAR * min(int(cols), MAX_SECTION_WIDTH),
@@ -2798,6 +2830,36 @@ class TuiApp:
                         "Keys: Enter send | Esc cancel/back | Ctrl-X Stop global | "
                         "Ctrl-C quit confirmation", "normal"))
         entries.extend(self._notice_entries(cols))
+        return entries
+
+    def _quitting_stop_entries(self, cols: int) -> list:
+        state, reason = self.status_summary()
+        entries = [
+            ("title", "Colab Controller — Terminal UI", "essential"),
+            ("warning", "[WARNING] " + BILLING_WARNING, "essential"),
+            self._section_entry("STOPPING SESSION", cols, "essential"),
+        ]
+        entries += self._indented_entries(
+            "Stopping session and verifying teardown before exit...",
+            cols, indent=2, style="warn", group="essential")
+        entries += self._indented_entries(
+            "Waiting for verified teardown; the TUI will exit automatically "
+            "when confirmed.", cols, indent=2, group="essential")
+        state_text = state if (not reason or reason == state) else f"{state} ({reason})"
+        entries += self._field_entries("State:", state_text, cols,
+                                       style=self._state_style(state), group="normal")
+        op_text = (f"{_safe(self.active_operation_id or 'none', 80)}  ·  "
+                   f"Last event: {_safe(self.last_event_at or 'none', 30)}")
+        entries += self._field_entries("Operation:", op_text, cols, group="optional")
+        if self.operation_progress:
+            entries.append(("",
+                            "  " + "Progress:".ljust(FIELD_LABEL_WIDTH) + " " +
+                            f"{len(self.operation_progress)} recent step(s)",
+                            "progress_header"))
+            total = len(self.operation_progress)
+            for idx, item in enumerate(self.operation_progress):
+                text = "    · " + _safe(item, max(20, int(cols) - 6))
+                entries.append(("" if idx == total - 1 else "dim", text, "progress"))
         return entries
 
     def _home_entries(self, cols: int) -> list:
@@ -2844,6 +2906,8 @@ class TuiApp:
         entries.append(("good" if live else "warn",
                         " " * (2 + FIELD_LABEL_WIDTH + 1) + _safe(live_label, 200),
                         "essential"))
+        entries += self._field_entries("Model ID:", self.model_id(), cols,
+                                       group="normal")
         entries += self._indented_entries(ENDPOINT_SELECT_HINT, cols,
                                           style="dim", indent=4, group="hint")
         entries += self._field_entries(
@@ -2885,6 +2949,8 @@ class TuiApp:
             return self._confirm_start_entries(cols)
         if self.screen == "chat":
             return self._chat_entries(cols)
+        if self.screen == "quitting_stop":
+            return self._quitting_stop_entries(cols)
         return self._home_entries(cols)
 
     def _tidy_entries(self, items: list) -> list:

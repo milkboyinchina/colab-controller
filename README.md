@@ -783,6 +783,8 @@ Screens/actions:
   manual-selection instructions and an explicit live/offline status line
   (`[LIVE: tunnel up, session ready]`, `[OFFLINE: ...]` with the reason) so
   the configured URL is not mistaken for a listening endpoint while stopped.
+  The served `Model ID` (the value harnesses should use as the model name) is
+  printed directly under the endpoint on the home screen and chat header.
   The explicit copy action emits OSC 52 only
   when `COLABCTL_OSC52=1`/true and `TERM` is known (not `dumb`/empty), and only
   ever copies that validated endpoint—never model/log/status text.
@@ -810,7 +812,11 @@ Lifetime and recovery:
 - A persistent on-screen warning states that closing the terminal or quitting
   does not stop the Colab session/billing. Deliberate quit (`q` or Ctrl-C)
   asks for confirmation: **keep running and exit** is the default; **Stop**
-  runs verified teardown before exit. `SIGHUP`/`SIGTERM`/EOF exit the UI only
+  runs verified teardown before exit and stays on a dedicated
+  `STOPPING SESSION` screen (with current state/operation/progress and a
+  “TUI will exit automatically” message) until teardown verification
+  completes instead of returning to the home screen. Navigation keys are
+  ignored on that screen. `SIGHUP`/`SIGTERM`/EOF exit the UI only
   and print the billing warning; the detached worker/watchdog/supervisor remain
   responsible and the next launch reconnects the journal/reconciles.
 - Honest limit: no host-side component can guarantee immediate cleanup after

@@ -688,7 +688,11 @@ UI `tui.py` / `colabctl app`.
   fallback (`colabctl auth --verify`) while `AUTH_UNKNOWN` persists; endpoint
   shown as selectable text with manual-copy instructions and an explicit
   live/offline status line with reason so a configured URL is not mistaken
-  for a listening endpoint. OSC 52 copy is
+  for a listening endpoint, plus the served `Model ID` directly under the
+  endpoint (and in the chat header) for harness configuration. Choosing Stop
+  in the quit confirmation stays on a dedicated `STOPPING SESSION` screen
+  showing state/operation/progress with an automatic-exit message until
+  verified teardown completes; navigation keys are ignored there. OSC 52 copy is
   explicit-only, requires `COLABCTL_OSC52=1/true/yes/on`, a known non-dumb
   `TERM`, and a validated `http://127.0.0.1:<port>/v1` endpoint; it never
   copies model/log/status text. MVP has no Settings, remote log tail or

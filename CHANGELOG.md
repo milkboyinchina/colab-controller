@@ -69,6 +69,14 @@ own additive `schema_version`.
 
 ### Changed
 
+- TUI quit confirmation now keeps the user on a dedicated `STOPPING SESSION`
+  screen when choosing “Stop session, verify teardown, then exit” (showing
+  waiting text, state/operation/progress and that the TUI will exit
+  automatically when teardown is verified) instead of returning to the home
+  screen; navigation keys are ignored while stop-before-quit is running.
+- TUI now prints the served `Model ID` directly under `Endpoint` on the home
+  screen and in the chat header, so users can configure a harness with just
+  the displayed endpoint URL and model ID.
 - Redesigned the TUI home/confirm/chat rendering into visually separated,
   labelled sections (`STATUS`, `CONNECTION`, `USAGE`, `ACTIVITY`, `ACTIONS`,
   `NOTICE`) with section rules, aligned/wrapped fields, a compact two-column

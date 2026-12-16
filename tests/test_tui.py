@@ -494,9 +494,16 @@ class SanitizerAndTerminalTests(TuiBase):
         self.assertIn("Endpoint:", text)
         self.assertIn("http://127.0.0.1:18081/v1", text)
         self.assertIn("[OFFLINE: session not running, tunnel down]", text)
+        self.assertIn("Model ID:", text)
+        self.assertIn("UD-Q2_K_XL", text)
+        self.assertLess(text.index("Endpoint:"), text.index("Model ID:"))
         self.assertNotIn("\x1b[", text)  # plain fallback has no SGR codes
         self.assertIn("1 Start session", text)
         self.assertIn("2 Open chat", text)
+        # Fallback to configured model when live status profile is absent.
+        app.status_doc = None
+        app.config_doc = config_doc()
+        self.assertEqual(app.model_id(), "UD-Q2_K_XL")
 
         runner.responses[("status", "--json")] = status_doc()
         app.refresh_all()
@@ -816,12 +823,45 @@ class LifecycleTuiTests(TuiBase):
         self.refresh(explicit)
         explicit.handle_input_chunk("q")
         explicit.handle_input_chunk("s")
+        self.assertEqual(explicit.screen, "quitting_stop")
         self.assertTrue(explicit.stop_in_progress)
-        self.assertTrue(explicit.pump_until(lambda: not explicit._running))
+        self.assertTrue(explicit.pump_until(
+            lambda: explicit.exit_reason is not None))
         self.assertEqual(explicit.exit_reason, "stopped_verified")
+        self.assertFalse(explicit._running)
         self.assertIn("Verified teardown complete", explicit.exit_message())
         self.assertEqual(
             len([c for c in self.runner.calls if c[1][0] == "stop"]), 1)
+
+    def test_quit_with_stop_keeps_visible_stopping_screen_until_exit(self):
+        stop_release = threading.Event()
+        runner = fakes.ScriptedRunner(dict(self.default_responses))
+        stop_doc = dict(self.default_responses[("stop", "--json")])
+        stop_doc.update({"__hang__": True, "release_event": stop_release})
+        runner.responses[("stop", "--json")] = stop_doc
+        app = self.make_app(runner=runner)
+        self.refresh(app)
+        app.handle_input_chunk("q")
+        self.assertEqual(app.screen, "confirm_quit")
+        app.handle_input_chunk("s")
+        self.assertEqual(app.screen, "quitting_stop")
+        self.assertTrue(app.stop_in_progress)
+        self.assertTrue(app.quit_after_stop)
+        app.operation_progress.append(
+            "teardown_verifying: checking active assignments and sessions")
+        text = app.render()
+        self.assertIn("── STOPPING SESSION", text)
+        self.assertIn("Stopping session and verifying teardown before exit", text)
+        self.assertIn("TUI will exit automatically", text)
+        self.assertIn("teardown_verifying", text)
+        self.assertNotIn("1 Start session", text)
+        app.handle_input_chunk("1")
+        self.assertEqual(app.screen, "quitting_stop")
+        stop_release.set()
+        self.assertTrue(app.pump_until(
+            lambda: app.exit_reason is not None))
+        self.assertEqual(app.exit_reason, "stopped_verified")
+        self.assertFalse(app._running)
 
     def test_signal_exit_policy_never_stops_worker(self):
         app = self.app
