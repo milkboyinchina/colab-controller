@@ -73,6 +73,7 @@ CLIENT_WAIT_TIMEOUT = 45 * 60.0
 OP_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{7,79}$")
 RUNTIME_READY_TIMEOUT = 180.0
 RUNTIME_PROBE_INTERVAL = 3.0
+HEALTH_PROGRESS_INTERVAL = 60.0
 SETTLEMENT_CONFIRM_SECONDS = 180.0
 SSH_BUSY_RETRIES = 5
 SSH_BUSY_DELAY = 2.0
@@ -2553,10 +2554,19 @@ class Session:
         self.reused_existing = False
         self.cancel = cancel
         self.identity = None
+        self.report = None
 
     def checkpoint(self) -> None:
         if self.cancel is not None:
             self.cancel.check()
+
+    def _report(self, phase: str, message: str) -> None:
+        """Emit a whitelisted lifecycle progress event when a callback is set."""
+        if callable(self.report):
+            try:
+                self.report(phase, message)
+            except Exception:
+                pass
 
     def _ssh(self, script: str, check: bool = True, timeout=None):
         if self.identity is None:
@@ -2601,11 +2611,14 @@ class Session:
         self.checkpoint()
         if session_exists(self.name):
             info(f"reusing session '{self.name}'")
+            self._report("provisioning", f"reusing existing session '{self.name}'")
             self.reused_existing = True
             return
         gpu = cfg_str(self.cfg, "COLAB_GPU")
         high = cfg_bool(self.cfg, "COLAB_HIGH_MEM")
         info(f"creating session '{self.name}' (gpu={gpu}, high-mem={high})")
+        self._report("provisioning",
+                     f"creating session '{self.name}' (gpu={gpu}, high-mem={high})")
         base = ["new", "-s", self.name, "--gpu", gpu]
         if high:
             proc = colab([*base, "--high-mem"], check=False, timeout=900)
@@ -2637,11 +2650,16 @@ class Session:
         cfg = self.cfg
         ram_gb, gpu = self.measure()
         info(f"runtime: {gpu or 'unknown GPU'}, {ram_gb} GB RAM")
+        self._report("runtime", f"runtime: {gpu or 'unknown GPU'}, {ram_gb} GB RAM")
 
         self.profile = select_profile(cfg, ram_gb)
         self.poly_port = self.resolve_poly_port()
         info(f"profile: tier={self.profile['tier']} family={self.profile['family']} "
              f"model={self.profile['model']} ctx={self.profile['context']} port={self.poly_port}")
+        self._report("profile",
+                     f"profile: tier={self.profile['tier']} family={self.profile['family']} "
+                     f"model={self.profile['model']} ctx={self.profile['context']} "
+                     f"port={self.poly_port}")
 
         write_state("profile", json.dumps(self.profile))
         write_state("ports", json.dumps({"poly": self.poly_port, "tunnel": self.tunnel_port}))
@@ -2652,6 +2670,7 @@ class Session:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(build_remote_env(cfg, self.profile, self.poly_port))
 
+        self._report("bootstrapping", "uploading bootstrap files to the VM")
         for local, remote in ((REMOTE_DIR / "bootstrap.sh", "/content/bootstrap.sh"),
                               (REMOTE_DIR / "patch_config.py", "/content/patch_config.py"),
                               (remote_env, "/content/remote.env")):
@@ -2662,6 +2681,8 @@ class Session:
 
         self.checkpoint()
         info("starting remote bring-up (downloads the model; this is the long part)")
+        self._report("bootstrapping",
+                     "starting remote bring-up (downloads the model; this is the long part)")
         self._ssh("cd /content && setsid nohup sh /content/bootstrap.sh "
                   "< /dev/null > /content/bootstrap.log 2>&1 & echo started",
                   timeout=180)
@@ -2737,9 +2758,21 @@ class Session:
                 warned = True
             time.sleep(RUNTIME_PROBE_INTERVAL)
 
+    def _cold_start_hint(self) -> str:
+        if cfg_str(self.cfg, "TIER").strip().lower() == "free":
+            return "typical Free-shaped cold start ~30 min"
+        return "typical paid cold start ~5-13 min"
+
     def wait_health(self, timeout: int) -> bool:
         url = f"http://127.0.0.1:{self.poly_port}/health"
-        deadline = time.time() + timeout
+        started = time.time()
+        deadline = started + timeout
+        next_report = started + HEALTH_PROGRESS_INTERVAL
+        timeout_text = _format_duration_short(timeout)
+        self._report("health",
+                     f"waiting for engine health on port {self.poly_port} "
+                     f"(timeout {timeout_text}; {self._cold_start_hint()}; "
+                     "downloads the model)")
         while time.time() < deadline:
             self.checkpoint()
             proc = self._ssh(
@@ -2748,6 +2781,13 @@ class Session:
             self.checkpoint()
             if (proc.stdout or "").strip() == "200":
                 return True
+            now = time.time()
+            if now >= next_report and now < deadline:
+                self._report("health",
+                             f"still waiting for engine health "
+                             f"({_format_duration_short(now - started)} elapsed; "
+                             f"timeout {timeout_text}; {self._cold_start_hint()})")
+                next_report = now + HEALTH_PROGRESS_INTERVAL
             time.sleep(10)
         return False
 
@@ -2780,6 +2820,10 @@ def build_remote_env(cfg: dict, profile: dict, poly_port: int) -> str:
 
 def cmd_up(args) -> int:
     """Thin Start client: local spend/auth/budget gates then worker+journal."""
+    json_events = bool(getattr(args, "json_events", False))
+    verbose = bool(getattr(args, "verbose", False))
+    if json_events and verbose:
+        die("--verbose cannot be combined with --json-events", 2)
     cfg = load_cfg()
     confirm_start_spend(cfg, args)
 
@@ -2800,11 +2844,29 @@ def cmd_up(args) -> int:
         return 2 if auth.get("status") == "AUTH_UNKNOWN" else 1
 
     budget_gate(cfg)
+    try:
+        health_timeout = int(cfg_str(cfg, "HEALTH_TIMEOUT") or "2700")
+    except (TypeError, ValueError):
+        health_timeout = 2700
+    client_timeout = max(CLIENT_WAIT_TIMEOUT,
+                         float(max(1, health_timeout)) + 15.0 * 60.0)
+    if not json_events:
+        plan_key, gpu = effective_plan(cfg)
+        if plan_key == "free":
+            estimate = ("Free-shaped cold start typically ~30 min "
+                        "(first CUDA kernel build on 2 vCPU)")
+        else:
+            estimate = (f"fresh paid {gpu or 'GPU'} cold start typically ~5-13 min "
+                        "(CUDA kernel build + model download)")
+        print(f"[colabctl] {estimate}; engine wait timeout "
+              f"{_format_duration_short(health_timeout)} (HEALTH_TIMEOUT). "
+              "Current step and elapsed/max time update below; Ctrl-C cancels "
+              "and verifies teardown.", flush=True)
     opid = enqueue_lifecycle_request(
         "start", {"yes": bool(getattr(args, "yes", False))}, source="cli")
-    json_events = bool(getattr(args, "json_events", False))
     result = wait_for_operation_client(
-        opid, json_events=json_events, interrupt_mode="start")
+        opid, json_events=json_events, interrupt_mode="start",
+        progress=not json_events, verbose=verbose, timeout=client_timeout)
     if result is None:
         print(f"[colabctl] ERROR: timed out waiting for operation {opid}",
               file=sys.stderr, flush=True)
@@ -3417,6 +3479,10 @@ def execute_start_operation(cfg: dict, request: dict,
     sess = None
     try:
         sess = Session(cfg, cancel=ctx.token)
+        try:
+            sess.report = ctx.emit
+        except Exception:
+            pass
         ctx.token.check()
         sess.preflight()
         ctx.emit("preflight", "local preflight passed")
@@ -3551,22 +3617,192 @@ def _print_error_dict(err: "dict | None", stream=None) -> None:
     print(f"What to do: {err.get('what_to_do', '')}", file=stream, flush=True)
 
 
+_STEP_LABELS = {
+    "started": "Starting",
+    "preflight": "Preflight",
+    "balance": "Balance check",
+    "watchdog": "Watchdog",
+    "provisioning": "Provisioning VM",
+    "provisioned": "Provisioned",
+    "runtime": "Runtime",
+    "profile": "Profile",
+    "bootstrapping": "Bootstrapping",
+    "health": "Waiting for engine",
+    "tunnel": "Tunnel",
+    "supervisor": "Supervisor",
+    "stopping": "Stopping",
+    "stopped": "Stopped",
+    "cancelling": "Cancelling",
+    "cancelled": "Cancelled",
+    "warning": "Warning",
+    "uncertain": "Uncertain",
+    "reconciled": "Reconciled",
+    "failed": "Failed",
+    "completed": "Completed",
+}
+_SPINNER_FRAMES = ("|", "/", "-", "\\")
+
+
+def _format_elapsed(seconds) -> str:
+    try:
+        total = max(0, int(float(seconds)))
+    except (TypeError, ValueError):
+        total = 0
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours:
+        return f"{hours}:{minutes:02d}:{secs:02d}"
+    return f"{minutes}:{secs:02d}"
+
+
+def _format_duration_short(seconds) -> str:
+    try:
+        total = max(0, int(float(seconds)))
+    except (TypeError, ValueError):
+        total = 0
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours:
+        return f"{hours}h{minutes:02d}m"
+    if minutes and secs:
+        return f"{minutes}m{secs:02d}s"
+    if minutes:
+        return f"{minutes}m"
+    return f"{secs}s"
+
+
+def _step_label(phase) -> str:
+    key = str(phase or "").strip()
+    if key in _STEP_LABELS:
+        return _STEP_LABELS[key]
+    return key.replace("_", " ").title() or "Working"
+
+
+def _stream_is_tty(stream) -> bool:
+    """Spinner only on an interactive, non-dumb terminal (never in pipes)."""
+    try:
+        if not stream.isatty():
+            return False
+    except Exception:
+        return False
+    term = str(os.environ.get("TERM", "")).strip().lower()
+    return term not in ("", "dumb", "unknown")
+
+
+def _stream_columns(stream) -> int:
+    try:
+        width = int(os.get_terminal_size(stream.fileno()).columns)
+    except Exception:
+        width = 0
+    if width <= 0:
+        try:
+            width = int(str(os.environ.get("COLUMNS", "")).strip() or 0)
+        except ValueError:
+            width = 0
+    if width <= 0:
+        try:
+            width = int(shutil.get_terminal_size((80, 24)).columns)
+        except Exception:
+            width = 80
+    return max(40, width)
+
+
 def wait_for_operation_client(operation_id: str, *, after_seq: int = 0,
                               json_events: bool = False,
                               event_stream=None,
                               interrupt_mode: str = "none",
-                              timeout: "float | None" = None) -> "dict | None":
+                              timeout: "float | None" = None,
+                              progress: bool = False,
+                              verbose: bool = False) -> "dict | None":
     """Tail the journal for one operation until its terminal event.
 
     Thin clients never hold the lifecycle lock.  On Start SIGINT, enqueue a
     cancel and report exit 130 + operation ID; on Stop SIGINT, let verified
     teardown finish.
+
+    Human progress modes (ignored with json_events):
+    - progress: show the current lifecycle step; on an interactive terminal the
+      current step line carries an ASCII spinner and elapsed time.
+    - verbose: print every step with elapsed timestamps and no spinner.
     """
     journal = EventJournal()
-    deadline = time.time() + (CLIENT_WAIT_TIMEOUT if timeout is None else float(timeout))
+    limit_seconds = CLIENT_WAIT_TIMEOUT if timeout is None else float(timeout)
+    deadline = time.time() + limit_seconds
     last_seq = int(after_seq)
     interrupted = False
     cancel_sent = False
+    progress_enabled = bool(progress) and not json_events
+    verbose_enabled = bool(verbose) and not json_events
+    animate = (progress_enabled and not verbose_enabled and
+               _stream_is_tty(sys.stdout))
+    operation_started = None
+    spinner_base = None
+    spinner_width = 0
+    spinner_frame = 0
+
+    def clear_spinner() -> None:
+        nonlocal spinner_width
+        if animate and spinner_width:
+            sys.stdout.write("\r" + " " * spinner_width + "\r")
+            sys.stdout.flush()
+            spinner_width = 0
+
+    def finish_spinner() -> None:
+        nonlocal spinner_base
+        if animate and spinner_base is not None:
+            clear_spinner()
+            width = max(20, _stream_columns(sys.stdout) - 1)
+            sys.stdout.write(spinner_base[:width] + "\n")
+            sys.stdout.flush()
+            spinner_base = None
+
+    def draw_spinner(now: float) -> None:
+        nonlocal spinner_frame, spinner_width
+        if not animate or spinner_base is None:
+            return
+        start = operation_started if operation_started is not None else now
+        elapsed = _format_elapsed(max(0.0, now - start))
+        limit = _format_elapsed(limit_seconds)
+        suffix = (f" [{_SPINNER_FRAMES[spinner_frame % len(_SPINNER_FRAMES)]}] "
+                  f"{elapsed} / {limit}")
+        spinner_frame += 1
+        width = _stream_columns(sys.stdout)
+        room = max(12, width - len(suffix) - 1)
+        line = spinner_base[:room] + suffix
+        pad = max(0, spinner_width - len(line))
+        sys.stdout.write("\r" + line + (" " * pad))
+        sys.stdout.flush()
+        spinner_width = max(len(line), spinner_width)
+
+    def show_step(ev: dict) -> None:
+        nonlocal operation_started, spinner_base
+        phase = str(ev.get("phase") or "")
+        label = _step_label(phase)
+        msg = str(ev.get("message") or "").strip()
+        try:
+            ev_at = float(ev.get("at"))
+        except (TypeError, ValueError):
+            ev_at = time.time()
+        if operation_started is None:
+            operation_started = ev_at
+        if verbose_enabled:
+            elapsed = _format_elapsed(max(0.0, ev_at - operation_started))
+            line = f"[colabctl] +{elapsed} {label}"
+            if msg:
+                line += f": {msg}"
+            print(line, flush=True)
+            return
+        if not progress_enabled:
+            return
+        step = f"[colabctl] {label}"
+        if msg:
+            step += f": {msg}"
+        if animate:
+            finish_spinner()
+            spinner_base = step
+            draw_spinner(ev_at)
+        else:
+            print(step, flush=True)
 
     def handle_sigint(_signum, _frame):
         nonlocal interrupted, cancel_sent
@@ -3578,6 +3814,7 @@ def wait_for_operation_client(operation_id: str, *, after_seq: int = 0,
                     enqueue_cancel(operation_id, "sigint")
                 except Exception:
                     pass
+                clear_spinner()
                 print(
                     f"[colabctl] interrupted: cancel requested for {operation_id}; "
                     "exit 130. The detached worker continues safe cancellation and verified teardown.",
@@ -3608,10 +3845,13 @@ def wait_for_operation_client(operation_id: str, *, after_seq: int = 0,
                 if json_events:
                     sys.stdout.write(json.dumps(ev, sort_keys=True) + "\n")
                     sys.stdout.flush()
-                elif event_stream is not None and not ev.get("terminal"):
-                    msg = ev.get("message")
-                    if msg:
-                        print(f"[colabctl] {msg}", file=event_stream, flush=True)
+                else:
+                    if event_stream is not None and not ev.get("terminal"):
+                        msg = ev.get("message")
+                        if msg:
+                            print(f"[colabctl] {msg}", file=event_stream, flush=True)
+                    if not ev.get("terminal"):
+                        show_step(ev)
                 if ev.get("terminal"):
                     if interrupted and interrupt_mode == "start":
                         return {
@@ -3628,9 +3868,12 @@ def wait_for_operation_client(operation_id: str, *, after_seq: int = 0,
                     "client_interrupted": True,
                     "operation_id": operation_id,
                 }
+            if animate:
+                draw_spinner(time.time())
             time.sleep(CLIENT_POLL_INTERVAL)
         return None
     finally:
+        finish_spinner()
         if install_handler and old_handler is not None:
             try:
                 signal.signal(signal.SIGINT, old_handler)
@@ -6166,6 +6409,9 @@ def build_parser() -> argparse.ArgumentParser:
                           help="explicitly approve a paid start in noninteractive mode")
         up_p.add_argument("--json-events", dest="json_events", action="store_true",
                           help="emit versioned lifecycle journal events as JSON lines on stdout")
+        up_p.add_argument("--verbose", action="store_true",
+                          help="stream every lifecycle step with elapsed time (no spinner; "
+                               "not with --json-events)")
         up_p.set_defaults(func=cmd_up)
 
     for name, help_text in (

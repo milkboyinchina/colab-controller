@@ -234,6 +234,93 @@ class ThinClientAndArbiterTests(LifecycleBase):
         self.assertEqual(lines[0]["phase"], "started")
         self.assertEqual(calls[0][0], "start")
 
+    def test_up_progress_shows_step_expectation_and_no_spinner_when_not_tty(self):
+        self.make_worker(self.success_start(), self.success_stop())
+        out = io.StringIO()
+        auth_ok = {"status": "authenticated", "code": "AUTH_OK",
+                   "checked": True, "message": "ok"}
+        with mock.patch.object(self.mod, "confirm_start_spend"), \
+                mock.patch.object(self.mod, "auth_probe", return_value=auth_ok), \
+                mock.patch.object(self.mod, "budget_gate"), \
+                contextlib.redirect_stdout(out):
+            code = self.mod.main(["up", "--yes"])
+        self.assertEqual(code, 0)
+        text = out.getvalue()
+        self.assertNotIn("\r", text)
+        self.assertIn("cold start typically", text)
+        self.assertIn("HEALTH_TIMEOUT", text)
+        self.assertIn("[colabctl] Provisioning VM: fake provisioning", text)
+        self.assertIn("[colabctl] Bootstrapping: fake bootstrap", text)
+        self.assertIn("ready: http://127.0.0.1:18081/v1", text)
+
+    def test_up_verbose_streams_steps_and_rejects_json_events_combo(self):
+        self.make_worker(self.success_start(), self.success_stop())
+        out = io.StringIO()
+        auth_ok = {"status": "authenticated", "code": "AUTH_OK",
+                   "checked": True, "message": "ok"}
+        with mock.patch.object(self.mod, "confirm_start_spend"), \
+                mock.patch.object(self.mod, "auth_probe", return_value=auth_ok), \
+                mock.patch.object(self.mod, "budget_gate"), \
+                contextlib.redirect_stdout(out):
+            code = self.mod.main(["up", "--yes", "--verbose"])
+        self.assertEqual(code, 0)
+        text = out.getvalue()
+        self.assertNotIn("\r", text)
+        self.assertRegex(text, r"\[colabctl\] \+0:00 Provisioning VM: fake provisioning")
+        self.assertRegex(text, r"\[colabctl\] \+0:00 Bootstrapping: fake bootstrap")
+        self.assertEqual(text.count("ready: http://127.0.0.1:18081/v1"), 1)
+
+        err = io.StringIO()
+        with mock.patch.object(self.mod, "confirm_start_spend") as confirm, \
+                contextlib.redirect_stderr(err):
+            with self.assertRaises(SystemExit) as ctx:
+                self.mod.main(["up", "--yes", "--verbose", "--json-events"])
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertIn("--verbose cannot be combined with --json-events", err.getvalue())
+        confirm.assert_not_called()
+
+    def test_up_progress_animates_current_step_on_tty(self):
+        release = threading.Event()
+        self.releases.append(release)
+        calls = []
+
+        def start_block(cfg, request, ctx):
+            calls.append(request["operation_id"])
+            ctx.emit("provisioning", "fake slow provisioning")
+            while not release.is_set():
+                time.sleep(0.01)
+            return self.success_start()(cfg, request, ctx)
+
+        self.make_worker(start_block, self.success_stop())
+
+        class FakeTTY(io.StringIO):
+            def isatty(self):
+                return True
+
+        out = FakeTTY()
+        auth_ok = {"status": "authenticated", "code": "AUTH_OK",
+                   "checked": True, "message": "ok"}
+
+        def releaser():
+            time.sleep(0.2)
+            release.set()
+
+        timer = threading.Thread(target=releaser, daemon=True)
+        timer.start()
+        with mock.patch.object(self.mod, "confirm_start_spend"), \
+                mock.patch.object(self.mod, "auth_probe", return_value=auth_ok), \
+                mock.patch.object(self.mod, "budget_gate"), \
+                mock.patch.dict(os.environ, {"TERM": "xterm", "COLUMNS": "160"}), \
+                contextlib.redirect_stdout(out):
+            code = self.mod.main(["up", "--yes"])
+        timer.join(timeout=1.0)
+        self.assertEqual(code, 0)
+        text = out.getvalue()
+        self.assertIn("\r", text)
+        self.assertRegex(text, r"\[[|/\\-]\] \d+:\d\d / \d+:\d\d")
+        self.assertIn("Provisioning VM: fake slow provisioning", text)
+        self.assertIn("ready: http://127.0.0.1:18081/v1", text)
+
     def test_down_json_is_versioned_and_thin_client_exit_code(self):
         calls = []
         self.make_worker(self.success_start(), self.success_stop(calls))

@@ -526,6 +526,21 @@ class ErrorMappingTests(BaseCase):
         self.assertEqual(ctx.exception.error_code, "PORT_BUSY")
         self.assertIn("POLY_PORT 8081 is busy inside the VM", ctx.exception.detail)
 
+    def test_session_reports_health_progress_events(self):
+        sess = self.mod.Session(self.cfg())
+        sess.poly_port = 8081
+        events = []
+        sess.report = lambda phase, message: events.append((phase, message))
+        probing = subprocess.CompletedProcess(["colab", "ssh"], 0, "503", "")
+        ok = subprocess.CompletedProcess(["colab", "ssh"], 0, "200", "")
+        with mock.patch.object(sess, "_ssh", side_effect=[probing, ok]), \
+                mock.patch.object(self.mod.time, "sleep"):
+            self.assertTrue(sess.wait_health(2700))
+        self.assertEqual(events[0][0], "health")
+        self.assertIn("waiting for engine health", events[0][1])
+        self.assertIn("timeout 45m", events[0][1])
+        self.assertIn("cold start", events[0][1])
+
     def test_preflight_enforces_new_config_bounds_and_safe_paths(self):
         cases = (
             ({"IDLE_MIN": "600", "MAX_SESSION_MIN": "300"},

@@ -109,9 +109,10 @@ The recommended path for a medium-low technical user is the terminal UI,
 5. **Start.** Select **Start**. It is disabled until auth verifies. Paid
    starts require an explicit confirmation (default **No**); only after that
    confirmation does the TUI pass `--yes` to the lifecycle thin client
-   (Free-shaped starts omit it). Progress is shown in plain language; a fresh
-   Pro T4 cold start was measured at roughly 5–13 minutes depending on the
-   CUDA kernel build/download. The 2-vCPU Free-shaped profile took roughly 30
+   (Free-shaped starts omit it). Progress is shown in plain language, including
+   the typical cold-start estimate and engine timeout; a fresh Pro T4 cold
+   start was measured at roughly 5–13 minutes depending on the CUDA kernel
+   build/download. The 2-vCPU Free-shaped profile took roughly 30
    minutes on its first CUDA kernel build (the setup wizard/example default is
    `HEALTH_TIMEOUT=2700` / 45 minutes).
 
@@ -354,8 +355,17 @@ $EDITOR colab.env            # optional: GPU (T4/L4), budget, a different tier
 ./colabctl doctor            # preflight, zero cost
 ./colabctl selftest          # offline tests, zero cost
 ./colabctl up                # ~5–13 min paid / ~30 min Free-shaped; prints the endpoint
+./colabctl start --verbose   # same, streams every step with elapsed timestamps
 ./colabctl status
 ```
+
+`start`/`up` shows the current lifecycle step (Preflight, Provisioning VM,
+Runtime, Profile, Bootstrapping, Waiting for engine, Tunnel, Supervisor), the
+cold-start estimate for your plan, and elapsed/max wait time; on an interactive
+terminal the current step line has an ASCII spinner. `Waiting for engine`
+updates about once a minute during the long model download / first CUDA kernel
+build. `--verbose` prints every step with `+m:ss` timestamps and no spinner for
+logs/pipes; `--json-events` remains the machine-readable JSONL contract.
 
 The defaults are valid for a paid T4 — you do **not** need to edit `POLY_MODEL`
 just to start. On a free tier, `TIER=auto` selects the `FREE_*` profile
@@ -390,7 +400,7 @@ OpenAI-compatible client at the rendered URL. When you are done:
 | `app` | interactive terminal UI (`tui.py`, TTY only): status card, Start/Stop, Cost/time-left, auth command + Retry + foreground fallback, endpoint copy (opt-in OSC 52), minimal streaming chat; non-TTY prints CLI fallback; never holds the lifecycle lock |
 | `install-launcher` | install user-level Linux `.desktop` (`Terminal=true`) or macOS `.command` launcher for `colabctl app`; refuses symlinks; WSL2 prints direct-run guidance |
 | `uninstall-launcher` | remove the user-level launcher (idempotent; WSL2 reports nothing installed) |
-| `up` | provision → install → start → tunnel → supervise → render clients; thin client of the detached worker; paid start needs interactive confirmation or `--yes`; `--json-events` emits JSONL journal events |
+| `up` | provision → install → start → tunnel → supervise → render clients; thin client of the detached worker; paid start needs interactive confirmation or `--yes`; human mode prints the current step and cold-start estimate, with an elapsed/max spinner on a TTY; `--verbose` streams every step with elapsed timestamps (no spinner); `--json-events` emits JSONL journal events (not with `--verbose`) |
 | `start` | alias for `up` (same options and safety checks) |
 | `down` | stop `COLAB_SESSION`, verify, record; thin client of the detached worker; `--all` forces stop-all when assignment lag remains; `--json` emits the versioned teardown result |
 | `stop` | alias for `down` (same options and safety checks) |

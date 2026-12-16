@@ -522,6 +522,16 @@ UI `tui.py` / `colabctl app`.
   action. `config --json` and `auth --json` remain versioned/redacted.
   Subprocesses capture stdout/stderr separately with timeouts and redacted
   stable errors; JSON/events never carry secrets/prompts/model output.
+- **Start progress/verbose UX:** human `up`/`start` prints the current step
+  (Preflight, Provisioning VM, Runtime, Profile, Bootstrapping, Waiting for
+  engine, Tunnel, Supervisor), the plan-specific cold-start estimate, and the
+  engine timeout. On an interactive non-dumb TTY the current step line updates
+  with an ASCII spinner and `elapsed / max` time; non-TTY/plain output prints
+  step lines without carriage-return animation. `--verbose` prints every
+  journal step with `+m:ss` timestamps and no spinner; combining `--verbose`
+  with `--json-events` is a usage error. Engine-health wait emits an initial
+  event and periodic (~60s) elapsed updates; the client wait timeout is
+  `max(45 min, HEALTH_TIMEOUT + 15 min)`. JSON/event contracts are unchanged.
 - **Single-owner lifecycle worker (P2.8):** only the detached
   `_lifecycle-worker` holds `state/colabctl.lock` and executes Start/Stop.
   Synchronous `up`/`start`/`down`/`stop` (including `--json-events`/`--json`)
@@ -589,7 +599,9 @@ UI `tui.py` / `colabctl app`.
   `start --json-events [--yes]` (paid `--yes` only after explicit TUI
   confirmation; Free omits it), Stop uses `stop --json`, and status/config/
   auth/cost use their versioned `--json` contracts. Start is disabled while
-  starting; Stop is global via `3`/Ctrl-X and duplicate Stops are idempotent.
+  starting and its notice includes the plan's typical cold-start time and
+  configured engine timeout; Stop is global via `3`/Ctrl-X and duplicate
+  Stops are idempotent.
   The TUI reads `state/lifecycle/journal.jsonl*` read-only for replay/reconnect
   from the last sequence, tolerates malformed/oversized tails, and handles
   hung/disconnected streams without blocking Stop/quit/resize.

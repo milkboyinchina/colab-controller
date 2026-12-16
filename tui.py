@@ -1958,8 +1958,20 @@ class TuiApp:
         self.screen = "home"
         self.input_buffer = ""
         self._start_cancel_event = threading.Event()
-        self._set_notice("Start requested; provisioning progress will appear below.",
-                         "info")
+        settings = (self.config_doc or {}).get("settings")
+        settings = settings if isinstance(settings, dict) else {}
+        try:
+            health_timeout = int(str(settings.get("HEALTH_TIMEOUT") or "2700"))
+        except (TypeError, ValueError):
+            health_timeout = 2700
+        wait_timeout = max(45 * 60.0, float(max(1, health_timeout)) + 15 * 60.0)
+        timeout_min = max(1, int(round(health_timeout / 60.0)))
+        estimate = ("Free-shaped cold start typically ~30 min (first CUDA kernel build)"
+                    if is_free else
+                    "paid cold start typically ~5-13 min (CUDA kernel build + model download)")
+        self._set_notice(
+            f"Start requested; {estimate}; engine timeout {timeout_min} min. "
+            "Provisioning progress will appear below.", "info")
         cancel_event = self._start_cancel_event
 
         def worker():
@@ -1967,7 +1979,7 @@ class TuiApp:
                 result = self.runner.stream_json_events(
                     args,
                     lambda rec: self.events.put({"type": "op_event", "event": rec}),
-                    cancel_event, timeout=45 * 60.0)
+                    cancel_event, timeout=wait_timeout)
                 self.events.put({"type": "start_done", "result": result})
             except Exception as exc:
                 self.events.put({

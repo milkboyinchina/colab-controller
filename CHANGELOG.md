@@ -34,6 +34,14 @@ own additive `schema_version`.
   `TUNNEL_PORT=auto` is rejected (fixed port required); fixed `POLY_PORT` is
   probed inside the VM before bootstrap and fails `PORT_BUSY` early (auto still
   probes 8081–8099 at Start).
+- `colabctl start`/`up` now shows the current lifecycle step, a plan-specific
+  cold-start estimate, and elapsed/max wait time, with an ASCII spinner on an
+  interactive terminal; non-TTY output stays plain lines. `--verbose` streams
+  every step with `+m:ss` timestamps (rejected together with `--json-events`).
+  The engine-health wait emits an initial progress event plus ~60s elapsed
+  updates, and the CLI/TUI client wait adapts to `HEALTH_TIMEOUT + 15 min`.
+  The TUI Start notice also shows the typical cold-start time and engine
+  timeout.
 
 ### Documentation
 
