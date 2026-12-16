@@ -13,6 +13,18 @@ framework. The Colab CLI is a separate install with its own Python requirement
 and holds the tunnel. Clients see `http://127.0.0.1:18081/v1` by default;
 nothing is exposed publicly, and the VM is gone once you stop it.
 
+> **No measurement guarantee / upstream changes:** nothing in this repository
+> is a guarantee or commitment. Speeds, residency, context limits, download
+> sizes, fit estimates, CU costs/rates, GPU power caps and clocks, VM specs
+> (RAM, VRAM, vCPU, disk, GPU model/allocation), Free-shaped metering,
+> cold-start times and model/engine behavior are point-in-time observations.
+> **Google Colab**, **PolyStrata**, Hugging Face and model providers can change
+> pricing/CU rates, quotas, GPU allocation or power limits, VM specifications,
+> Free-tier rules, auth/CLI behavior, engine/model support, releases, files,
+> checksums, names and licences at any time without notice. Verify current
+> Colab pricing/terms and model licences before paying; results and costs may
+> differ, and a model may fail to fit or run.
+
 | Term | Meaning |
 |---|---|
 | **PolyStrata / `strata-poly`** | the inference engine, cloned onto the VM at runtime |
@@ -521,7 +533,7 @@ Six settings are traps; the example comments each one:
 | `POLY_REF` | Default `latest-release` pins the latest stable PolyStrata release so setup downloads its matching ready-made `strata-poly` engine; `main` can be ahead of the release asset and fall back to a slow local compile. |
 | `POLY_KV` | The engine default is `int8`, not `q8_0`. Omitting it silently changes the cache format. |
 | `POLY_MODEL` | Must be valid **for** `POLY_FAMILY`. The installer accepts a union of tokens, so a mismatch only fails after the download starts. |
-| `OVERRIDE_SHA256` | An override with no resolvable checksum is **refused**, not silently accepted. With it empty, bootstrap resolves `SHA256SUMS.txt`, `SHA256SUMS`, or the file's Hugging Face LFS SHA-256. See [MODELS.md](MODELS.md) for compatible uncensored/abliterated fine-tunes and `OVERRIDE_VARIANT` syntax. |
+| `OVERRIDE_SHA256` | An override with no resolvable checksum is **refused**, not silently accepted. With it empty, bootstrap resolves `SHA256SUMS.txt`, `SHA256SUMS`, or the file's Hugging Face LFS SHA-256. See [MODELS.md](MODELS.md#using-your-own-model) for using your own model, compatible uncensored/abliterated fine-tunes and `OVERRIDE_VARIANT` syntax. |
 | `TUNNEL_PORT` | Fixed on purpose: rendered client configs point at it. If it is busy, `up` fails rather than moving it. |
 
 `setup`, `config set` and preflight validate bounds: `POLY_CONTEXT`/`FREE_CONTEXT`
@@ -583,6 +595,39 @@ compatibility notes is in **[MODELS.md](MODELS.md)**. Compatible uncensored and
 abliterated community fine-tunes (Qwen4, Inkling, LFM2.5, Qwen3.6, Ornith,
 Gemma 4) with overlay configuration are in the
 [uncensored / abliterated section](MODELS.md#uncensored--abliterated-models).
+
+## Using your own model
+
+`colabctl setup` only lists the curated `KNOWN_MODELS` choices. You can still
+run your own same-architecture fine-tune, quantization or abliterated model
+with the **custom trunk overlay**:
+
+1. Configure the closest same-architecture base family/tier with `setup`
+   (for example `--plan paid-t4 --family qwen36 --model UD-Q2_K_XL` or
+   `--plan free --model inkling/UD-Q2_K_XL`).
+2. Put your GGUF in a Hugging Face repository (private/gated repositories need
+   `HF_TOKEN` in `colab.env`).
+3. Edit `colab.env` directly — `OVERRIDE_*` keys are not in `config set`'s
+   allowlist — setting `OVERRIDE_HF_REPO`, `OVERRIDE_VARIANT` (path prefix or
+   filename/quant selector such as `Q4_K_M`), and optionally
+   `OVERRIDE_SHA256` (empty means resolve from `SHA256SUMS.txt`,
+   `SHA256SUMS`, or HF LFS metadata; unresolved checksums are refused).
+4. Run `./colabctl doctor` then `./colabctl start`. Bootstrap resolves the
+   file, verifies SHA-256 before replacing anything, keeps the official file
+   as `*.gguf.official`, and logs the result; check `./colabctl logs` if needed.
+5. To switch/revert, clear or change the `OVERRIDE_*` values and start again
+   (each Start is a fresh VM).
+
+For a family/model that upstream PolyStrata `setup.sh` supports but this
+harness's `KNOWN_MODELS` does not list, edit `POLY_FAMILY`, `POLY_MODEL`,
+`POLY_CONTEXT`, `POLY_KV` (and `POLY_MTP`/`POLY_DRAFTER` as needed) manually
+in `colab.env`; `setup`/`config set` intentionally reject names outside the
+built-in list. Local GGUF files on your computer are not uploaded by
+bootstrap — host them on Hugging Face for the overlay, or copy them to the VM
+and run PolyStrata manually via `colabctl shell`. Full step-by-step
+instructions (including multi-shard Qwen4 rules, checksum commands, examples
+and caveats) are in
+**[MODELS.md](MODELS.md#using-your-own-model)**.
 
 ## What `up` does
 

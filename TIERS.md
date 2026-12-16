@@ -3,6 +3,17 @@
 Which model, which quantized tier, which GPU, and what it costs. Read this
 before editing `POLY_MODEL`.
 
+> **No measurement guarantee / upstream changes:** every number below and in
+> this repository is a point-in-time observation, not a guarantee or
+> commitment. **Google Colab**, **PolyStrata**, Hugging Face and model
+> providers can change CU costs/rates, quotas, GPU allocation, GPU power caps
+> or clocks, VM specifications (RAM, VRAM, vCPU, disk), Free-tier metering,
+> engine/model support, releases, files, checksums, names and licences at any
+> time without notice. Fit, speed, residency, cost and behavior can differ;
+> verify current Colab pricing/terms and model licences before relying on
+> them. For using your own model or fine-tune, see
+> [MODELS.md](MODELS.md#using-your-own-model).
+
 Everything here traces to one of three sources, marked throughout:
 
 | Marker | Meaning |

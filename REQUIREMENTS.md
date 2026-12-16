@@ -1,5 +1,14 @@
 # Requirements
 
+> **No measurement guarantee / upstream changes:** all figures and behavior
+> described here (speeds, fits, downloads, CU costs/rates, GPU power caps,
+> VM specs, quotas, Free-shaped metering, cold-start timings, engine/model
+> support and file/checksum names) are point-in-time observations, not
+> guarantees. Google Colab, PolyStrata, Hugging Face and model providers can
+> change any of them at any time without notice. Verify current Colab
+> pricing/terms and model licences before paying. For using your own model or
+> fine-tune, see [MODELS.md](MODELS.md#using-your-own-model).
+
 `colabctl` has **no Python dependencies**. It imports only the standard library,
 so there is no `requirements.txt` to install and no virtualenv to create for the
 tool itself. The Colab CLI is a separate program and does have dependencies,
@@ -285,8 +294,10 @@ not start, whatever the VRAM says.
 
 The full selection matrix — every tier, its residency, expected speed, the GPU
 ladder, the cost of CPU offloading and the compute-unit figures — is in
-**[TIERS.md](TIERS.md)**. The complete setup model list, Free-shaped choices
-and switching examples are in **[MODELS.md](MODELS.md)**. Summary:
+**[TIERS.md](TIERS.md)**. The complete setup model list, Free-shaped choices,
+switching examples, compatible uncensored/abliterated fine-tunes and
+[instructions for using your own model](MODELS.md#using-your-own-model) are in
+**[MODELS.md](MODELS.md)**. Summary:
 
 | Family | Smallest useful tier | Download | RAM floor | Paid tier required? |
 |---|---|---:|---:|:--:|
