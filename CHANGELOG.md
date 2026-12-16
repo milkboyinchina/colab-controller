@@ -4,6 +4,19 @@ All notable changes to `colab-controller` are documented here. The version
 covers the `colabctl` CLI and terminal UI surface; JSON contracts carry their
 own additive `schema_version`.
 
+## [Unreleased]
+
+### Added
+
+- Terms of Service note in `README.md` and `docs/OPERATIONS.md` (official
+  Colab CLI + local-loopback-only tunnel, user responsibility for Google's
+  Colab Additional Terms/FAQ, paid-plan-with-positive-CU-balance guidance for
+  remote/automated use, single-user/no-resale warning, not affiliated with
+  Google), plus a Free-shaped profile warning in `README.md`, `docs/OPERATIONS.md`,
+  `MODELS.md`, `TIERS.md`, `REQUIREMENTS.md` and `colab.env.example` about
+  free-of-charge runtimes without a positive compute-unit balance restricting
+  SSH/remote-control and non-notebook use.
+
 ## [3.1.0] - 2026-12-16
 
 ### Added

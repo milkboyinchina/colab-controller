@@ -39,6 +39,13 @@ Free-shaped requests the 12 GB T4 shape (~12.7 GiB RAM, 15 GiB VRAM, 2 vCPU)
 and does not use a paid High-RAM shape. CU metering still depends on the
 signed-in Colab account.
 
+> **Terms of Service warning:** Google restricts SSH/remote-control and
+> non-notebook use on free-of-charge runtimes without a positive compute-unit
+> balance and may terminate them without warning. Run a Free-shaped profile
+> only on a paid plan with a positive CU balance or after confirming your use
+> fits Google's current terms — see
+> [README.md](README.md#terms-of-service-note).
+
 | Model (family / tier) | Default context | Download | Fit / notes | Status |
 |---|---:|---:|---|---|
 | **`inkling / UD-Q2_K_XL`** (default) | 32K | 9.7 GB | 100% resident on free T4; 24.6 tok/s measured; 1.14 GiB `RssAnon` | **measured** |

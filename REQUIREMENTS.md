@@ -282,9 +282,15 @@ actually reports. `TIER=free` is a **Free-shaped profile** (12 GB T4 / inkling,
 no High-RAM request), not proof that the signed-in account is unmetered: on a
 Pro/Pro+ account the standard T4 can still consume CU. Verify actual usage with
 `colab usage` and the ledger; use a genuinely non-metered Free account for
-zero-CU runs. The Free setup profile sets `HEALTH_TIMEOUT=2700` as a generous
-bound for slower 2-vCPU setup and model downloads (manual example default
-`2700`); the ready-made-engine cold start was measured at ~4m13s on a Free T4.
+zero-CU runs. **Terms of Service warning:** Google restricts SSH/remote-control
+and non-notebook use on free-of-charge runtimes without a positive compute-unit
+balance and may terminate them without warning; run a Free-shaped profile only
+on a paid plan with a positive CU balance or after confirming your use fits
+Google's current terms — see
+[README.md](README.md#terms-of-service-note). The Free setup profile sets
+`HEALTH_TIMEOUT=2700` as a generous bound for slower 2-vCPU setup and model
+downloads (manual example default `2700`); the ready-made-engine cold start was
+measured at ~4m13s on a Free T4.
 
 > The Pro figures are from one Pro account (50 GiB RAM, 236 GB disk, 8 vCPU);
 > the free figures were measured on a free-tier T4 (12 GB RAM, 113 GB disk,

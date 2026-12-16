@@ -111,7 +111,11 @@ OpenAI-compatible client at the rendered URL. When you are done:
   shape can consume compute units; verify with `colab usage`/the ledger).
   Paid T4/L4 report separate conservative startup estimates. A noninteractive
   paid `start`/`up` without `--yes` fails safely before provisioning; the
-  harness never silently adds `--yes`.
+  harness never silently adds `--yes`. **Terms of Service warning:** see
+  [Terms of Service note](#terms-of-service-note) below before running a
+  Free-shaped profile; Google restricts SSH/remote-control and non-notebook
+  use on free-of-charge runtimes without a positive compute-unit balance and
+  may terminate them without warning.
 - **Setup GPU/model/cost:** setup offers only the measured paid GPUs (T4:
   ~2.17 CU/hr, 10 CU ≈ 4.6 h, 40 CU ≈ 18.4 h; L4: ~2.72 CU/hr, 10 CU ≈ 3.7 h,
   40 CU ≈ 14.7 h); `G4/H100/A100` remain manual `colab.env` settings. Model
@@ -153,6 +157,29 @@ OpenAI-compatible client at the rendered URL. When you are done:
   verified teardown/death-recovery tests; failures then use the same verified
   teardown as `down --json`. The manual `colab.env.example` default
   deliberately stays `false`.
+
+### Terms of Service note
+
+`colabctl` uses Google's official Colab CLI (`colab ssh --proxy-mode`) and
+forwards the endpoint to local loopback only (`127.0.0.1`); it does not expose
+the VM publicly, sell/rent/share access, or run a multi-user service. You are
+responsible for complying with Google's [Colab Additional Terms of
+Service](https://research.google.com/colaboratory/tos_v6.html) and [FAQ
+restricted activities](https://research.google.com/colaboratory/faq.html#disallowed-activities).
+This note is informational, not legal advice.
+
+- **Use a paid plan with a positive compute-unit balance for remote/automated
+  use.** Google's FAQ restricts free-of-charge managed runtimes without a
+  positive CU balance — including *remote control such as SSH shells* and
+  *bypassing the notebook UI to interact primarily via a web UI* — and may
+  terminate them without warning.
+- On **all** tiers, Google disallows file hosting, media serving or other web
+  service offerings not related to interactive compute, sharing/reselling
+  access to Colab, and accessing Colab other than as authorized. Keep the
+  endpoint local and single-user, and check the current terms before relying
+  on a long-running session.
+- Not affiliated with or endorsed by Google; terms, quotas and enforcement can
+  change at any time.
 
 ## Configuration validation and runtime settings
 
@@ -206,6 +233,13 @@ The shipped fallback is **Inkling 2 Mini `UD-Q2_K_XL`** (9.7 GB, no PLE table).
 > `setup` sets `HEALTH_TIMEOUT=2700` as a generous bound for slower 2-vCPU
 > setup and model downloads; the ready-made-engine cold start was ~4m13s on a
 > Free T4.
+>
+> **Terms of Service warning:** Google restricts SSH/remote-control and
+> non-notebook use on free-of-charge runtimes without a positive compute-unit
+> balance and may terminate them without warning. Run a Free-shaped profile
+> only on a paid plan with a positive CU balance or after confirming your use
+> fits Google's current terms — see
+> [Terms of Service note](#terms-of-service-note).
 
 Which model, quant and GPU to pick, with speed and cost for each, is in
 **[TIERS.md](../TIERS.md)**. The full list of setup choices — including the

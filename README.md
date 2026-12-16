@@ -79,6 +79,26 @@ colab version                                     # 0.8.1 is the tested version
 More platform-specific setup (including `pipx`, Debian/macOS commands and
 WSL2 notes) is in [docs/INSTALL.md](docs/INSTALL.md#requirements).
 
+## Terms of Service note
+
+`colabctl` uses Google's official Colab CLI (`colab ssh --proxy-mode`) and
+forwards the endpoint to local loopback only (`127.0.0.1`): it does not expose
+the VM publicly or resell/share access. You are responsible for complying with
+Google's [Colab Additional Terms of Service][colab-tos] and [FAQ restricted
+activities][colab-faq]. This note is informational, not legal advice.
+
+- **For remote/automated use, use a paid plan with a positive compute-unit
+  balance.** Google's FAQ restricts free-of-charge managed runtimes without a
+  positive CU balance — including *remote control such as SSH shells* and
+  *bypassing the notebook UI to interact primarily via a web UI* — and may
+  terminate them without warning.
+- On **all** tiers, Google disallows web service offerings not related to
+  interactive compute, sharing/reselling access to Colab, and accessing Colab
+  other than as authorized. Keep the endpoint local and single-user, and check
+  the current terms before relying on a long-running session.
+- Not affiliated with or endorsed by Google; terms, quotas and enforcement can
+  change at any time.
+
 ## Quick start (terminal UI)
 
 The recommended path is `colabctl app` (or its desktop launcher). `colabctl`
@@ -262,7 +282,12 @@ your personal keys); override with `TUNNEL_IDENTITY` or disable with
 **Free-shaped profile (`TIER=free`):** requests a 12 GB T4 / Inkling profile
 (no High-RAM); CU metering still depends on your Colab account. Free-shaped
 profiles have **no local CU soft/hard limits**, and Google Colab may stop the
-VM without warning — save work often and verify teardown. See
+VM without warning — save work often and verify teardown. **Terms of Service
+warning:** Google restricts SSH/remote-control and non-notebook use on
+free-of-charge runtimes without a positive compute-unit balance (and may
+terminate them without warning); run a Free-shaped profile only on a paid
+plan with a positive CU balance or after confirming your use fits Google's
+current terms — see [Terms of Service note](#terms-of-service-note). See
 [MODELS.md](MODELS.md) for Free choices; paid T4/L4 defaults are in
 [TIERS.md](TIERS.md). Paid budgets are **per-session** (soft warns only; hard
 auto-stops; each Start begins at 0 CU; history ledger is not a limit). Idle and
@@ -324,3 +349,6 @@ release tags are immutable.
 
 Release notes and version history are in [CHANGELOG.md](CHANGELOG.md). Current
 release: `v3.1.0`. See [LICENSE](LICENSE) for licence terms.
+
+[colab-tos]: https://research.google.com/colaboratory/tos_v6.html
+[colab-faq]: https://research.google.com/colaboratory/faq.html#disallowed-activities

@@ -45,6 +45,13 @@ That split is why `qwen4` cannot run on a free tier (RAM) while Inkling can
 | **Pro**, want maximum quality | `qwen4` / `UD-Q3_K_XL` @ 64 K | ~0–20 % slower, materially better weights |
 | **Free tier** (~12.7 GiB RAM) | `inkling` / `UD-Q2_K_XL` @ 32 K | **measured on a 12 GB free T4**: 100 % resident, 24.6 tok/s at 27.7 K, **1.14 GiB RssAnon** |
 
+> **Terms of Service warning:** Google restricts SSH/remote-control and
+> non-notebook use on free-of-charge runtimes without a positive compute-unit
+> balance and may terminate them without warning. Run a Free-shaped profile
+> only on a paid plan with a positive CU balance or after confirming your use
+> fits Google's current terms — see
+> [README.md](README.md#terms-of-service-note).
+
 `colabctl setup` offers these choices in its model menu (paid: every family/
 tier below, with unmeasured entries marked; Free-shaped: the measured
 `inkling / UD-Q2_K_XL @32K` default plus unmeasured upstream-estimated fits
