@@ -74,10 +74,23 @@ BILLING_WARNING = (
     "and billing may continue."
 )
 ENDPOINT_SELECT_HINT = (
-    "Endpoint is plain selectable text. To copy, select it with your terminal's "
-    "mouse/keyboard, or use the explicit copy action (OSC 52 is opt-in and "
-    "disabled when terminal support is unknown)."
+    "Press 4 to copy (OSC 52 opt-in), or select the endpoint text manually."
 )
+SECTION_RULE_CHAR = "─"
+FIELD_LABEL_WIDTH = 13
+MAX_SECTION_WIDTH = 110
+ANSI_STYLES = {
+    "title": "1;36",
+    "section": "1;36",
+    "warning": "33",
+    "good": "32",
+    "warn": "33",
+    "error": "1;91",
+    "dim": "2",
+    "notice_info": "36",
+    "notice_warning": "33",
+    "notice_error": "1;91",
+}
 
 # Fixed-argv thin-client allowlist. No arbitrary args, shell, URLs or paths.
 CLI_ARGS_ALLOWLIST = (
@@ -1339,6 +1352,39 @@ def _safe(value, limit: int = 300) -> str:
     return _truncate_plain(str(value), limit)
 
 
+def _wrap_plain(text: str, width: int) -> list:
+    """Greedy word-wrap already-sanitized text; hard-split long tokens."""
+    limit = max(8, int(width))
+    raw = str(text).replace("\n", " ")
+    if not raw.strip():
+        return [""]
+    lines = []
+    current = ""
+    for word in raw.split(" "):
+        if not word:
+            continue
+        candidate = word if not current else f"{current} {word}"
+        if len(candidate) <= limit:
+            current = candidate
+            continue
+        if current:
+            lines.append(current)
+        while len(word) > limit:
+            lines.append(word[:limit])
+            word = word[limit:]
+        current = word
+    if current or not lines:
+        lines.append(current)
+    return lines
+
+
+def _ansi_style_line(style: str, text: str) -> str:
+    code = ANSI_STYLES.get(style)
+    if not code or not text or not text.strip():
+        return text
+    return f"\x1b[{code}m{text}\x1b[0m"
+
+
 class TuiApp:
     """Single-UI-thread terminal app with background workers and bounded queues."""
 
@@ -1766,6 +1812,29 @@ class TuiApp:
     def endpoint(self) -> "str | None":
         return endpoint_from_config(self.config_doc)
 
+    def endpoint_live_status(self) -> tuple:
+        """Return (is_live, label) for the configured loopback endpoint."""
+        endpoint = self.endpoint()
+        if endpoint is None:
+            return False, "[OFFLINE: no endpoint configured]"
+        state, _reason = self.status_summary()
+        doc = self.status_doc if isinstance(self.status_doc, dict) else {}
+        session = doc.get("session") if isinstance(doc.get("session"), dict) else {}
+        tunnel = doc.get("tunnel") if isinstance(doc.get("tunnel"), dict) else {}
+        live = bool(session.get("live"))
+        tunnel_up = bool(tunnel.get("up"))
+        if self.stop_in_progress or state == "STOPPING":
+            return False, "[OFFLINE: stopping]"
+        if live and tunnel_up and state == "READY":
+            return True, "[LIVE: tunnel up, session ready]"
+        if live and tunnel_up:
+            return False, f"[NOT READY: state {state}; tunnel up]"
+        if tunnel_up:
+            return False, "[OFFLINE: tunnel up, session not running]"
+        if live:
+            return False, "[OFFLINE: session running, tunnel down]"
+        return False, "[OFFLINE: session not running, tunnel down]"
+
     def current_plan(self) -> dict:
         status_plan = (self.status_doc or {}).get("plan")
         if isinstance(status_plan, dict) and status_plan:
@@ -1826,6 +1895,35 @@ class TuiApp:
         if not self.auth_authenticated():
             return "auth not verified"
         return None
+
+    def format_cost_parts(self) -> tuple:
+        """Return (summary, caveat) for the home-screen Cost field."""
+        doc = self.cost_doc
+        free = bool(self.current_plan().get("free"))
+        caveat = ("CU metering depends on your Colab account; verify with colab usage"
+                  if free else
+                  "local cumulative stop threshold, not a guaranteed account cap")
+        if not isinstance(doc, dict):
+            err = self.data_errors.get("cost")
+            text = "unknown" + (f" ({err})" if err else " (check pending)")
+            return text, caveat
+        budget = doc.get("budget") if isinstance(doc.get("budget"), dict) else {}
+        spent = budget.get("spent", doc.get("accrued_cu"))
+        soft = budget.get("soft", doc.get("soft_total"))
+        hard = budget.get("hard", doc.get("hard_total"))
+        remaining = budget.get("remaining_hard")
+        state = budget.get("state")
+        parts = []
+        if spent is not None:
+            parts.append(f"spent {_safe(spent, 30)} CU")
+        if soft is not None or hard is not None:
+            parts.append(f"budget {_safe(soft, 30) if soft is not None else '?'}/"
+                         f"{_safe(hard, 30) if hard is not None else '?'} soft/hard")
+        if remaining is not None:
+            parts.append(f"{_safe(remaining, 30)} CU left")
+        if state:
+            parts.append(f"state {_safe(state, 30)}")
+        return (" · ".join(parts) if parts else "unknown"), caveat
 
     def format_cost(self) -> str:
         doc = self.cost_doc
@@ -2503,139 +2601,350 @@ class TuiApp:
 
     # ── rendering ────────────────────────────────────────────────────────
 
-    def render_lines(self) -> list:
-        state, reason = self.status_summary()
-        status_doc = self.status_doc if isinstance(self.status_doc, dict) else {}
-        session = status_doc.get("session") if isinstance(status_doc.get("session"), dict) else {}
-        tunnel = status_doc.get("tunnel") if isinstance(status_doc.get("tunnel"), dict) else {}
-        endpoint = self.endpoint()
-        auth_status, auth_detail, auth_cmd = self.auth_summary()
-        plan = self.current_plan()
-        plan_text = ("Free-shaped (account-dependent CU metering)" if plan.get("free")
-                     else f"Paid profile ({_safe(plan.get('gpu') or '?', 30)})")
-        lines = [
-            "Colab Controller — Terminal UI",
-            "[WARNING] " + BILLING_WARNING,
+    # ── layout helpers ──────────────────────────────────────────────────
+
+    def _layout_cols(self, cols=None) -> int:
+        if cols is None:
+            cols, _rows = self.terminal.size()
+        return max(38, min(int(cols), MAX_SECTION_WIDTH))
+
+    def _section_entry(self, title: str, cols: int, group: str = "normal") -> tuple:
+        width = max(30, min(int(cols), MAX_SECTION_WIDTH))
+        prefix = f"{SECTION_RULE_CHAR * 2} {title} "
+        fill = max(2, width - len(prefix))
+        return ("section", prefix + SECTION_RULE_CHAR * fill, group)
+
+    def _field_entries(self, label: str, value, cols: int, *,
+                       style: str = "", group: str = "normal") -> list:
+        prefix = "  " + label.ljust(FIELD_LABEL_WIDTH) + " "
+        safe = _safe(value, 1000)
+        width = max(12, int(cols) - len(prefix))
+        chunks = _wrap_plain(safe, width)
+        return [
+            (style, ((prefix if idx == 0 else " " * len(prefix)) + chunk).rstrip(),
+             group)
+            for idx, chunk in enumerate(chunks)
         ]
-        if self.screen == "confirm_quit":
-            lines.extend([
-                "",
-                "Quit Colab Controller?",
-                "The session may still be running and billing.",
-                "  k / Enter  Keep running and exit (default)",
-                "  s          Stop session, verify teardown, then exit",
-                "  c / Esc    Cancel and return",
-            ])
-            if self.notice:
-                lines.append("")
-                lines.append(f"[{self.notice_kind}] {self.notice}")
-            return lines
-        if self.screen == "confirm_start":
-            lines.extend([
-                "",
-                "Start confirmation:",
-                f"  Plan: {plan_text}    Model: {self.profile_text()}",
-            ])
-            if plan.get("free"):
-                lines.append("  Free-shaped profile: requests a 12 GB T4 (no High-RAM shape).")
-                lines.append("  CU metering depends on your Colab account; verify "
-                             "with `colab usage` before/after Start.")
-            else:
-                lines.append(
-                    "  Paid start: provisioning a paid Colab GPU may consume compute units.")
-                lines.append(
-                    "  The hard budget is a local cumulative stop threshold, not a "
-                    "guaranteed account cap.")
-                next_action = (self.cost_doc or {}).get("next_action") if isinstance(
-                    self.cost_doc, dict) else None
-                if isinstance(next_action, dict) and next_action.get("text"):
-                    lines.append("  " + _safe(next_action.get("text"), 180))
-            lines.extend([
-                "  Confirm?  y = Start   n / Enter / Esc = Cancel (default No)",
-                "  Global Stop: Ctrl-X or 3",
-            ])
-            if self.notice:
-                lines.append("")
-                lines.append(f"[{self.notice_kind}] {self.notice}")
-            return lines
-        if self.screen == "chat":
-            lines.extend([
-                "",
-                f"Chat — session {state} | model {self.profile_text()}",
-                f"Endpoint: {endpoint or 'unavailable'}",
-                ENDPOINT_SELECT_HINT,
-                "-" * 60,
-            ])
-            max_chat_lines = 14
-            scroll = list(self.chat_scrollback)[-max_chat_lines:]
-            if not scroll:
-                lines.append("(no messages yet)")
-            else:
-                lines.extend(scroll)
-            lines.append("-" * 60)
-            if self.chat_in_progress:
-                lines.append("Streaming... (Esc cancels; Ctrl-X Stop global)")
-            elif self.chat_stats:
-                lines.append("Last response: " + self.chat_stats)
-            lines.append(f"Chat input ({len(self.input_buffer)}/{MAX_INPUT_CHARS}): "
-                         f"{_safe(self.input_buffer, MAX_INPUT_CHARS)}_")
-            lines.append("Keys: Enter send | Esc cancel/back | Ctrl-X Stop global | "
-                         "Ctrl-C quit confirmation")
-            if self.notice:
-                lines.append(f"[{self.notice_kind}] {self.notice}")
-            return lines
-        # home
-        lines.extend([
-            "",
-            f"State: {state}  ({reason})",
-            f"Session: {_safe(session.get('name') or 'unknown', 80)} "
-            f"{'running' if session.get('live') else 'not running'}  |  "
-            f"Tunnel: {'up' if tunnel.get('up') else 'down'}  |  "
-            f"Engine: {self.format_engine()}",
-            f"Model: {self.profile_text()}  |  Plan: {plan_text}",
-            f"Auth: {auth_status} — {auth_detail}",
-            f"Auth command (run in a separate terminal): {auth_cmd}",
-        ])
-        if not self.auth_authenticated():
-            lines.append("  Sign in there, return here and select Retry auth (5). "
-                         "Start stays disabled until sign-in verifies.")
-            if auth_status == "AUTH_UNKNOWN":
-                lines.append("  If Retry keeps returning AUTH_UNKNOWN, select "
-                             "Foreground verify auth (6): colabctl auth --verify")
-        lines.extend([
-            f"Endpoint: {endpoint or 'unavailable (invalid/missing TUNNEL_PORT)'}",
-            "  " + ENDPOINT_SELECT_HINT,
-            f"Cost: {self.format_cost()}",
-            f"Time left: {self.format_time_left()}",
-            f"Operation: {_safe(self.active_operation_id or 'none', 80)}  "
-            f"Last event: {_safe(self.last_event_at or 'none', 30)}",
-        ])
-        if self.operation_progress:
-            lines.append("Progress:")
-            for entry in self.operation_progress:
-                lines.append("  " + _safe(entry, 180))
+
+    def _indented_entries(self, text, cols: int, *, style: str = "",
+                          indent: int = 4, group: str = "normal") -> list:
+        pad = " " * indent
+        chunks = _wrap_plain(_safe(text, 1000), max(12, int(cols) - indent))
+        return [(style, (pad + chunk).rstrip(), group) for chunk in chunks]
+
+    def _state_style(self, state: str) -> str:
+        if state in ("READY", "STOPPED"):
+            return "good"
+        if state == "ERROR":
+            return "error"
+        if state in ("STARTING", "STOPPING", "DEGRADED"):
+            return "warn"
+        return "dim"
+
+    def _notice_entries(self, cols: int) -> list:
+        if not self.notice:
+            return []
+        kind = self.notice_kind if self.notice_kind in (
+            "info", "warning", "error") else "info"
+        entries = [self._section_entry("NOTICE", cols, "essential")]
+        entries.extend(self._indented_entries(
+            f"[{kind}] {self.notice}", cols,
+            style=f"notice_{kind}", indent=2, group="essential"))
+        return entries
+
+    def _action_entries(self, cols: int) -> list:
         disabled = self.start_disabled_reason()
         start_label = "Start session"
         if disabled:
-            start_label += f" [disabled: {disabled}]"
-        lines.extend([
-            "",
-            "Actions:",
-            f"  1 {start_label}",
-            "  2 Open chat",
-            f"  3 Stop session (verified teardown)"
-            f"{' [in progress]' if self.stop_in_progress else ''}"
-            "   [global: Ctrl-X works on every screen]",
-            "  4 Copy endpoint (explicit; OSC 52 only if opt-in + supported)",
-            "  5 Retry auth check (read-only; never launches OAuth)",
-            "  6 Foreground verify auth (explicit; offered when AUTH_UNKNOWN)",
-            "  r Refresh status/cost/config/auth",
-            "  q Quit (confirmation: keep running default, or Stop)",
-        ])
-        if self.notice:
-            lines.append("")
-            lines.append(f"[{self.notice_kind}] {self.notice}")
-        return lines
+            short = {
+                "auth not verified": "auth",
+                "Start already in progress": "busy",
+                "Stop is in progress": "stopping",
+            }.get(disabled)
+            if short is None:
+                if disabled.startswith("session is "):
+                    short = _safe(disabled.split(" ", 2)[-1], 20)
+                else:
+                    short = "disabled"
+            start_label += f" [disabled: {short}]"
+        stop_label = "Stop session (verified teardown)"
+        if self.stop_in_progress:
+            stop_label += " [stopping]"
+        items = [
+            ("1", start_label),
+            ("2", "Open chat"),
+            ("3", stop_label),
+            ("4", "Copy endpoint"),
+            ("5", "Retry auth check (read-only)"),
+            ("6", "Foreground verify auth"),
+            ("r", "Refresh status/cost/auth"),
+            ("q", "Quit (keep running default or Stop)"),
+        ]
+        cells = [f"{key} {label}" for key, label in items]
+        left = cells[0::2]
+        right = cells[1::2]
+        left_w = max(len(cell) for cell in left)
+        right_w = max(len(cell) for cell in right)
+        gap = 3
+        entries = []
+        if 2 + left_w + gap + right_w <= int(cols):
+            for lcell, rcell in zip(left, right):
+                entries.append(("", "  " + lcell.ljust(left_w) + " " * gap + rcell,
+                                "essential"))
+        else:
+            for cell in cells:
+                entries.append(("", _safe("  " + cell, int(cols)), "essential"))
+        entries.append(("dim",
+                        "  Ctrl-X = Stop session from any screen (verified teardown)",
+                        "hint"))
+        return entries
+
+    # ── screen entries ──────────────────────────────────────────────────
+
+    def _confirm_quit_entries(self, cols: int) -> list:
+        entries = [
+            ("title", "Colab Controller — Terminal UI", "essential"),
+            ("warning", "[WARNING] " + BILLING_WARNING, "essential"),
+            self._section_entry("QUIT CONFIRMATION", cols, "essential"),
+            ("warn", "  Quit Colab Controller?", "essential"),
+            ("warn", "  The session may still be running and billing.", "essential"),
+            ("", "  k / Enter  Keep running and exit (default)", "essential"),
+            ("", "  s          Stop session, verify teardown, then exit", "essential"),
+            ("", "  c / Esc    Cancel and return", "essential"),
+        ]
+        entries.extend(self._notice_entries(cols))
+        return entries
+
+    def _confirm_start_entries(self, cols: int) -> list:
+        plan = self.current_plan()
+        plan_text = ("Free-shaped (account-dependent CU metering)" if plan.get("free")
+                     else f"Paid profile ({_safe(plan.get('gpu') or '?', 30)})")
+        entries = [
+            ("title", "Colab Controller — Terminal UI", "essential"),
+            ("warning", "[WARNING] " + BILLING_WARNING, "essential"),
+            self._section_entry("START CONFIRMATION", cols, "essential"),
+        ]
+        entries += self._field_entries("Plan:", plan_text, cols, group="essential")
+        entries += self._field_entries("Model:", self.profile_text(), cols,
+                                       group="essential")
+        if plan.get("free"):
+            entries += self._indented_entries(
+                "Free-shaped profile: requests a 12 GB T4 (no High-RAM shape).",
+                cols, indent=2, group="essential")
+            entries += self._indented_entries(
+                "CU metering depends on your Colab account; verify with "
+                "`colab usage` before/after Start.",
+                cols, indent=2, group="essential")
+        else:
+            entries += self._indented_entries(
+                "Paid start: provisioning a paid Colab GPU may consume compute units.",
+                cols, indent=2, style="warn", group="essential")
+            entries += self._indented_entries(
+                "The hard budget is a local cumulative stop threshold, not a "
+                "guaranteed account cap.", cols, indent=2, group="essential")
+            next_action = (self.cost_doc or {}).get("next_action") if isinstance(
+                self.cost_doc, dict) else None
+            if isinstance(next_action, dict) and next_action.get("text"):
+                entries += self._indented_entries(
+                    next_action.get("text"), cols, indent=2, style="dim",
+                    group="essential")
+        entries += [
+            ("", "  Confirm?  y = Start   n / Enter / Esc = Cancel (default No)",
+             "essential"),
+            ("", "  Global Stop: Ctrl-X or 3", "essential"),
+        ]
+        entries.extend(self._notice_entries(cols))
+        return entries
+
+    def _chat_entries(self, cols: int) -> list:
+        state, _reason = self.status_summary()
+        endpoint = self.endpoint()
+        live, live_label = self.endpoint_live_status()
+        entries = [
+            ("title", "Colab Controller — Terminal UI", "normal"),
+            ("warning", "[WARNING] " + BILLING_WARNING, "normal"),
+            self._section_entry("CHAT", cols, "normal"),
+        ]
+        entries += self._field_entries(
+            "Session:", f"{state}  ·  Model: {self.profile_text()}", cols,
+            group="normal")
+        entries += self._field_entries(
+            "Endpoint:", f"{endpoint or 'unavailable'}  {live_label}", cols,
+            style="good" if live else "warn", group="normal")
+        entries += self._indented_entries(ENDPOINT_SELECT_HINT, cols,
+                                          style="dim", indent=4, group="normal")
+        entries.append(("dim", SECTION_RULE_CHAR * min(int(cols), MAX_SECTION_WIDTH),
+                        "normal"))
+        max_chat_lines = 14
+        scroll = list(self.chat_scrollback)[-max_chat_lines:]
+        if not scroll:
+            entries.append(("", "(no messages yet)", "normal"))
+        else:
+            for line in scroll:
+                entries.append(("", line, "normal"))
+        entries.append(("dim", SECTION_RULE_CHAR * min(int(cols), MAX_SECTION_WIDTH),
+                        "normal"))
+        if self.chat_in_progress:
+            entries.append(("warn",
+                            "Streaming... (Esc cancels; Ctrl-X Stop global)",
+                            "normal"))
+        elif self.chat_stats:
+            entries.append(("", "Last response: " + self.chat_stats, "normal"))
+        entries.append(("",
+                        f"Chat input ({len(self.input_buffer)}/{MAX_INPUT_CHARS}): "
+                        f"{_safe(self.input_buffer, MAX_INPUT_CHARS)}_",
+                        "normal"))
+        entries.append(("dim",
+                        "Keys: Enter send | Esc cancel/back | Ctrl-X Stop global | "
+                        "Ctrl-C quit confirmation", "normal"))
+        entries.extend(self._notice_entries(cols))
+        return entries
+
+    def _home_entries(self, cols: int) -> list:
+        state, reason = self.status_summary()
+        status_doc = self.status_doc if isinstance(self.status_doc, dict) else {}
+        session = status_doc.get("session") if isinstance(
+            status_doc.get("session"), dict) else {}
+        tunnel = status_doc.get("tunnel") if isinstance(
+            status_doc.get("tunnel"), dict) else {}
+        plan = self.current_plan()
+        plan_text = ("Free-shaped (account-dependent CU metering)" if plan.get("free")
+                     else f"Paid profile ({_safe(plan.get('gpu') or '?', 30)})")
+        entries = [
+            ("title", "Colab Controller — Terminal UI", "essential"),
+            ("warning", "[WARNING] " + BILLING_WARNING, "essential"),
+            self._section_entry("STATUS", cols, "normal"),
+        ]
+        state_text = state if (not reason or reason == state) else f"{state} ({reason})"
+        entries += self._field_entries("State:", state_text, cols,
+                                       style=self._state_style(state), group="normal")
+        session_text = (
+            f"{_safe(session.get('name') or 'unknown', 80)} "
+            f"{'running' if session.get('live') else 'not running'} · "
+            f"tunnel {'up' if tunnel.get('up') else 'down'} · "
+            f"engine {self.format_engine()}")
+        entries += self._field_entries("Session:", session_text, cols, group="normal")
+        auth_status, auth_detail, auth_cmd = self.auth_summary()
+        entries += self._field_entries(
+            "Auth:", f"{auth_status} — {auth_detail}", cols,
+            style="good" if self.auth_authenticated() else "warn", group="normal")
+        if not self.auth_authenticated():
+            guidance = (f"Run `{auth_cmd}` in a separate terminal, sign in, then "
+                        "select 5 Retry auth.")
+            if auth_status == "AUTH_UNKNOWN":
+                guidance += (" If AUTH_UNKNOWN persists, select 6 Foreground verify "
+                             "auth (`colabctl auth --verify`).")
+            entries += self._field_entries("Next:", guidance, cols,
+                                           style="warn", group="extra")
+        entries.append(self._section_entry("CONNECTION", cols, "normal"))
+        entries += self._field_entries(
+            "Endpoint:", self.endpoint() or "unavailable (invalid/missing TUNNEL_PORT)",
+            cols, group="normal")
+        live, live_label = self.endpoint_live_status()
+        entries.append(("good" if live else "warn",
+                        " " * (2 + FIELD_LABEL_WIDTH + 1) + _safe(live_label, 200),
+                        "essential"))
+        entries += self._indented_entries(ENDPOINT_SELECT_HINT, cols,
+                                          style="dim", indent=4, group="hint")
+        entries += self._field_entries(
+            "Auth command:", f"{auth_cmd}  (run in a separate terminal)",
+            cols, group="normal")
+        entries.append(self._section_entry("USAGE", cols, "normal"))
+        entries += self._field_entries("Model:", self.profile_text(), cols,
+                                       group="normal")
+        entries += self._field_entries("Plan:", plan_text, cols, group="normal")
+        cost_main, cost_note = self.format_cost_parts()
+        entries += self._field_entries("Cost:", cost_main, cols, group="normal")
+        entries += self._field_entries("", cost_note, cols, style="dim",
+                                       group="optional")
+        entries += self._field_entries("Time left:", self.format_time_left(), cols,
+                                       group="normal")
+        entries.append(self._section_entry("ACTIVITY", cols, "normal"))
+        op_text = (f"{_safe(self.active_operation_id or 'none', 80)}  ·  "
+                   f"Last event: {_safe(self.last_event_at or 'none', 30)}")
+        entries += self._field_entries("Operation:", op_text, cols, group="optional")
+        if self.operation_progress:
+            entries.append(("",
+                            "  " + "Progress:".ljust(FIELD_LABEL_WIDTH) + " " +
+                            f"{len(self.operation_progress)} recent step(s)",
+                            "progress_header"))
+            total = len(self.operation_progress)
+            for idx, item in enumerate(self.operation_progress):
+                text = "    · " + _safe(item, max(20, int(cols) - 6))
+                entries.append(("" if idx == total - 1 else "dim", text, "progress"))
+        entries.append(self._section_entry("ACTIONS", cols, "essential"))
+        entries.extend(self._action_entries(cols))
+        entries.extend(self._notice_entries(cols))
+        return entries
+
+    def _render_entries(self) -> list:
+        cols = self._layout_cols()
+        if self.screen == "confirm_quit":
+            return self._confirm_quit_entries(cols)
+        if self.screen == "confirm_start":
+            return self._confirm_start_entries(cols)
+        if self.screen == "chat":
+            return self._chat_entries(cols)
+        return self._home_entries(cols)
+
+    def _tidy_entries(self, items: list) -> list:
+        """Drop section headers left without any visible content."""
+        cleaned = []
+        for idx, item in enumerate(items):
+            if item[0] == "section":
+                next_item = items[idx + 1] if idx + 1 < len(items) else None
+                if next_item is None or next_item[0] == "section":
+                    continue
+            cleaned.append(item)
+        return cleaned
+
+    def _fit_entries(self, entries: list, height: int) -> list:
+        if len(entries) <= height:
+            return entries
+        if self.screen == "chat":
+            if height <= 3:
+                return entries[:height]
+            return entries[:3] + entries[-(height - 3):]
+        items = list(entries)
+        items = [entry for entry in items if entry[2] != "hint"]
+        if len(items) <= height:
+            return self._tidy_entries(items)
+        items = [entry for entry in items if entry[2] != "extra"]
+        if len(items) <= height:
+            return self._tidy_entries(items)
+        while len(items) > height:
+            progress_idxs = [i for i, entry in enumerate(items)
+                             if entry[2] == "progress"]
+            if len(progress_idxs) > 1:
+                del items[progress_idxs[0]]
+                continue
+            break
+        if len(items) > height:
+            items = [entry for entry in items
+                     if entry[2] not in ("progress", "progress_header")]
+        if len(items) <= height:
+            return self._tidy_entries(items)
+        while len(items) > height:
+            idx = next((i for i in range(len(items) - 1, -1, -1)
+                        if items[i][2] == "optional"), None)
+            if idx is None:
+                break
+            del items[idx]
+        if len(items) <= height:
+            return self._tidy_entries(items)
+        while len(items) > height:
+            idx = next((i for i in range(len(items) - 1, -1, -1)
+                        if items[i][2] == "normal"), None)
+            if idx is None:
+                break
+            del items[idx]
+        if len(items) > height:
+            items = (items[:2] + items[-(height - 2):]
+                     if height > 2 else items[:height])
+        return self._tidy_entries(items)
+
+    def render_lines(self) -> list:
+        return [text for _style, text, _group in self._render_entries()]
 
     def render(self) -> str:
         cols, rows = self.terminal.size()
@@ -2644,19 +2953,22 @@ class TuiApp:
                     "[WARNING] " + BILLING_WARNING + "\n"
                     "Resize the terminal, or press Ctrl-C / q to quit.")
         else:
-            lines = self.render_lines()
-            # Bound each rendered line; trusted long warnings wrap in the
-            # terminal instead of losing meaning. All dynamic text was already
-            # sanitized above, and is sanitized again here.
+            # All dynamic text is sanitized before any trusted ANSI styling is
+            # added, so untrusted payloads can never emit control sequences.
             line_limit = 240
-            safe_lines = [_safe(line if line else " ", line_limit)
-                          for line in lines]
             height = max(5, rows - 1)
-            if len(safe_lines) > height:
-                if self.screen == "chat":
-                    safe_lines = safe_lines[:3] + safe_lines[-(height - 3):]
-                else:
-                    safe_lines = safe_lines[:height]
+            entries = self._fit_entries(self._render_entries(), height)
+            safe_entries = [
+                (_safe(text if text else " ", line_limit), style)
+                for style, text, _group in entries
+            ]
+            if self.terminal.ansi:
+                safe_lines = [
+                    _ansi_style_line(style, text)
+                    for text, style in safe_entries
+                ]
+            else:
+                safe_lines = [text for text, _style in safe_entries]
             text = "\n".join(safe_lines) + "\n"
         if self.terminal.ansi:
             self.terminal.write("\x1b[2J\x1b[H" + text)

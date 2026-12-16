@@ -462,7 +462,7 @@ class SanitizerAndTerminalTests(TuiBase):
         text = app.render()
         self.assertIn("Colab Controller", text)
         self.assertIn(tui.BILLING_WARNING, text)
-        self.assertIn("Actions:", text)
+        self.assertIn("── ACTIONS", text)
         # Resize signal marks dirty and renders normally.
         app.handle_signal(signal.SIGWINCH)
         self.assertTrue(app._resize_flag)
@@ -477,6 +477,78 @@ class SanitizerAndTerminalTests(TuiBase):
         self.assertIn(tui.BILLING_WARNING, out)
         self.assertNotIn(("stop", "--json"), [c[1] for c in self.runner.calls])
         self.assertNotIn("Billing stopped.", out)
+
+    def test_home_sections_and_explicit_endpoint_live_status(self):
+        runner = fakes.ScriptedRunner(dict(self.default_responses))
+        runner.responses[("status", "--json")] = status_doc(
+            state="STOPPED", live=False)
+        term = fakes.FakeTerminal(ansi=False)
+        app = self.make_app(runner=runner, terminal=term)
+        self.refresh(app)
+        app.notice = "Google sign-in verified."
+        app.notice_kind = "info"
+        text = app.render()
+        for header in ("── STATUS", "── CONNECTION", "── USAGE",
+                       "── ACTIVITY", "── ACTIONS", "── NOTICE"):
+            self.assertIn(header, text)
+        self.assertIn("Endpoint:", text)
+        self.assertIn("http://127.0.0.1:18081/v1", text)
+        self.assertIn("[OFFLINE: session not running, tunnel down]", text)
+        self.assertNotIn("\x1b[", text)  # plain fallback has no SGR codes
+        self.assertIn("1 Start session", text)
+        self.assertIn("2 Open chat", text)
+
+        runner.responses[("status", "--json")] = status_doc()
+        app.refresh_all()
+        self.assertTrue(app.pump_until(
+            lambda: app.status_doc and app.status_doc.get("state") == "READY"))
+        live_text = app.render()
+        self.assertIn("[LIVE: tunnel up, session ready]", live_text)
+        self.assertNotIn("[OFFLINE:", live_text)
+
+        app.status_doc = status_doc(state="STARTING", reason="PROVISIONING",
+                                    live=True)
+        self.assertIn("[NOT READY: state STARTING; tunnel up]",
+                      app.render())
+
+    def test_ansi_styling_is_trusted_only_and_sanitizes_dynamic_text(self):
+        plain = self.make_app(terminal=fakes.FakeTerminal(ansi=False))
+        self.refresh(plain)
+        self.assertNotIn("\x1b[", plain.render())
+
+        styled = self.make_app(terminal=fakes.FakeTerminal(ansi=True))
+        self.refresh(styled)
+        styled.status_doc["profile"]["model"] = (
+            "evil\x1b[31mred\x1b]52;c;BAD\x07\x1b[0m")
+        text = styled.render()
+        self.assertIn("\x1b[1;36m", text)  # title/section headers are styled
+        self.assertIn("evilred", text)
+        self.assertNotIn("\x1b[31m", text)
+        self.assertNotIn("\x1b]52", text)
+
+    def test_short_terminal_prunes_progress_and_keeps_actions_notice(self):
+        term = fakes.FakeTerminal(ansi=False, size=(80, 24))
+        app = self.make_app(terminal=term)
+        self.refresh(app)
+        app.status_doc = status_doc(state="STOPPED", live=False)
+        for i in range(6):
+            app.operation_progress.append(
+                f"phase{i}: step {i} " + "detail " * 8)
+        app.notice = "Google sign-in verified."
+        app.notice_kind = "info"
+        text = app.render()
+        lines = text.rstrip("\n").split("\n")
+        self.assertLessEqual(len(lines), 23)
+        self.assertIn("── ACTIONS", text)
+        self.assertIn("q Quit", text)
+        self.assertIn("── NOTICE", text)
+        self.assertIn("Google sign-in verified.", text)
+        self.assertIn("[OFFLINE: session not running, tunnel down]", text)
+
+        term.set_size(100, 40)
+        tall = app.render()
+        self.assertIn("Progress:", tall)
+        self.assertIn("phase5", tall)
 
 
 class AuthAndOsc52Tests(TuiBase):

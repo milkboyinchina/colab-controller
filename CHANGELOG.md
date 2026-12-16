@@ -69,6 +69,17 @@ own additive `schema_version`.
 
 ### Changed
 
+- Redesigned the TUI home/confirm/chat rendering into visually separated,
+  labelled sections (`STATUS`, `CONNECTION`, `USAGE`, `ACTIVITY`, `ACTIONS`,
+  `NOTICE`) with section rules, aligned/wrapped fields, a compact two-column
+  action key map, and optional ANSI styling added only after sanitization
+  (plain output when the terminal does not support ANSI). The endpoint now
+  shows an explicit live/offline indicator with the reason (for example
+  `[LIVE: tunnel up, session ready]` or
+  `[OFFLINE: session not running, tunnel down]`) so a configured URL is not
+  mistaken for a listening endpoint. Short terminals prune hints, optional
+  details and older progress lines first while keeping actions and notices
+  visible.
 - The custom/abliterated trunk overlay resolver now accepts a path prefix or a
   filename/quant selector in `OVERRIDE_VARIANT` (for repos with several
   single-file quants), and `patch_config.py sha` resolves checksums from

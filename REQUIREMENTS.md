@@ -677,12 +677,18 @@ UI `tui.py` / `colabctl app`.
   output and bounded scrollback/input. Only trusted UI code emits screen or
   OSC 52 controls. Terminal resize/SIGWINCH and EOF are handled; tiny terminals
   show a readable fallback.
-- **Screens/actions (P3.2):** status card with durable state/reason, session/
-  tunnel/engine, model/profile/plan, cost meter and persisted time-left with
-  honest unknown semantics; Start/Stop; auth status with exact `colab usage`
+- **Screens/actions (P3.2):** sectioned status home screen (`STATUS`,
+  `CONNECTION`, `USAGE`, `ACTIVITY`, `ACTIONS`, `NOTICE`) with durable
+  state/reason, session/tunnel/engine, model/profile/plan, cost meter and
+  persisted time-left with honest unknown semantics; ANSI styling is applied
+  only to trusted UI text when supported and dynamic values are sanitized
+  first; short terminals prune hints/optional details/old progress before
+  actions and notices. Start/Stop; auth status with exact `colab usage`
   command, Retry action (`colabctl auth --json` only) and explicit foreground
   fallback (`colabctl auth --verify`) while `AUTH_UNKNOWN` persists; endpoint
-  shown as selectable text with manual-copy instructions. OSC 52 copy is
+  shown as selectable text with manual-copy instructions and an explicit
+  live/offline status line with reason so a configured URL is not mistaken
+  for a listening endpoint. OSC 52 copy is
   explicit-only, requires `COLABCTL_OSC52=1/true/yes/on`, a known non-dumb
   `TERM`, and a validated `http://127.0.0.1:<port>/v1` endpoint; it never
   copies model/log/status text. MVP has no Settings, remote log tail or

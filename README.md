@@ -754,9 +754,16 @@ fallback with `select`/timeout polling (never blocking `input()`).
 
 Screens/actions:
 
-- **Status card:** durable state/reason, session/tunnel/engine, model/profile,
-  plan, cost meter, time-left with honest `unknown` when deadlines are
-  missing/stale, and the persisted deadline semantics.
+- **Status card:** a sectioned home screen (`STATUS`, `CONNECTION`, `USAGE`,
+  `ACTIVITY`, `ACTIONS`, `NOTICE`) with aligned fields, wrapped values and a
+  compact two-column action key map, so status, endpoint/auth, cost, activity
+  logs and actions are visually separated. Uses colour/bold ANSI styling only
+  when the terminal supports it (plain output for `TERM=dumb`), and on short
+  terminals prunes hints, optional details and old progress lines first while
+  keeping actions and notices visible. Shows durable state/reason,
+  session/tunnel/engine, model/profile, plan, cost meter, time-left with
+  honest `unknown` when deadlines are missing/stale, and the persisted
+  deadline semantics.
 - **Start:** disabled until auth verifies; requires an explicit TUI confirmation
   (default No). Only after confirmation does the paid path pass `--yes` to
   `colabctl start --json-events`; Free starts omit `--yes`. Start is disabled
@@ -773,7 +780,10 @@ Screens/actions:
   a browser flow, and Start stays blocked until verified.
 - **Endpoint/copy:** a validated literal loopback endpoint
   (`http://127.0.0.1:<TUNNEL_PORT>/v1`) is shown as selectable text with
-  manual-selection instructions. The explicit copy action emits OSC 52 only
+  manual-selection instructions and an explicit live/offline status line
+  (`[LIVE: tunnel up, session ready]`, `[OFFLINE: ...]` with the reason) so
+  the configured URL is not mistaken for a listening endpoint while stopped.
+  The explicit copy action emits OSC 52 only
   when `COLABCTL_OSC52=1`/true and `TERM` is known (not `dumb`/empty), and only
   ever copies that validated endpoint—never model/log/status text.
 - **Chat:** direct loopback streaming (`127.0.0.1:<TUNNEL_PORT>/v1/chat/completions`)
