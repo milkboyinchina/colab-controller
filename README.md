@@ -96,6 +96,13 @@ activities][colab-faq]. This note is informational, not legal advice.
   interactive compute, sharing/reselling access to Colab, and accessing Colab
   other than as authorized. Keep the endpoint local and single-user, and check
   the current terms before relying on a long-running session.
+- **Reported enforcement:** on free-of-charge runtimes sessions are commonly
+  terminated, and accounts may also be blocked from all Colab runtimes
+  ("suspected abusive activity"; the message says other Google products are
+  unaffected). Appeals go through in-app feedback/appeal and outcomes are
+  mixed. No public report names `colabctl` specifically, and Google does not
+  publish detection details — see [enforcement risk](docs/OPERATIONS.md#terms-of-service-note)
+  for cited examples and caveats.
 - Not affiliated with or endorsed by Google; terms, quotas and enforcement can
   change at any time.
 

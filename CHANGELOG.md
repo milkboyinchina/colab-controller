@@ -15,7 +15,10 @@ own additive `schema_version`.
   Google), plus a Free-shaped profile warning in `README.md`, `docs/OPERATIONS.md`,
   `MODELS.md`, `TIERS.md`, `REQUIREMENTS.md` and `colab.env.example` about
   free-of-charge runtimes without a positive compute-unit balance restricting
-  SSH/remote-control and non-notebook use.
+  SSH/remote-control and non-notebook use. Added an "Enforcement risk (reported
+  outcomes)" subsection to the `docs/OPERATIONS.md` Terms of Service note
+  (session termination, account-level Colab runtime blocks, mixed appeal
+  outcomes, cited examples, caveats) with a short README summary bullet.
 
 ## [3.1.0] - 2026-12-16
 

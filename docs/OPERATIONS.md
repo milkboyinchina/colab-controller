@@ -181,6 +181,42 @@ This note is informational, not legal advice.
 - Not affiliated with or endorsed by Google; terms, quotas and enforcement can
   change at any time.
 
+#### Enforcement risk (reported outcomes)
+
+This is a summary of documented policy and public user reports as of
+2026-12-16, not a measurement of `colabctl` and not legal advice. Google does
+not publish how its abuse detection works.
+
+- **Session/runtime termination (documented, common on free-of-charge use).**
+  Google says restricted free-tier use may be terminated at any time without
+  warning. A reported runtime-disconnect message states the runtime "has been
+  disconnected due to executing code that is disallowed in our free of charge
+  tier" and notes a zero compute-unit balance.
+- **Account-level Colab runtime block (reported).** Users report: "This account
+  has been blocked from accessing Colab runtimes due to suspected abusive
+  activity. This does not impact access to other Google products." It blocks
+  all Colab runtimes (CPU and GPU), not other Google products. Public reports
+  describe blocks after `cloudflared`/`frp` tunnels, SSH setups, a localhost
+  API server inside the runtime, port-listening tools, and automated CLI retry
+  loops (including some paid accounts). Some blocks are acknowledged false
+  positives, and Google staff generally redirect users to in-app feedback.
+- **Appeals are mixed.** Use the in-app appeal/feedback flow (`Help → Send
+  feedback` from the affected account). Some users report one-time courtesy
+  unblocks within days; others report no response or remaining blocked for
+  weeks or longer, and repeat blocks occur. Examples: [cloudflared tunnel
+  block](https://github.com/googlecolab/colabtools/issues/6434), [SSH/`frp`
+  first-time setup block](https://github.com/googlecolab/colabtools/issues/6243),
+  [general block report](https://github.com/googlecolab/colabtools/issues/6450),
+  [paid automation block still unresolved after a month](https://github.com/googlecolab/colabtools/issues/6453),
+  [free-tier disallowed-runtime disconnect report](https://forum.rclone.org/t/google-colab-runtime-disconnected/48135).
+- **Applicability to `colabctl`.** No public report specifically names
+  `colabctl`; the risk is inferred from the documented restrictions and
+  adjacent cases. Treat runtime termination as an expected possibility on
+  free-of-charge use, and an account-level Colab runtime block as a credible
+  risk when combining tunnels, non-notebook serving, or unattended automation.
+  Mitigations: paid plan with a positive CU balance, local single-user access
+  only, no retry loops or resale/sharing, and prompt verified teardown.
+
 ## Configuration validation and runtime settings
 
 `setup`, `config set` and preflight validate bounds: `POLY_CONTEXT`/`FREE_CONTEXT`
