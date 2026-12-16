@@ -675,6 +675,28 @@ class SetupCliTests(unittest.TestCase):
         self.assertNotEqual(code, 0)
         self.assertIn("MAX_SESSION_MIN must be >= 1", err)
 
+    def test_interactive_wall_zero_reprompts_until_valid(self):
+        answers = ["2", "1", "", "0", "120", "n", "n"]
+        code, out, err = self.run_cli(
+            ["setup"], answers=answers, detection=prepared_detection())
+        self.assertEqual(code, 0, err)
+        self.assertIn("Wall cap must be at least 1 minute (0 is not allowed; "
+                      "the wall cap cannot be disabled).", out)
+        self.assertEqual(out.count("Wall cap in minutes"), 2)
+        self.assertIn("Wall cap:      120 min", out)
+        self.assertFalse((self.root / "colab.env").exists())
+
+    def test_interactive_idle_negative_and_invalid_require_reentry(self):
+        answers = ["2", "1", "-5", "bad", "30", "120", "n", "n"]
+        code, out, err = self.run_cli(
+            ["setup"], answers=answers, detection=prepared_detection())
+        self.assertEqual(code, 0, err)
+        self.assertIn("Idle cap must be 0 (no idle stop) or a positive number "
+                      "of minutes.", out)
+        self.assertIn("Idle cap must be an integer >= 0 (0 = no idle stop).", out)
+        self.assertIn("Idle cap:      30 min (stop after no requests)", out)
+        self.assertFalse((self.root / "colab.env").exists())
+
     def test_free_setup_idle_zero_warns_about_metered_accounts(self):
         code, out, err = self.run_cli(
             ["setup", "--dry-run", "--plan", "free", "--idle-min", "0"],

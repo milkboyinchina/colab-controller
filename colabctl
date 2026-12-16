@@ -696,6 +696,13 @@ def cfg_int(cfg: dict, key: str) -> int:
         fail("CONFIG_INVALID", f"{key}={raw!r} is not an integer")
 
 
+def cfg_int_min(cfg: dict, key: str, minimum: int) -> int:
+    value = cfg_int(cfg, key)
+    if value < minimum:
+        fail("CONFIG_INVALID", f"{key} must be >= {minimum}, got {value}")
+    return value
+
+
 def cfg_bool(cfg: dict, key: str) -> bool:
     return cfg_str(cfg, key).strip().lower() in ("1", "true", "yes", "on")
 
@@ -2521,7 +2528,8 @@ class Session:
                 fail("MODEL_MISMATCH",
                      f"{model!r} is not a known tier for {family!r}; "
                      f"see `colabctl models {family}`")
-        cfg_int(cfg, "IDLE_MIN")
+        cfg_int_min(cfg, "IDLE_MIN", 0)
+        cfg_int_min(cfg, "MAX_SESSION_MIN", 1)
         cfg_int(cfg, "WATCH_POLL")
         cfg_int(cfg, "HEALTH_TIMEOUT")
         cfg_int(cfg, "PRO_MIN_RAM_GB")
@@ -2786,8 +2794,8 @@ def write_supervisor_state(cfg: dict, started_at: int, last_activity_at: int,
                            requests=None, phase: str = "supervising",
                            pid: "int | None" = None) -> dict:
     """Persist supervisor heartbeat + authoritative deadlines (mode 0600)."""
-    idle_min = cfg_int(cfg, "IDLE_MIN")
-    max_session = cfg_int(cfg, "MAX_SESSION_MIN")
+    idle_min = cfg_int_min(cfg, "IDLE_MIN", 0)
+    max_session = cfg_int_min(cfg, "MAX_SESSION_MIN", 1)
     now = time.time()
     payload = {
         "schema_version": SCHEMA_VERSION,
@@ -2898,8 +2906,8 @@ def cmd_watch(args) -> int:
         return 0
 
     cfg = load_cfg()
-    idle_min = cfg_int(cfg, "IDLE_MIN")
-    max_session = cfg_int(cfg, "MAX_SESSION_MIN")
+    idle_min = cfg_int_min(cfg, "IDLE_MIN", 0)
+    max_session = cfg_int_min(cfg, "MAX_SESSION_MIN", 1)
     poll = cfg_int(cfg, "WATCH_POLL")
     unreachable_stop = cfg_int(cfg, "UNREACHABLE_STOP_MIN")
     tunnel_port = cfg_int(cfg, "TUNNEL_PORT")
@@ -5422,11 +5430,16 @@ def cmd_doctor(args) -> int:
     except SystemExit:
         check(False, "TUNNEL_PORT parses")
 
-    for key in ("IDLE_MIN", "WATCH_POLL", "HEALTH_TIMEOUT", "PRO_MIN_RAM_GB",
-                "UNREACHABLE_STOP_MIN"):
+    for key in ("IDLE_MIN", "MAX_SESSION_MIN", "WATCH_POLL",
+                "HEALTH_TIMEOUT", "PRO_MIN_RAM_GB", "UNREACHABLE_STOP_MIN"):
         try:
-            cfg_int(cfg, key)
-            check(True, f"{key} parses")
+            value = cfg_int(cfg, key)
+            if key == "IDLE_MIN":
+                check(value >= 0, "IDLE_MIN >= 0", str(value))
+            elif key == "MAX_SESSION_MIN":
+                check(value >= 1, "MAX_SESSION_MIN >= 1", str(value))
+            else:
+                check(True, f"{key} parses", str(value))
         except SystemExit:
             check(False, f"{key} parses")
 

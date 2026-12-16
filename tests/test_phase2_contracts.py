@@ -324,6 +324,9 @@ class StatusContractTests(BaseCase):
         self.assertTrue(self.mod.idle_stop_due(30, 31, "idle"))
         self.assertFalse(self.mod.idle_stop_due(30, 31, "busy"))
         self.assertFalse(self.mod.idle_stop_due(30, 29, "idle"))
+        with self.assertRaises(SystemExit):
+            self.mod.write_supervisor_state(
+                self.cfg(MAX_SESSION_MIN="0"), 1000, 1100, pid=os.getpid())
 
     def test_diagnose_redacts_and_excludes_sensitive_inputs(self):
         secret_hf = _s("hf_", "a" * 24)
@@ -477,6 +480,22 @@ class ErrorMappingTests(BaseCase):
             with self.assertRaises(self.mod.ColabctlError) as ctx:
                 sess.preflight()
         self.assertEqual(ctx.exception.error_code, "MODEL_MISMATCH")
+
+    def test_preflight_rejects_wall_cap_zero_and_negative_idle(self):
+        cases = (
+            (self.cfg(MAX_SESSION_MIN="0"), "MAX_SESSION_MIN must be >= 1, got 0"),
+            (self.cfg(IDLE_MIN="-1"), "IDLE_MIN must be >= 0, got -1"),
+        )
+        for cfg, expected in cases:
+            with self.subTest(expected=expected):
+                sess = self.mod.Session(cfg)
+                with mock.patch.object(self.mod, "have", return_value=True), \
+                        mock.patch.object(self.mod, "port_free", return_value=True), \
+                        mock.patch.object(self.mod, "tunnel_pid", return_value=None):
+                    with self.assertRaises(self.mod.ColabctlError) as ctx:
+                        sess.preflight()
+                self.assertEqual(ctx.exception.error_code, "CONFIG_INVALID")
+                self.assertIn(expected, ctx.exception.detail)
 
     def test_runtime_measure_retries_and_die_carries_stable_code(self):
         cfg = self.cfg()

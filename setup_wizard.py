@@ -1436,21 +1436,36 @@ def collect_selection(paths, cfg, args, detection: dict, interactive: bool = Tru
         if idle_arg is None:
             print("  Idle cap: stop the session after this many minutes with no "
                   "requests; 0 = no idle stop.", file=out)
-            ans = _choose(f"Idle cap in minutes (default {defaults['idle_min']}): ",
-                          str(defaults["idle_min"]), reader, out)
-            try:
-                idle_arg = int(ans)
-            except ValueError as exc:
-                raise SetupError("idle cap must be an integer") from exc
+            while True:
+                ans = _choose(f"Idle cap in minutes (default {defaults['idle_min']}): ",
+                              str(defaults["idle_min"]), reader, out)
+                try:
+                    idle_arg = int(ans)
+                except ValueError:
+                    print("  Idle cap must be an integer >= 0 (0 = no idle stop).",
+                          file=out)
+                    continue
+                if idle_arg < 0:
+                    print("  Idle cap must be 0 (no idle stop) or a positive "
+                          "number of minutes.", file=out)
+                    continue
+                break
         if wall_arg is None:
             print("  Wall cap: maximum session duration in minutes, even while "
                   "requests keep arriving (required, minimum 1).", file=out)
-            ans = _choose(f"Wall cap in minutes (default {defaults['max_session_min']}): ",
-                          str(defaults["max_session_min"]), reader, out)
-            try:
-                wall_arg = int(ans)
-            except ValueError as exc:
-                raise SetupError("wall cap must be an integer") from exc
+            while True:
+                ans = _choose(f"Wall cap in minutes (default {defaults['max_session_min']}): ",
+                              str(defaults["max_session_min"]), reader, out)
+                try:
+                    wall_arg = int(ans)
+                except ValueError:
+                    print("  Wall cap must be an integer >= 1.", file=out)
+                    continue
+                if wall_arg < 1:
+                    print("  Wall cap must be at least 1 minute (0 is not "
+                          "allowed; the wall cap cannot be disabled).", file=out)
+                    continue
+                break
         if autostart is None:
             ans = _choose("Start automatically after setup? [y/N]: ",
                           "n", reader, out)
