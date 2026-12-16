@@ -518,6 +518,16 @@ UI `tui.py` / `colabctl app`.
   `errors` and `poll`; it exits 0 whenever a valid document is emitted, including
   `STOPPED`. Live status polls coalesce through `state/status_poll.lock` and
   `state/status_cache.json` (mode 0600) so slow Colab calls cannot overlap.
+- **Per-session CU budgets:** `CU_BUDGET_SOFT` (warning only) and
+  `CU_BUDGET_HARD` (supervisor auto-stop) apply only to the current session's
+  accrued CU (`current_cu`), never to the historical ledger total; each new
+  session starts at 0 CU and prior ledger spend neither blocks a start nor
+  counts toward a threshold. `up`/worker budget gate checks the current-session
+  standing, the supervisor stops on the per-session hard threshold, and
+  `doctor`/`cost` report per-session standing separately from historical
+  `ledger_cu`. `cost --json` `budget.spent`/`session_spent` are per-session,
+  `budget.scope`/`budget_scope` are `"session"`, `budget.ledger_cu` is
+  historical-only, and `remaining_soft`/`remaining_hard` are per-session.
 - **Config validation bounds:** `setup`/`config set`/preflight validate
   `POLY_CONTEXT`/`FREE_CONTEXT` 1024–1048576, `IDLE_MIN` 0–10080,
   `MAX_SESSION_MIN` 1–10080 and `>= IDLE_MIN` when idle is enabled,
@@ -588,8 +598,10 @@ UI `tui.py` / `colabctl app`.
   `assignment_count`, `remaining_sessions`, `verified`, `error` and adds
   `schema_version`, `command`, `operation_id`, `code`, `message`, `error_info`.
   `cost --json` preserves `records` and `current` and adds `schema_version`,
-  budget, accrued/estimated CU, soft/hard totals, effective caps and next
-  action. `config --json` and `auth --json` remain versioned/redacted.
+  per-session budget (`scope: "session"`, `spent`, `session_spent`, separate
+  historical `ledger_cu`), accrued/estimated CU, soft/hard totals, effective
+  caps and next action. `config --json` and `auth --json` remain versioned/
+  redacted.
   Subprocesses capture stdout/stderr separately with timeouts and redacted
   stable errors; JSON/events never carry secrets/prompts/model output.
 - **Start progress/verbose UX:** human `up`/`start` prints the current step
@@ -711,10 +723,21 @@ UI `tui.py` / `colabctl app`.
   and `0` clear overlay; free-plan overlays use free-compatible base models.
   Context, CU budget and idle/wall caps include text-entry `Custom` screens
   (caps accept minutes or `m`/`h`/`d` durations as `idle=45m wall=3h` or
-  `45m 3h`, bounds idle 0-10080, wall 1-10080, idle <= wall when enabled);
-  the input box echoes typed text, empty Enter backs out and `Esc` discards
-  the whole settings flow. Settings are allowed only when status is loaded
-  and the session is stopped/not live (or failed with no live session).
+  `45m 3h`, bounds idle 0-10080, wall 1-10080, idle <= wall when enabled;
+  budget accepts per-session soft/hard values such as `soft=15 hard=30` or
+  `15 30`); the input box echoes typed text, empty Enter backs out and `Esc`
+  discards the whole settings flow. The Context screen validates context fit
+  against the selected model, account/GPU and VM memory profile (Free-shaped
+  ~12 GB RAM / T4 15 GiB VRAM; paid High-RAM ~50 GB RAM / T4 15 GiB or L4
+  24 GiB VRAM): presets that do not fit are marked `[does not fit]`, oversized
+  presets/custom values are rejected with a fit notice, and review/apply
+  blocks an unfitting context. The CU budget screens explain per-session scope
+  (soft warns only, hard auto-stops, each new session starts at 0, historical
+  ledger not a total limit), and the TUI home shows the same rules plus an
+  essential warning when the session approaches (>=80%) or crosses the soft
+  limit and when the hard limit is reached. Settings are allowed only when
+  status is loaded and the session is stopped/not live (or failed with no
+  live session).
   Review shows pending `colab.env` changes and overlay checksum/Gemma-4 KV
   caveats; `1/y` applies via fixed-argv `colabctl config apply --json` with
   validated JSON on stdin (allowlisted non-secret keys including safe

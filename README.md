@@ -503,8 +503,11 @@ OpenAI-compatible client at the rendered URL. When you are done:
   recommended per model/GPU and can be overridden with `--context` or
   `colabctl config set`.
 - **Budgets:** Light = 5 soft / 10 hard CU; Standard = 20 soft / 40 hard CU;
-  Custom accepted. Hard values are local cumulative stop thresholds over
-  finished ledger + current session, not guaranteed account caps; polling or
+  Custom accepted. Soft/hard are **per-session** thresholds over the current
+  session's accrued CU only: soft warns only (the TUI home screen warns when
+  approaching/over, plus settings explain both); hard auto-stops the running
+  session; each new session starts at 0 CU and historical ledger spend is not
+  a total limit. Local thresholds are not guaranteed account caps; polling or
   settlement delay can overshoot. Conservative estimates: 10 CU ≈ 4.6 T4 h or
   3.7 L4 h; 40 CU ≈ 18.4 T4 h or 14.7 L4 h.
 - **Dry run:** `./colabctl setup --dry-run [--json]` performs no network,
@@ -737,7 +740,9 @@ and records `TEARDOWN_UNVERIFIED` with preserved state if verification fails.
   `remaining_sessions`, `verified`, `error` and adds `schema_version`,
   `command`, `operation_id`, `code`, `message`, `error_info`. `cost --json`
   keeps `records`/`current` and adds `schema_version`, budget, accrued/
-  estimated CU, soft/hard totals, effective caps and next action. JSON/events
+  estimated CU, soft/hard totals, effective caps and next action. `budget`
+  reports `spent`/`session_spent` for the current session, `scope: "session"`,
+  and historical `ledger_cu` separately (history is not a limit). JSON/events
   never contain secrets, prompts or model output.
 
 ## Terminal UI (`colabctl app`)
@@ -805,7 +810,16 @@ Screens/actions:
   `idle=45m wall=3h` or `45m 3h` (minutes or `m`/`h`/`d` durations, idle
   `0-10080`, wall `1-10080`, idle <= wall when enabled); typed custom input
   shares the `ACTION INPUT` box (`Input: [ ... ]`), empty Enter backs out and
-  `Esc` still discards all changes. `6 Review & apply` shows the pending
+  `Esc` still discards all changes. Context choices are validated against the selected model plus the
+  GPU/VM memory profile (Free-shaped ~12 GB RAM / T4 15 GiB VRAM; paid
+  High-RAM ~50 GB RAM / T4 15 GiB or L4 24 GiB VRAM): presets show
+  `[does not fit]`, oversized presets/custom values are rejected with a fit
+  warning, and review/apply blocks a context that does not fit. CU budget
+  screens explain that thresholds are **per-session only** (soft = warning
+  only; hard = auto-stop for the running session; each new session starts at
+  0; historical ledger is not a total limit); the TUI home shows the same
+  rules and warns when the session approaches or crosses the soft limit (and
+  when the hard limit is reached). `6 Review & apply` shows the pending
   `colab.env` diff and actions `1/y Apply`, `2/b Back` (keep pending changes),
   and `3/n Cancel` (discard all changes and return home); `Esc` cancels the
   whole settings flow and discards changes on any settings screen, and `b`
@@ -931,10 +945,15 @@ to run `colabctl down --all`; the last line of a clean teardown is
 > `colab usage` (0 active assignments) and `colab sessions` (no sessions
 > listed) when in doubt.
 
-**The budget is enforced, not advisory.** `CU_BUDGET_SOFT` / `CU_BUDGET_HARD` in
-`colab.env`: `up` refuses to start when the hard figure is already spent, and the
-supervisor stops a running session the moment it is crossed. `doctor` and `cost`
-both print the standing, so an unattended session cannot quietly overspend.
+**The budget is per session, not a total ledger limit.** `CU_BUDGET_SOFT` /
+`CU_BUDGET_HARD` in `colab.env` apply only to the current session's accrued CU;
+each new session starts at 0 CU and historical `ledger.jsonl` spend is reported
+separately (never counted as a total limit or start gate). Soft is a warning
+threshold only (the TUI home warns when approaching/over and the settings
+screens explain both limits); hard auto-stops the running session when crossed
+by the supervisor. These are local thresholds, not guaranteed account caps, and
+polling/settlement delay can overshoot. `doctor` and `cost` print the per-session
+standing and historical ledger separately.
 
 **Sessions also have idle and wall caps.** `IDLE_MIN` (default 30) stops the
 session after that many minutes with no requests; `IDLE_MIN=0` disables the

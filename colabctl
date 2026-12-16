@@ -295,9 +295,9 @@ ERROR_CATALOG = {
         "what_to_do": "If billing may still be active, run `colabctl down --all` and confirm `colab usage` shows zero active assignments, then retry.",
     },
     "BUDGET_REACHED": {
-        "what_happened": "The local cumulative hard budget threshold has been reached.",
-        "what_it_means": "colabctl refuses to provision another paid session past this local threshold.",
-        "what_to_do": "Inspect `colabctl cost`; raise CU_BUDGET_HARD deliberately if appropriate or use a Free plan.",
+        "what_happened": "The local per-session hard budget threshold was reached in the current session.",
+        "what_it_means": "The supervisor stops the running session at this local threshold; historical ledger spend is not counted toward a new session.",
+        "what_to_do": "Stop/verify teardown if still running; inspect `colabctl cost`; raise CU_BUDGET_HARD deliberately for future sessions or use a Free plan.",
     },
     "CONFIG_INVALID": {
         "what_happened": "A configuration value is missing, malformed or invalid.",
@@ -3212,7 +3212,7 @@ def cmd_watch(args) -> int:
             # which is exactly what a mid-sweep `pull` can cause.
             spent, _soft, hard = budget_total(cfg)
             if spent >= hard:
-                info(f"hard budget reached: {spent} of {hard} CU; stopping the session")
+                info(f"session hard budget reached: {spent} of {hard} CU; stopping the session")
                 return supervisor_request_stop("watch_budget")
             started = session_started_at()
             if started and max_session > 0 and (now - started) / 60.0 >= max_session:
@@ -4406,22 +4406,29 @@ def current_cu(cfg: dict, live_balance=_UNSET) -> float:
 
 
 def budget_total(cfg: dict) -> tuple:
-    """(spent, soft, hard) -- spent includes the session in progress."""
-    return (round(ledger_cu() + current_cu(cfg), 2),
+    """(session_spent, soft, hard) -- local per-session CU thresholds.
+
+    Only the current session's accrued CU counts toward the budget. The
+    historical ledger is reported for cost/history and never gates a new
+    session; each new session starts at 0 CU.
+    """
+    return (current_cu(cfg),
             cfg_int(cfg, "CU_BUDGET_SOFT"),
             cfg_int(cfg, "CU_BUDGET_HARD"))
 
 
 def budget_gate(cfg: dict) -> None:
-    """Refuse to start a session that would blow the hard budget."""
+    """Refuse to start/continue a session whose per-session hard budget is reached."""
     reconcile_pending_settlements()
     spent, soft, hard = budget_total(cfg)
     if spent >= hard:
         fail("BUDGET_REACHED",
-             f"hard budget reached: {spent} of {hard} CU already spent. "
-             f"See `colabctl cost`; raise CU_BUDGET_HARD deliberately to override.")
-    if spent >= soft:
-        warn(f"spent {spent} CU, past the soft budget of {soft} (hard stop {hard})")
+             f"session hard budget reached: {spent} of {hard} CU in this "
+             "session. Stop and verify teardown; raise CU_BUDGET_HARD "
+             "deliberately for future sessions.")
+    if soft > 0 and spent >= soft:
+        warn(f"this session spent {spent} CU, past the soft per-session "
+             f"budget of {soft} (hard stop {hard})")
 
 
 def median(values: list) -> "float | None":
@@ -4483,11 +4490,14 @@ def cmd_cost(args) -> int:
         soft = cfg_int(cfg, "CU_BUDGET_SOFT")
         hard = cfg_int(cfg, "CU_BUDGET_HARD")
         ledger_value = ledger_cu()
-        spent = round(ledger_value + accrued, 2)
+        # Per-session thresholds count only the current session's accrued CU;
+        # historical ledger spend is reported separately and never limits a
+        # new session.
+        spent = round(accrued, 2)
         plan, _gpu = effective_plan(cfg)
         free = plan == "free"
         budget_state = "over_hard" if spent >= hard else (
-            "past_soft" if spent >= soft else "ok")
+            "past_soft" if soft > 0 and spent >= soft else "ok")
         if free:
             effective_caps = {
                 "soft": None, "hard": None, "metering": "account_dependent",
@@ -4505,23 +4515,29 @@ def cmd_cost(args) -> int:
         else:
             effective_caps = {
                 "soft": soft, "hard": hard, "metering": "compute_units",
-                "source": "local_cumulative_stop_threshold",
-                "note": "Local cumulative stop threshold, not a guaranteed account cap; polling/settlement delay can overshoot.",
+                "source": "local_session_stop_threshold",
+                "note": ("Local per-session stop threshold over the current "
+                         "session's accrued CU only; historical ledger spend "
+                         "is not counted. Not a guaranteed account cap; "
+                         "polling/settlement delay can overshoot."),
             }
             if spent >= hard:
                 next_action = {
                     "code": "hard_limit_reached",
-                    "text": "Hard local threshold reached; new starts are blocked. Inspect cost and raise CU_BUDGET_HARD deliberately or use Free.",
+                    "text": ("Session hard local threshold reached; the "
+                             "supervisor stops this session. Stop/verify "
+                             "teardown and raise CU_BUDGET_HARD deliberately "
+                             "for future sessions."),
                 }
             elif started:
                 next_action = {
                     "code": "monitor",
                     "text": "Session active; stop with `colabctl stop` and verify teardown when finished.",
                 }
-            elif spent >= soft:
+            elif soft > 0 and spent >= soft:
                 next_action = {
                     "code": "soft_limit_reached",
-                    "text": "Past the soft budget; finish soon or stop the session.",
+                    "text": "Past the soft per-session budget; finish soon or stop the session.",
                 }
             else:
                 next_action = {"code": "none", "text": "Within budget."}
@@ -4532,6 +4548,8 @@ def cmd_cost(args) -> int:
                 "soft": soft,
                 "hard": hard,
                 "spent": spent,
+                "session_spent": spent,
+                "scope": "session",
                 "ledger_cu": ledger_value,
                 "current_session_cu": accrued,
                 "remaining_soft": round(max(soft - spent, 0.0), 2),
@@ -4541,8 +4559,14 @@ def cmd_cost(args) -> int:
                 "metering_text": (
                     "CU metering depends on your Colab account (Free-shaped profile)"
                     if free else "compute units metered by Colab"),
-                "note": "Hard values are local cumulative stop thresholds with possible polling/settlement overshoot, not guaranteed account caps.",
+                "note": ("Soft/hard values are local per-session stop thresholds "
+                         "over the current session's accrued CU only (historical "
+                         "ledger spend is not counted; each new session starts "
+                         "at 0). Soft warns only; hard auto-stops the running "
+                         "session. Polling/settlement delay can overshoot; not "
+                         "guaranteed account caps."),
             },
+            "budget_scope": "session",
             "accrued_cu": accrued,
             "estimated_cu": accrued,
             "soft_total": soft,
@@ -4561,8 +4585,11 @@ def cmd_cost(args) -> int:
         rows = [r for r in rows if str(r.get("date", "")).startswith(args.month)]
 
     spent, soft, hard = budget_total(cfg)
-    state = "over hard" if spent >= hard else ("past soft" if spent >= soft else "ok")
-    print(f"budget            {spent} / {soft} soft / {hard} hard CU   [{state}]")
+    state = "over hard" if spent >= hard else (
+        "past soft" if soft > 0 and spent >= soft else "ok")
+    print(f"budget            session {spent} / {soft} soft / {hard} hard CU   [{state}]")
+    print(f"ledger history    {ledger_cu():.2f} CU (not a budget limit)")
+    print("                  per-session thresholds: soft warns only, hard stops the running session; each new session starts at 0")
     print()
 
     started = session_started_at()
@@ -6136,8 +6163,9 @@ def cmd_doctor(args) -> int:
         print("      cp colab.env.example colab.env && chmod 600 colab.env")
 
     spent, soft, hard = budget_total(cfg)
-    check(spent < hard, f"budget {spent}/{hard} CU hard",
-          "over hard: `up` refuses" if spent >= hard else f"soft limit {soft}")
+    check(spent < hard, f"session budget {spent}/{hard} CU hard (per session)",
+          "over hard: stop/verify current session" if spent >= hard
+          else f"soft warning {soft} (per session); history ledger not counted")
 
     print(f"\n{problems} problem(s)")
     return 0 if problems == 0 else 1
@@ -6435,8 +6463,10 @@ def cmd_selftest(args) -> int:
               "14.7" in sw.budget_estimates_text())
         budget_lines = "\n".join(sw.format_budget_lines(
             "light", 5, 10, "T4", ledger_used=2.0, free=False))
-        check("budget labels threshold and overshoot",
-              "local cumulative stop threshold" in budget_lines and
+        check("budget labels per-session threshold and overshoot",
+              "local per-session stop threshold" in budget_lines and
+              "soft" in budget_lines and "hard" in budget_lines and
+              "historical ledger spend is not counted" in budget_lines and
               "overshoot" in budget_lines and
               "not a guaranteed account cap" in budget_lines)
         free_budget = "\n".join(sw.format_budget_lines(

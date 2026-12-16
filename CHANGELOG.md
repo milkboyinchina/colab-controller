@@ -92,9 +92,26 @@ own additive `schema_version`.
 - TUI Settings Context, CU budget and Idle/wall caps screens now have
   `Custom` text-entry options (`5`/`3`/`5`) sharing the `ACTION INPUT` box:
   caps accept `idle=45m wall=3h` or `45m 3h` with `m`/`h`/`d` durations and
-  bounds idle 0-10080, wall 1-10080, idle <= wall; context accepts
-  1024-1048576 tokens (or `96K`); budget accepts `soft=15 hard=30` or `15 30`
-  with soft <= hard. Empty Enter backs out; `Esc` still discards all changes.
+  bounds idle 0-10080, wall 1-10080, idle <= wall; context accepts token
+  counts (e.g. `98304`/`96K`) validated against the selected model plus the
+  GPU/VM memory profile (Free-shaped ~12 GB RAM / T4 15 GiB VRAM; paid
+  High-RAM ~50 GB RAM / T4 15 GiB or L4 24 GiB VRAM), marking unfit presets
+  `[does not fit]`, rejecting oversized presets/custom values, and blocking
+  review/apply until the context fits; budget accepts per-session
+  `soft=15 hard=30` or `15 30` with soft <= hard. Empty Enter backs out;
+  `Esc` still discards all changes.
+- CU budgets (`CU_BUDGET_SOFT`/`CU_BUDGET_HARD`) are now **per-session**
+  thresholds over the current session's accrued CU only (not cumulative
+  ledger totals): soft warns only, hard auto-stops the running session, each
+  new session starts at 0 CU, and historical `ledger.jsonl` spend is reported
+  separately and never gates a new start. `cost --json` adds
+  `budget.scope="session"`, `session_spent`/`budget_scope`, keeps historical
+  `ledger_cu`, and bases remaining/state on the current session; setup/doctor/
+  review wording updated to match. TUI home now explains the per-session
+  rules (`soft = warning only; hard = auto-stop`) and shows an essential
+  warning when the session approaches (>=80%) or crosses the soft limit and
+  when the hard limit is reached; CU budget screens explain scope/rules and
+  keep the custom input.
 - Added `colabctl config apply --json`, which reads
   `{"updates": {KEY: VALUE, ...}}` from stdin (bounded), accepts only
   allowlisted non-secret config keys (including safe `OVERRIDE_HF_REPO`,

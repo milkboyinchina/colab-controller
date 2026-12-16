@@ -978,37 +978,37 @@ def format_budget_lines(budget: str, soft: "int | None", hard: "int | None",
     if free:
         lines.append("Budget: Free-shaped profile — CU metering depends on your "
                      "Colab account (verify with `colab usage`).")
-        lines.append("Local CU thresholds do not gate this profile; existing "
-                     "ledger usage is shown for reference.")
-        lines.append(f"Existing ledger usage: {ledger_used:.2f} CU")
+        lines.append("Local CU thresholds do not gate this profile; historical "
+                     "ledger usage is shown for reference only.")
+        lines.append(f"Historical ledger usage: {ledger_used:.2f} CU "
+                     "(not a budget limit)")
         return lines
 
-    lines.append(f"Existing ledger usage: {ledger_used:.2f} CU")
+    lines.append(f"Historical ledger usage: {ledger_used:.2f} CU "
+                 "(not counted; budgets are per session)")
     if soft is None or hard is None:
         return lines
-    remaining = max(float(hard) - float(ledger_used), 0.0)
     label = budget_choice_for(int(soft), int(hard)).capitalize()
-    if label == "Custom":
-        label = "Custom"
-    lines.append(f"Budget choice: {label} — {hard} CU hard / {soft} CU soft")
-    lines.append(f"Remaining under the {hard} CU hard threshold: {remaining:.2f} CU")
+    lines.append(f"Budget choice: {label} — {hard} CU hard / {soft} CU soft per session")
     lines.append(
-        f"Hard {hard} CU is a local cumulative stop threshold over finished ledger "
-        "plus the current session, not a guaranteed account cap; polling or "
-        "balance-settlement delay can overshoot it."
+        f"Soft {soft} CU is a warning threshold only (TUI home warns when "
+        "approaching/over); hard "
+        f"{hard} CU auto-stops the running session. Each new session starts at "
+        "0 CU."
+    )
+    lines.append(
+        f"Hard {hard} CU is a local per-session stop threshold over the current "
+        "session's accrued CU only (historical ledger spend is not counted), "
+        "not a guaranteed account cap; polling or balance-settlement delay can "
+        "overshoot it."
     )
     lines.append(budget_estimates_text())
     hours = estimated_hours(int(hard), gpu)
     lines.append(
-        f"Selected GPU estimate: {hard} CU ≈ {hours:.1f} h on {str(gpu).upper()} "
-        f"at ~{gpu_rate(gpu):.2f} CU/hr (conservative; actual varies)."
+        f"Selected GPU estimate: {hard} CU ≈ {hours:.1f} h per session on "
+        f"{str(gpu).upper()} at ~{gpu_rate(gpu):.2f} CU/hr "
+        "(conservative; actual varies)."
     )
-    if float(ledger_used) >= float(hard):
-        lines.append(
-            f"Warning: existing ledger usage ({ledger_used:.2f} CU) has already "
-            f"reached this {hard} CU hard threshold; start will refuse until the "
-            "threshold is raised or another budget is chosen."
-        )
     return lines
 
 
@@ -2281,16 +2281,16 @@ def collect_selection(paths, cfg, args, detection: dict, interactive: bool = Tru
     else:
         if interactive:
             print("", file=out)
-            print(f"Existing ledger usage: {ledger_used:.2f} CU", file=out)
+            print(f"Historical ledger usage: {ledger_used:.2f} CU "
+                  "(not counted; budgets are per session)", file=out)
             for name, values in (("light", BUDGET_CHOICES["light"]),
                                  ("standard", BUDGET_CHOICES["standard"])):
-                remaining = max(values["hard"] - ledger_used, 0.0)
                 print(f"  {name.capitalize()}: {values['hard']} CU hard / "
-                      f"{values['soft']} CU soft — remaining {remaining:.2f} CU "
-                      "at the hard threshold", file=out)
-            print("  custom: choose your own soft/hard CU thresholds", file=out)
-            print("  Hard limits are local cumulative stop thresholds, not "
-                  "guaranteed account caps; polling/settlement can overshoot.", file=out)
+                      f"{values['soft']} CU soft per session", file=out)
+            print("  custom: choose your own per-session soft/hard CU thresholds", file=out)
+            print("  Soft warns only; hard auto-stops the running session. Local "
+                  "per-session thresholds, not guaranteed account caps; "
+                  "polling/settlement can overshoot.", file=out)
             print(" ", budget_estimates_text(), file=out)
             default_choice = budget_arg or defaults["budget"]
             if default_choice == "custom":
@@ -2562,6 +2562,7 @@ def build_review(paths, cfg, selection: dict, updates: dict,
     if selection["free"]:
         budget_review = {
             "choice": "none",
+            "scope": "session",
             "soft": None,
             "hard": None,
             "free_metering": True,
@@ -2573,11 +2574,12 @@ def build_review(paths, cfg, selection: dict, updates: dict,
     else:
         budget_review = {
             "choice": selection["budget"],
+            "scope": "session",
             "soft": selection["soft"],
             "hard": selection["hard"],
             "free_metering": False,
             "ledger_used_cu": ledger_used,
-            "remaining_cu": round(max(float(selection["hard"]) - ledger_used, 0.0), 2),
+            "remaining_cu": round(float(selection["hard"]), 2),
             "lines": format_budget_lines(selection["budget"], selection["soft"],
                                          selection["hard"], selection["gpu"],
                                          ledger_used, free=False),

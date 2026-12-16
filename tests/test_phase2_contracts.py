@@ -959,7 +959,19 @@ class JournalAndContractsTests(BaseCase):
         self.assertEqual(payload["accrued_cu"], 2.0)
         self.assertEqual(payload["soft_total"], 5)
         self.assertEqual(payload["hard_total"], 10)
-        self.assertEqual(payload["budget"]["spent"], 4.5)
+        # Per-session budget: only current-session accrual counts; historical
+        # ledger spend is reported separately and does not limit this session.
+        self.assertEqual(payload["budget"]["spent"], 2.0)
+        self.assertEqual(payload["budget"]["session_spent"], 2.0)
+        self.assertEqual(payload["budget"]["scope"], "session")
+        self.assertEqual(payload["budget_scope"], "session")
+        self.assertEqual(payload["budget"]["ledger_cu"], 2.5)
+        self.assertEqual(payload["budget"]["current_session_cu"], 2.0)
+        self.assertEqual(payload["budget"]["remaining_soft"], 3.0)
+        self.assertEqual(payload["budget"]["remaining_hard"], 8.0)
+        self.assertEqual(payload["effective_caps"]["source"],
+                         "local_session_stop_threshold")
+        self.assertIn("per-session", payload["budget"]["note"])
         self.assertEqual(payload["next_action"]["code"], "monitor")
 
         free_cfg = self.cfg(TIER="free")
@@ -975,6 +987,42 @@ class JournalAndContractsTests(BaseCase):
         self.assertEqual(free_payload["plan"]["metering"], "account_dependent")
         self.assertIn("records", free_payload)
         self.assertIn("current", free_payload)
+
+    def test_budget_is_per_session_not_ledger_cumulative(self):
+        ledger = self.root / "ledger.jsonl"
+        ledger.write_text(json.dumps({
+            "v": 1, "date": "2026-12-15", "session": "qwen4-t4",
+            "gpu": "T4", "family": "qwen4", "model": "UD-Q2_K_XL",
+            "hours": 10.0, "accounting": "cu", "cu_used": 99.0,
+            "rate_cu_hr": 9.9,
+        }) + "\n", encoding="utf-8")
+        cfg = self.cfg(TIER="pro", CU_BUDGET_SOFT=5, CU_BUDGET_HARD=10)
+        with mock.patch.object(self.mod, "reconcile_pending_settlements"):
+            # No current session: historical ledger spend does not count and
+            # does not block a new start.
+            self.assertEqual(self.mod.budget_total(cfg), (0.0, 5, 10))
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.mod.budget_gate(cfg)
+            self.assertEqual(err.getvalue(), "")
+
+            # Current session accrual is the only budget spend.
+            state = self.root / "state"
+            state.mkdir(exist_ok=True)
+            (state / "started_at").write_text(
+                str(int(time.time()) - 3600), encoding="utf-8")
+            (state / "balance_at_start").write_text("10", encoding="utf-8")
+            with mock.patch.object(self.mod, "cu_balance", return_value=7.5):
+                spent, soft, hard = self.mod.budget_total(cfg)
+                self.assertEqual((spent, soft, hard), (2.5, 5, 10))
+                # Soft is warning-only; hard stops the current session.
+                with self.assertRaises(self.mod.ColabctlError) as ctx:
+                    self.mod.budget_gate(self.cfg(
+                        TIER="pro", CU_BUDGET_SOFT=2, CU_BUDGET_HARD=2))
+                self.assertEqual(ctx.exception.error_code, "BUDGET_REACHED")
+                self.assertIn("session hard budget reached",
+                              ctx.exception.detail)
+                self.assertNotIn("99", ctx.exception.detail)
 
     def test_logs_retries_http_429_and_serializes_ssh_lock(self):
         cfg = self.cfg()

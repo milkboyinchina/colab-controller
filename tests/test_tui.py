@@ -761,6 +761,7 @@ class SettingsActionTests(TuiBase):
             self.assertEqual(set(tui.TUI_MODEL_FAMILIES[family]), set(models))
             for model in models:
                 self.assertIn((family, model), tui.TUI_MODEL_DETAILS)
+                self.assertIn((family, model), tui.TUI_MODEL_FIT)
                 detail = tui.TUI_MODEL_DETAILS[(family, model)]
                 self.assertRegex(detail, r"GB|unmeasured|measured")
         self.assertEqual(
@@ -899,12 +900,25 @@ class SettingsActionTests(TuiBase):
         app.handle_input_chunk("7")
         app.handle_input_chunk("3")
         self.assertEqual(app.screen, "settings_context")
-        self.assertIn("5 Custom", app.render())
+        text = app.render()
+        self.assertIn("5 Custom", text)
+        self.assertIn("Fit:", text)
+        self.assertIn("needs ~20 GB RAM", text)
+        self.assertIn("3 128K (131,072 tokens) [does not fit]", text)
+        # Selecting an oversized preset is rejected with a fit warning.
+        app.handle_input_chunk("3")
+        self.assertEqual(app.screen, "settings_context")
+        self.assertIn("Context not changed", app.notice)
+        self.assertIn("exceeds the validated max 64K (65536)", app.notice)
+        self.assertEqual(app.settings_draft["context"], 65536)
         app.handle_input_chunk("5")
         self.assertEqual(app.screen, "settings_context_custom")
-        app.handle_input_chunk("96K\r")
+        app.handle_input_chunk("96K\r")  # too large for qwen4/Q2 on paid T4
+        self.assertEqual(app.screen, "settings_context_custom")
+        self.assertIn("Context not changed", app.notice)
+        app.handle_input_chunk("48K\r")
         self.assertEqual(app.screen, "settings")
-        self.assertEqual(app.settings_draft["context"], 98304)
+        self.assertEqual(app.settings_draft["context"], 49152)
         app.handle_input_chunk("3")
         app.handle_input_chunk("5")
         app.handle_input_chunk("512\r")  # below minimum
@@ -916,13 +930,25 @@ class SettingsActionTests(TuiBase):
         app.handle_input_chunk("7")
         app.handle_input_chunk("4")
         self.assertEqual(app.screen, "settings_budget")
-        self.assertIn("3 Custom", app.render())
+        text = app.render()
+        self.assertIn("3 Custom", text)
+        self.assertIn("Scope:", text)
+        self.assertIn("per-SESSION only", text)
+        self.assertIn("Soft:", text)
+        self.assertIn("warning threshold only", text)
+        self.assertIn("Hard:", text)
+        self.assertIn("auto-stop threshold", text)
+        self.assertIn("1 Light — 5 CU soft / 10 CU hard per session", text)
         app.handle_input_chunk("3")
         self.assertEqual(app.screen, "settings_budget_custom")
+        text = app.render()
+        self.assertIn("per-SESSION only", text)
+        self.assertIn("soft = warning only; hard = auto-stop", text)
         app.handle_input_chunk("soft=15 hard=30\r")
         self.assertEqual(app.screen, "settings")
         self.assertEqual(app.settings_draft["soft"], 15)
         self.assertEqual(app.settings_draft["hard"], 30)
+        self.assertIn("Per-session CU budget set to soft 15 CU", app.notice)
         self.assertEqual(tui._tui_parse_budget_input("15 30"), (15, 30))
         self.assertEqual(tui._tui_parse_budget_input("hard=40 soft=5"),
                          (5, 40))
@@ -930,6 +956,121 @@ class SettingsActionTests(TuiBase):
             with self.subTest(bad=bad):
                 with self.assertRaises(ValueError):
                     tui._tui_parse_budget_input(bad)
+
+    def test_settings_context_fit_against_model_gpu_and_vm_memory(self):
+        draft = {
+            "plan": "paid-t4", "gpu": "T4", "family": "qwen4",
+            "model": "UD-Q2_K_XL", "context": 65536,
+        }
+        self.assertIsNone(tui._tui_context_fit_problem(draft, 65536))
+        self.assertIn(
+            "exceeds the validated max 64K (65536)",
+            tui._tui_context_fit_problem(draft, 262144))
+        self.assertIn(
+            "needs ~20 GB RAM",
+            tui._tui_fit_summary(draft))
+        self.assertIn(
+            "validated max context 64K (65536)",
+            tui._tui_fit_summary(draft))
+        # L4 gets 24 GiB VRAM; qwen4/Q3 has a larger L4 context ceiling.
+        l4 = dict(draft, plan="paid-l4", gpu="L4", model="UD-Q3_K_XL")
+        self.assertIsNone(tui._tui_context_fit_problem(l4, 131072))
+        self.assertIn(
+            "exceeds the validated max 128K (131072)",
+            tui._tui_context_fit_problem(l4, 262144))
+        t4 = dict(draft, model="UD-Q3_K_XL")
+        self.assertIn(
+            "exceeds the validated max 64K (65536)",
+            tui._tui_context_fit_problem(t4, 131072))
+        # Qwen4 Q8 (~56 GB RAM) does not fit the ~50 GB paid High-RAM VM.
+        big = dict(draft, model="UD-Q8_K_XL", context=32768)
+        self.assertIn(
+            "needs ~56 GB host RAM",
+            tui._tui_context_fit_problem(big, 32768))
+        self.assertIn(
+            "model exceeds VM RAM",
+            tui._tui_fit_summary(big))
+        # Free-shaped 12 GB T4 / 15 GiB VRAM: inkling max 32K.
+        free = {
+            "plan": "free", "gpu": "T4", "family": "inkling",
+            "model": "UD-Q2_K_XL", "context": 32768,
+        }
+        self.assertIsNone(tui._tui_context_fit_problem(free, 32768))
+        self.assertIn(
+            "exceeds the validated max 32K (32768)",
+            tui._tui_context_fit_problem(free, 65536))
+
+        # UI: choosing a model that exceeds VM RAM warns; review blocks apply.
+        app, runner = self._stopped_app()
+        app.handle_input_chunk("7")
+        app.handle_input_chunk("2")
+        app.handle_input_chunk("1")
+        app.handle_input_chunk("n")
+        app.handle_input_chunk("7")  # page 2: qwen4 / UD-Q8_K_XL
+        self.assertEqual(app.settings_draft["model"], "UD-Q8_K_XL")
+        self.assertIn("needs ~56 GB host RAM", app.notice)
+        self.assertIn("Warning:", app.notice)
+        app.handle_input_chunk("6")
+        self.assertEqual(app.screen, "settings_review")
+        review = app.render()
+        self.assertIn("Error: qwen4/UD-Q8_K_XL needs ~56 GB host RAM", review)
+        self.assertIn("apply is blocked", review)
+        app.handle_input_chunk("y")
+        self.assertEqual(app.screen, "settings_review")
+        self.assertIn("Settings not applied", app.notice)
+        self.assertFalse(any(
+            args == ("config", "apply", "--json")
+            for args, _text in runner.json_inputs))
+
+        # Free-shaped UI marks 64K/128K/256K as not fitting and rejects custom.
+        free_runner = fakes.ScriptedRunner(dict(self.default_responses))
+        free_runner.responses[("status", "--json")] = status_doc(
+            state="STOPPED", live=False, free=True)
+        free_runner.responses[("config", "--json")] = config_doc(
+            tier="free", FREE_FAMILY="inkling", FREE_MODEL="UD-Q2_K_XL",
+            FREE_CONTEXT="32768")
+        free_app = self.make_app(runner=free_runner)
+        self.refresh(free_app)
+        free_app.handle_input_chunk("7")
+        free_app.handle_input_chunk("3")
+        text = free_app.render()
+        self.assertIn("validated", text)
+        self.assertIn("32K (32768)", text)
+        self.assertIn("2 64K (65,536 tokens) [does not fit]", text)
+        self.assertIn("4 256K (262,144 tokens) [does not fit]", text)
+        free_app.handle_input_chunk("5")
+        free_app.handle_input_chunk("64K\r")
+        self.assertEqual(free_app.screen, "settings_context_custom")
+        self.assertIn("Context not changed", free_app.notice)
+        self.assertEqual(free_app.settings_draft["context"], 32768)
+
+    def test_home_budget_rule_and_soft_limit_warnings(self):
+        app, _runner = self._stopped_app()
+        text = app.render()
+        self.assertIn("Budget rules:", text)
+        self.assertIn("soft = warning only; hard = auto-stop threshold", text)
+        self.assertIn("each new session starts at 0", text)
+        self.assertNotIn("Warning: Approaching soft", text)
+
+        app.cost_doc = cost_doc(spent=4.2, soft=5, hard=10)
+        text = app.render()
+        self.assertIn("Approaching soft per-session budget", text)
+        self.assertIn("session 4.20 / 5 CU soft", text)
+        app.cost_doc = cost_doc(spent=5.0, soft=5, hard=10)
+        text = app.render()
+        self.assertIn("Over soft per-session budget", text)
+        app.cost_doc = cost_doc(spent=10.0, soft=5, hard=10)
+        text = app.render()
+        self.assertIn("Hard per-session budget reached", text)
+        # Historical ledger spend does not drive the per-session warning.
+        app.cost_doc = cost_doc(spent=0.0, soft=5, hard=10)
+        app.cost_doc["budget"]["ledger_cu"] = 99.0
+        self.assertNotIn("Warning:", app.render())
+        # Free-shaped profile has no local budget warning.
+        app.status_doc = status_doc(state="STOPPED", live=False, free=True)
+        app.cost_doc = cost_doc(free=True, spent=99, soft=5, hard=10)
+        self.assertIsNone(app._budget_alert())
+        self.assertIn("no local CU budget gate", app.render())
 
     def test_settings_uncensored_overlay_catalog_apply_and_warnings(self):
         app, runner = self._stopped_app()

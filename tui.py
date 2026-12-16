@@ -184,6 +184,50 @@ TUI_MODEL_DETAILS = {
     ("ornith", "APEX-I-MINI"): "14.4 GB · unmeasured",
     ("ornith", "APEX-I-QUALITY"): "23.7 GB · unmeasured",
 }
+# VM memory/GPU fit used to validate Settings context selections. Paid plans
+# assume the High-RAM (~50 GB) Pro VM; Free-shaped is the 12 GB T4 profile.
+TUI_VM_FIT = {
+    "free": {"ram_gb": 12, "gpu": "T4", "vram_gb": 15},
+    "paid-t4": {"ram_gb": 50, "gpu": "T4", "vram_gb": 15},
+    "paid-l4": {"ram_gb": 50, "gpu": "L4", "vram_gb": 24},
+}
+# (host RAM floor GB, validated max context tokens, optional L4 max context)
+# from MODELS.md / TIERS.md defaults. Contexts above the model/GPU validated
+# ceiling or models above the VM RAM floor are rejected in Settings.
+TUI_MODEL_FIT = {
+    ("qwen4", "UD-Q2_K_XL"): (20, 65536),
+    ("qwen4", "UD-IQ2_XS"): (16, 131072),
+    ("qwen4", "UD-Q3_K_XL"): (24, 65536, 131072),
+    ("qwen4", "UD-IQ4_XS"): (24, 65536),
+    ("qwen4", "UD-Q4_K_XL"): (32, 65536),
+    ("qwen4", "UD-Q6_K_XL"): (44, 65536),
+    ("qwen4", "UD-Q8_K_XL"): (56, 32768),
+    ("qwen4-gsq", "IQ2_S"): (16, 65536),
+    ("qwen4-gsq", "Q2_K_XL"): (20, 65536),
+    ("qwen4-gsq", "IQ3_XXS"): (24, 65536),
+    ("qwen4-gsq", "IQ3_S"): (32, 65536),
+    ("tiel", "UD-IQ3_XXS"): (18, 65536),
+    ("tiel", "UD-Q3_K_XL"): (22, 65536),
+    ("tiel", "UD-Q4_K_XL"): (26, 65536),
+    ("qwen36", "UD-IQ2_XS"): (17, 65536),
+    ("qwen36", "UD-Q2_K_XL"): (17, 65536),
+    ("qwen36", "UD-Q3_K_XL"): (21, 65536),
+    ("qwen36", "UD-Q4_K_XL"): (27, 65536),
+    ("inkling", "UD-Q2_K_XL"): (12, 32768),
+    ("inkling", "IQ3_S"): (12, 32768),
+    ("inkling", "UD-Q3_K_XL"): (14, 32768),
+    ("inkling", "UD-Q4_K_XL"): (16, 32768),
+    ("lfm25", "UD-Q4_K_XL"): (20, 32768),
+    ("lfm25", "UD-Q3_K_XL"): (12, 32768),
+    ("lfm25", "QAD-Q4_0"): (18, 32768),
+    ("lfm25", "UD-Q6_K_XL"): (27, 32768),
+    ("lfm25", "Q8_0"): (31, 32768),
+    ("gemma4", "UD-Q4_K_XL"): (20, 65536),
+    ("ornith", "APEX-I-COMPACT"): (18, 65536),
+    ("ornith", "APEX-I-MINI"): (15, 65536),
+    ("ornith", "APEX-I-QUALITY"): (24, 65536),
+}
+TUI_BUDGET_SOFT_WARN_RATIO = 0.8
 # Uncensored / abliterated overlay catalog from MODELS.md. Each entry names
 # its closest compatible base family/model; free=True entries also work on the
 # Free-shaped profile using free_family/free_model when provided.
@@ -337,8 +381,8 @@ TUI_CONTEXT_PRESETS = [
     (262144, "256K (262,144 tokens)"),
 ]
 TUI_BUDGET_PRESETS = [
-    ("light", 5, 10, "Light — 5 CU soft / 10 CU hard"),
-    ("standard", 20, 40, "Standard — 20 CU soft / 40 CU hard"),
+    ("light", 5, 10, "Light — 5 CU soft / 10 CU hard per session"),
+    ("standard", 20, 40, "Standard — 20 CU soft / 40 CU hard per session"),
 ]
 TUI_CAPS_PRESETS = [
     ("short", 15, 60, "Short — idle 15m / wall 1h"),
@@ -357,6 +401,82 @@ def _tui_int(value, default: int) -> int:
             return int(float(str(value).strip()))
         except (TypeError, ValueError):
             return int(default)
+
+
+def _tui_float(value, default=None):
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _tui_context_label(context: int) -> str:
+    if int(context) % 1024 == 0:
+        return f"{int(context) // 1024}K ({int(context)})"
+    return str(int(context))
+
+
+def _tui_model_fit(family: str, model: str, plan_key: str):
+    data = TUI_MODEL_FIT.get((family, model))
+    if not data:
+        return None
+    ram_gb, max_ctx = data[0], data[1]
+    if plan_key == "paid-l4" and len(data) > 2:
+        max_ctx = data[2]
+    if plan_key == "free":
+        max_ctx = min(max_ctx, 32768)
+    return ram_gb, max_ctx
+
+
+def _tui_context_fit_problem(draft: dict, context: int) -> "str | None":
+    plan_key = draft.get("plan", "paid-t4")
+    family = str(draft.get("family") or "?")
+    model = str(draft.get("model") or "?")
+    vm = TUI_VM_FIT.get(plan_key, TUI_VM_FIT["paid-t4"])
+    plan_label = TUI_PLANS.get(plan_key, {}).get("label", plan_key)
+    fit = _tui_model_fit(family, model, plan_key)
+    if fit is None:
+        max_ctx = 32768 if plan_key == "free" else 65536
+        ram_gb = 0
+    else:
+        ram_gb, max_ctx = fit
+    if ram_gb > vm["ram_gb"]:
+        return (
+            f"{family}/{model} needs ~{ram_gb} GB host RAM but {plan_label} "
+            f"provides ~{vm['ram_gb']} GB RAM ({vm['gpu']} {vm['vram_gb']} GiB "
+            "VRAM); choose a smaller model or another account/GPU")
+    try:
+        ctx_num = int(context)
+    except (TypeError, ValueError):
+        return "context must be an integer token count"
+    if ctx_num > max_ctx:
+        return (
+            f"context {_tui_context_label(ctx_num)} exceeds the validated max "
+            f"{_tui_context_label(max_ctx)} for {family}/{model} on "
+            f"{plan_label} (~{vm['ram_gb']} GB RAM, {vm['gpu']} "
+            f"{vm['vram_gb']} GiB VRAM)")
+    return None
+
+
+def _tui_fit_summary(draft: dict) -> str:
+    plan_key = draft.get("plan", "paid-t4")
+    family = str(draft.get("family") or "?")
+    model = str(draft.get("model") or "?")
+    vm = TUI_VM_FIT.get(plan_key, TUI_VM_FIT["paid-t4"])
+    plan_label = TUI_PLANS.get(plan_key, {}).get("label", plan_key)
+    fit = _tui_model_fit(family, model, plan_key)
+    if fit is None:
+        max_ctx = 32768 if plan_key == "free" else 65536
+        return (
+            f"{family}/{model}: fit data unavailable; {plan_label} ~"
+            f"{vm['ram_gb']} GB RAM / {vm['gpu']} {vm['vram_gb']} GiB VRAM; "
+            f"validated max context {_tui_context_label(max_ctx)}")
+    ram_gb, max_ctx = fit
+    fits = "" if ram_gb <= vm["ram_gb"] else " — model exceeds VM RAM"
+    return (
+        f"{family}/{model}: needs ~{ram_gb} GB RAM{fits}; {plan_label} ~"
+        f"{vm['ram_gb']} GB RAM / {vm['gpu']} {vm['vram_gb']} GiB VRAM; "
+        f"validated max context {_tui_context_label(max_ctx)}")
 
 
 def _tui_bool(value, default: bool = False) -> bool:
@@ -2410,13 +2530,49 @@ class TuiApp:
             return f"session state is {state}"
         return None
 
+    def _budget_alert(self):
+        """Return (style, message) when the session approaches/over soft/hard."""
+        doc = self.cost_doc
+        if not isinstance(doc, dict):
+            return None
+        if bool(self.current_plan().get("free")):
+            return None
+        budget = doc.get("budget") if isinstance(doc.get("budget"), dict) else {}
+        spent = _tui_float(budget.get("spent", doc.get("accrued_cu")))
+        soft = _tui_float(budget.get("soft", doc.get("soft_total")))
+        hard = _tui_float(budget.get("hard", doc.get("hard_total")))
+        if spent is None or hard is None:
+            return None
+        if spent >= hard:
+            return (
+                "error",
+                f"Hard per-session budget reached: session {spent:.2f} / "
+                f"{hard:g} CU — supervisor will stop it; stop and verify "
+                "teardown now.")
+        if soft is not None and soft > 0:
+            if spent >= soft:
+                return (
+                    "warn",
+                    f"Over soft per-session budget: session {spent:.2f} / "
+                    f"{soft:g} CU soft (hard stop {hard:g} CU) — finish soon "
+                    "or Stop.")
+            if spent >= soft * TUI_BUDGET_SOFT_WARN_RATIO:
+                return (
+                    "warn",
+                    f"Approaching soft per-session budget: session {spent:.2f} / "
+                    f"{soft:g} CU soft (hard stop {hard:g} CU) — finish soon "
+                    "or Stop.")
+        return None
+
     def format_cost_parts(self) -> tuple:
         """Return (summary, caveat) for the home-screen Cost field."""
         doc = self.cost_doc
         free = bool(self.current_plan().get("free"))
-        caveat = ("CU metering depends on your Colab account; verify with colab usage"
-                  if free else
-                  "local cumulative stop threshold, not a guaranteed account cap")
+        caveat = (
+            "CU metering depends on your Colab account; verify with colab usage"
+            if free else
+            "per-session limits: soft warns only, hard auto-stops; each new "
+            "session starts at 0; history ledger is not a limit")
         if not isinstance(doc, dict):
             err = self.data_errors.get("cost")
             text = "unknown" + (f" ({err})" if err else " (check pending)")
@@ -2429,12 +2585,12 @@ class TuiApp:
         state = budget.get("state")
         parts = []
         if spent is not None:
-            parts.append(f"spent {_safe(spent, 30)} CU")
+            parts.append(f"session spent {_safe(spent, 30)} CU")
         if soft is not None or hard is not None:
-            parts.append(f"budget {_safe(soft, 30) if soft is not None else '?'}/"
-                         f"{_safe(hard, 30) if hard is not None else '?'} soft/hard")
+            parts.append(f"per-session {_safe(soft, 30) if soft is not None else '?'}/"
+                         f"{_safe(hard, 30) if hard is not None else '?'} soft/hard CU")
         if remaining is not None:
-            parts.append(f"{_safe(remaining, 30)} CU left")
+            parts.append(f"{_safe(remaining, 30)} CU before hard stop")
         if state:
             parts.append(f"state {_safe(state, 30)}")
         return (" · ".join(parts) if parts else "unknown"), caveat
@@ -2457,19 +2613,20 @@ class TuiApp:
         state = budget.get("state")
         parts = []
         if spent is not None:
-            parts.append(f"spent {_safe(spent, 30)} CU")
+            parts.append(f"session spent {_safe(spent, 30)} CU")
         if soft is not None or hard is not None:
-            parts.append(f"budget {_safe(soft, 30) if soft is not None else '?'} soft / "
-                         f"{_safe(hard, 30) if hard is not None else '?'} hard")
+            parts.append(f"per-session {_safe(soft, 30) if soft is not None else '?'} soft / "
+                         f"{_safe(hard, 30) if hard is not None else '?'} hard CU")
         if remaining is not None:
-            parts.append(f"{_safe(remaining, 30)} CU remaining on local threshold")
+            parts.append(f"{_safe(remaining, 30)} CU before hard stop")
         if state:
             parts.append(f"state {_safe(state, 30)}")
         text = "; ".join(parts) if parts else "unknown"
         if free:
             return ("Free-shaped profile; CU metering depends on your Colab account "
                     "(verify with colab usage); " + text)
-        return text + " (local cumulative stop threshold, not a guaranteed account cap)"
+        return (text + " (per-session local stop thresholds, not a guaranteed "
+                "account cap; history ledger is not counted)")
 
     def format_time_left(self) -> str:
         doc = self.status_doc
@@ -3075,16 +3232,24 @@ class TuiApp:
         message = (
             f"Model set to {family}/{model} @ context {draft['context']}. "
             "Choose 6 Review & apply to save.")
+        fit_problem = _tui_context_fit_problem(draft, draft["context"])
+        if fit_problem:
+            message += f" Warning: {fit_problem}."
         if had_overlay:
             message += " Overlay cleared (official base weights)."
         self._settings_notify_draft(message)
 
-    def _settings_choose_context(self, context: int) -> None:
+    def _settings_choose_context(self, context: int) -> bool:
         draft = self.settings_draft
+        problem = _tui_context_fit_problem(draft, int(context))
+        if problem:
+            self._set_notice(f"Context not changed: {problem}.", "warning")
+            return False
         draft["context"] = int(context)
         self._settings_notify_draft(
             f"Context set to {draft['context']} tokens. "
             "Choose 6 Review & apply to save.")
+        return True
 
     def _settings_choose_budget(self, soft: int, hard: int) -> None:
         draft = self.settings_draft
@@ -3095,8 +3260,8 @@ class TuiApp:
         draft["soft"] = int(soft)
         draft["hard"] = int(hard)
         self._settings_notify_draft(
-            f"CU budget set to {soft} soft / {hard} hard. "
-            "Choose 6 Review & apply to save.")
+            f"Per-session CU budget set to soft {soft} CU (warning only) / "
+            f"hard {hard} CU (auto-stop). Choose 6 Review & apply to save.")
 
     def _settings_choose_caps(self, idle_min: int, max_min: int) -> None:
         draft = self.settings_draft
@@ -3134,6 +3299,14 @@ class TuiApp:
         updates = self._settings_pending_updates()
         if not updates:
             self._set_notice("No pending settings changes to apply.", "info")
+            return
+        draft = self.settings_draft or {}
+        fit_problem = _tui_context_fit_problem(draft, draft.get("context", 0))
+        if fit_problem:
+            self.screen = "settings_review"
+            self._set_notice(
+                f"Settings not applied: {fit_problem}. Choose 3 Context and "
+                "select a fitting context.", "error")
             return
         reason = self.settings_disabled_reason()
         if reason:
@@ -4274,8 +4447,10 @@ class TuiApp:
                 "Paid start: provisioning a paid Colab GPU may consume compute units.",
                 cols, indent=2, style="warn", group="essential")
             entries += self._indented_entries(
-                "The hard budget is a local cumulative stop threshold, not a "
-                "guaranteed account cap.", cols, indent=2, group="essential")
+                "Budgets are local per-session thresholds: soft warns only; hard "
+                "auto-stops this session; each new session starts at 0; history "
+                "ledger is not counted. Not a guaranteed account cap.", cols,
+                indent=2, group="essential")
             next_action = (self.cost_doc or {}).get("next_action") if isinstance(
                 self.cost_doc, dict) else None
             if isinstance(next_action, dict) and next_action.get("text"):
@@ -4442,7 +4617,20 @@ class TuiApp:
         cost_main, cost_note = self.format_cost_parts()
         entries += self._field_entries("Cost:", cost_main, cols, group="normal")
         entries += self._field_entries("", cost_note, cols, style="dim",
-                                       group="optional")
+                                       group="normal")
+        budget_rule = (
+            "Free-shaped — no local CU budget gate; metering depends on account"
+            if plan.get("free") else
+            "per-session CU caps — soft = warning only; hard = auto-stop "
+            "threshold; each new session starts at 0")
+        entries += self._field_entries("Budget rules:", budget_rule, cols,
+                                       group="normal")
+        alert = self._budget_alert()
+        if alert:
+            alert_style, alert_text = alert
+            entries += self._indented_entries(
+                f"Warning: {alert_text}", cols, style=alert_style, indent=2,
+                group="essential")
         entries += self._field_entries("Time left:", self.format_time_left(), cols,
                                        group="normal")
         entries.append(self._section_entry("ACTIVITY", cols, "normal"))
@@ -4508,8 +4696,9 @@ class TuiApp:
                 "Free-shaped — no local CU budget gate; CU metering depends "
                 "on your Colab account"
                 if draft["plan"] == "free" else
-                f"{draft['soft']} CU soft / {draft['hard']} CU hard "
-                "(local stop thresholds, not guaranteed account caps)")
+                f"{draft['soft']} CU soft / {draft['hard']} CU hard per "
+                "session — soft warns only; hard auto-stops this session; "
+                "history ledger is not a limit")
             idle = (f"{draft['idle_min']}m" if draft["idle_min"] > 0
                     else "disabled")
             wall = f"{draft['max_session_min']}m"
@@ -4670,13 +4859,18 @@ class TuiApp:
             body += self._field_entries(
                 "Current:", self._settings_context_text(draft["context"]),
                 cols, group="normal")
+            body += self._field_entries(
+                "Fit:", _tui_fit_summary(draft), cols, group="essential")
             for idx, (ctx, label) in enumerate(TUI_CONTEXT_PRESETS, 1):
                 mark = " [current]" if int(ctx) == int(draft["context"]) else ""
+                fits = (" [does not fit]" if _tui_context_fit_problem(
+                    draft, int(ctx)) else "")
                 body += self._indented_entries(
-                    f"{idx} {label}{mark}", cols, indent=2, group="essential")
+                    f"{idx} {label}{mark}{fits}", cols, indent=2,
+                    group="essential")
             body += self._indented_entries(
-                "5 Custom — enter a token count 1024-1048576 (e.g. 98304 or 96K)",
-                cols, indent=2, group="essential")
+                "5 Custom — enter a token count (validated against model + "
+                "GPU/VM fit)", cols, indent=2, group="essential")
             body.append(("", "  b Back to settings   Esc Cancel all changes",
                          "essential"))
             return self._settings_screen(
@@ -4690,14 +4884,29 @@ class TuiApp:
                 "Account:", TUI_PLANS[draft["plan"]]["label"], cols,
                 group="normal")
             if draft["plan"] == "free":
+                body += self._field_entries(
+                    "Scope:", "Free-shaped profile has no local CU budget "
+                    "gate; soft/hard thresholds are not enforced", cols,
+                    group="essential")
                 body += self._indented_entries(
-                    "Free-shaped profile has no local CU budget gate; CU "
-                    "metering depends on your Colab account.", cols,
-                    indent=2, style="dim", group="normal")
+                    "CU metering depends on your Colab account (verify with "
+                    "`colab usage`).", cols, indent=2, style="dim",
+                    group="normal")
             else:
                 body += self._field_entries(
-                    "Current:", f"{draft['soft']} CU soft / {draft['hard']} CU hard",
-                    cols, group="normal")
+                    "Scope:", "per-SESSION only — each new session starts at "
+                    "0 CU; historical ledger is not a total limit", cols,
+                    group="essential")
+                body += self._field_entries(
+                    "Current:", f"{draft['soft']} CU soft / {draft['hard']} CU "
+                    "hard per session", cols, group="essential")
+                body += self._field_entries(
+                    "Soft:", "warning threshold only — no automatic stop; TUI "
+                    "home warns when approaching/over", cols, group="normal")
+                body += self._field_entries(
+                    "Hard:", "auto-stop threshold for the running session "
+                    "(supervisor stops it); polling/settlement can overshoot; "
+                    "not a guaranteed account cap", cols, group="normal")
                 for idx, (_name, soft, hard, label) in enumerate(
                         TUI_BUDGET_PRESETS, 1):
                     mark = (" [current]" if (draft["soft"] == soft and
@@ -4706,8 +4915,9 @@ class TuiApp:
                         f"{idx} {label}{mark}", cols, indent=2,
                         group="essential")
                 body += self._indented_entries(
-                    "3 Custom — enter soft/hard CU budget (e.g. soft=15 hard=30)",
-                    cols, indent=2, group="essential")
+                    "3 Custom — enter per-session soft/hard CU budget "
+                    "(e.g. soft=15 hard=30)", cols, indent=2,
+                    group="essential")
             body.append(("", "  b Back to settings   Esc Cancel all changes",
                          "essential"))
             return self._settings_screen(
@@ -4769,8 +4979,10 @@ class TuiApp:
                 "Current:", self._settings_context_text(draft["context"]),
                 cols, group="normal")
             body += self._field_entries(
-                "Format:", "token count 1024-1048576 (for example 98304 or 96K)",
-                cols, group="normal")
+                "Fit:", _tui_fit_summary(draft), cols, group="essential")
+            body += self._field_entries(
+                "Format:", "token count (e.g. 98304 or 96K), validated against "
+                "the model/GPU/VM fit above", cols, group="normal")
             return self._settings_screen(
                 "SETTINGS — CONTEXT (CUSTOM)", body, cols,
                 how_ansi=("How: type a token count; Enter = apply; Backspace "
@@ -4784,12 +4996,18 @@ class TuiApp:
                 "Account:", TUI_PLANS[draft["plan"]]["label"], cols,
                 group="normal")
             body += self._field_entries(
-                "Current:", f"{draft['soft']} CU soft / {draft['hard']} CU hard",
-                cols, group="normal")
+                "Current:", f"{draft['soft']} CU soft / {draft['hard']} CU hard "
+                "per session", cols, group="normal")
+            body += self._field_entries(
+                "Scope:", "per-SESSION only (each new session starts at 0 CU; "
+                "history ledger is not counted)", cols, group="normal")
+            body += self._field_entries(
+                "Rules:", "soft = warning only; hard = auto-stop for the "
+                "running session; polling/settlement can overshoot", cols,
+                group="normal")
             body += self._field_entries(
                 "Format:", "soft=15 hard=30 (or 15 30); soft >= 0, hard >= 1, "
-                "soft <= hard; local stop thresholds only", cols,
-                group="normal")
+                "soft <= hard", cols, group="normal")
             return self._settings_screen(
                 "SETTINGS — CU BUDGET (CUSTOM)", body, cols,
                 how_ansi=("How: type soft/hard CU budget; Enter = apply; "
@@ -4906,6 +5124,12 @@ class TuiApp:
             "Model:", f"{draft['family']} / {draft['model']} @ context "
             f"{self._settings_context_text(draft['context'])}", cols,
             group="normal")
+        fit_problem = _tui_context_fit_problem(draft, draft["context"])
+        if fit_problem:
+            body += self._indented_entries(
+                f"Error: {fit_problem}. Choose 3 Context and select a fitting "
+                "context; apply is blocked until fixed.", cols, indent=2,
+                style="error", group="essential")
         if draft.get("override_repo"):
             variant = draft.get("override_variant", "")
             label = (f"{draft['override_repo']} [{variant}]" if variant
@@ -4931,8 +5155,9 @@ class TuiApp:
                     style="dim", group="normal")
             else:
                 body += self._indented_entries(
-                    "Note: paid GPU usage may consume compute units; hard "
-                    "budget is a local stop threshold.", cols, indent=2,
+                    "Note: paid GPU usage may consume compute units; soft/hard "
+                    "budgets are local per-session thresholds (each new session "
+                    "starts at 0; history ledger not counted).", cols, indent=2,
                     style="dim", group="normal")
             if draft["idle_min"] == 0:
                 body += self._indented_entries(
