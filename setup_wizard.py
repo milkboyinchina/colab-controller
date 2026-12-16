@@ -1781,7 +1781,9 @@ def _run_tty_menu(prompt: str, options: list, default: int, out, stdin) -> int:
             pass
         if saved is not None:
             try:
-                termios.tcsetattr(fd, termios.TCSADRAIN, saved)
+                # TCSANOW: restore immediately; TCSADRAIN can block on macOS
+                # if the PTY output queue has not been drained by its reader.
+                termios.tcsetattr(fd, termios.TCSANOW, saved)
             except (OSError, termios.error, ValueError):
                 pass
 
