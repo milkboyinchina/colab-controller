@@ -810,11 +810,15 @@ Screens/actions:
   `idle=45m wall=3h` or `45m 3h` (minutes or `m`/`h`/`d` durations, idle
   `0-10080`, wall `1-10080`, idle <= wall when enabled); typed custom input
   shares the `ACTION INPUT` box (`Input: [ ... ]`), empty Enter backs out and
-  `Esc` still discards all changes. Context choices are validated against the selected model plus the
-  GPU/VM memory profile (Free-shaped ~12 GB RAM / T4 15 GiB VRAM; paid
-  High-RAM ~50 GB RAM / T4 15 GiB or L4 24 GiB VRAM): presets show
-  `[does not fit]`, oversized presets/custom values are rejected with a fit
-  warning, and review/apply blocks a context that does not fit. CU budget
+  `Esc` still discards all changes. Context choices estimate
+  weights + KV cache + overhead against combined GPU VRAM + VM RAM
+  (Free-shaped ~12 GB RAM / T4 15 GiB VRAM ≈ 27 GB combined; paid High-RAM
+  ~50 GB RAM / T4 15 GiB or L4 24 GiB VRAM ≈ 65/74 GB combined):
+  `[does not fit memory]` and rejection/apply-block happen **only** when the
+  estimate overflows combined GPU+VM memory; contexts above the `MODELS.md`
+  recommended default (e.g. inkling 64K/128K on Free-shaped, qwen4/Q2 128K+
+  on T4) are allowed with a warning and marked `[fits memory; unvalidated]`
+  when the estimate fits. CU budget
   screens explain that thresholds are **per-session only** (soft = warning
   only; hard = auto-stop for the running session; each new session starts at
   0; historical ledger is not a total limit); the TUI home shows the same

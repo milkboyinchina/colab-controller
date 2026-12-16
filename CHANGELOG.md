@@ -93,11 +93,14 @@ own additive `schema_version`.
   `Custom` text-entry options (`5`/`3`/`5`) sharing the `ACTION INPUT` box:
   caps accept `idle=45m wall=3h` or `45m 3h` with `m`/`h`/`d` durations and
   bounds idle 0-10080, wall 1-10080, idle <= wall; context accepts token
-  counts (e.g. `98304`/`96K`) validated against the selected model plus the
-  GPU/VM memory profile (Free-shaped ~12 GB RAM / T4 15 GiB VRAM; paid
-  High-RAM ~50 GB RAM / T4 15 GiB or L4 24 GiB VRAM), marking unfit presets
-  `[does not fit]`, rejecting oversized presets/custom values, and blocking
-  review/apply until the context fits; budget accepts per-session
+  counts (e.g. `98304`/`96K`, `1M`) estimated against combined GPU VRAM +
+  VM RAM (Free-shaped ~12 GB RAM / T4 15 GiB VRAM; paid High-RAM ~50 GB RAM /
+  T4 15 GiB or L4 24 GiB VRAM) using model weight + KV + overhead estimates.
+  Only presets/custom values whose estimate overflows combined memory are
+  marked `[does not fit memory]` and rejected/apply-blocked; contexts above
+  `MODELS.md`'s recommended default that fit memory (e.g. inkling 64K/128K
+  Free-shaped, qwen4/Q2 128K+ T4) are allowed with a warning and marked
+  `[fits memory; unvalidated]`; budget accepts per-session
   `soft=15 hard=30` or `15 30` with soft <= hard. Empty Enter backs out;
   `Esc` still discards all changes.
 - CU budgets (`CU_BUDGET_SOFT`/`CU_BUDGET_HARD`) are now **per-session**

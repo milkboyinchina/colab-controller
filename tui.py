@@ -191,9 +191,9 @@ TUI_VM_FIT = {
     "paid-t4": {"ram_gb": 50, "gpu": "T4", "vram_gb": 15},
     "paid-l4": {"ram_gb": 50, "gpu": "L4", "vram_gb": 24},
 }
-# (host RAM floor GB, validated max context tokens, optional L4 max context)
-# from MODELS.md / TIERS.md defaults. Contexts above the model/GPU validated
-# ceiling or models above the VM RAM floor are rejected in Settings.
+# (host RAM floor GB, MODELS.md recommended max context tokens, optional L4
+# max context). Used for the recommended/unvalidated note; Settings blocks
+# only when the weight+KV+overhead estimate overflows combined GPU+VM memory.
 TUI_MODEL_FIT = {
     ("qwen4", "UD-Q2_K_XL"): (20, 65536),
     ("qwen4", "UD-IQ2_XS"): (16, 131072),
@@ -227,6 +227,54 @@ TUI_MODEL_FIT = {
     ("ornith", "APEX-I-MINI"): (15, 65536),
     ("ornith", "APEX-I-QUALITY"): (24, 65536),
 }
+# Approximate weight footprint (GB, from MODELS.md download sizes) and KV
+# cache estimate used only to detect real GPU+VM memory overflow in Settings.
+# Contexts above the MODELS.md validated/recommended max are allowed with an
+# unvalidated warning when the estimate fits combined GPU+VM memory.
+TUI_MODEL_WEIGHT_GB = {
+    ("qwen4", "UD-Q2_K_XL"): 27.7,
+    ("qwen4", "UD-IQ2_XS"): 24.5,
+    ("qwen4", "UD-Q3_K_XL"): 30.9,
+    ("qwen4", "UD-IQ4_XS"): 32.0,
+    ("qwen4", "UD-Q4_K_XL"): 36.2,
+    ("qwen4", "UD-Q6_K_XL"): 52.2,
+    ("qwen4", "UD-Q8_K_XL"): 62.3,
+    ("qwen4-gsq", "IQ2_S"): 35.1,
+    ("qwen4-gsq", "Q2_K_XL"): 36.2,
+    ("qwen4-gsq", "IQ3_XXS"): 37.3,
+    ("qwen4-gsq", "IQ3_S"): 38.4,
+    ("tiel", "UD-IQ3_XXS"): 14.0,
+    ("tiel", "UD-Q3_K_XL"): 17.2,
+    ("tiel", "UD-Q4_K_XL"): 22.7,
+    ("qwen36", "UD-IQ2_XS"): 13.0,
+    ("qwen36", "UD-Q2_K_XL"): 12.6,
+    ("qwen36", "UD-Q3_K_XL"): 17.0,
+    ("qwen36", "UD-Q4_K_XL"): 23.0,
+    ("inkling", "UD-Q2_K_XL"): 9.7,
+    ("inkling", "IQ3_S"): 12.0,
+    ("inkling", "UD-Q3_K_XL"): 14.2,
+    ("inkling", "UD-Q4_K_XL"): 18.2,
+    ("lfm25", "UD-Q4_K_XL"): 14.9,
+    ("lfm25", "UD-Q3_K_XL"): 10.9,
+    ("lfm25", "QAD-Q4_0"): 13.6,
+    ("lfm25", "UD-Q6_K_XL"): 21.9,
+    ("lfm25", "Q8_0"): 25.5,
+    ("gemma4", "UD-Q4_K_XL"): 16.0,
+    ("ornith", "APEX-I-COMPACT"): 17.4,
+    ("ornith", "APEX-I-MINI"): 14.4,
+    ("ornith", "APEX-I-QUALITY"): 23.7,
+}
+TUI_FAMILY_KV_MIB_PER_1K = {
+    "qwen4": 64.0,
+    "qwen4-gsq": 64.0,
+    "tiel": 64.0,
+    "qwen36": 64.0,
+    "ornith": 64.0,
+    "gemma4": 64.0,
+    "inkling": 64.0,
+    "lfm25": 48.0,
+}
+TUI_MEMORY_OVERHEAD_GB = 2.0
 TUI_BUDGET_SOFT_WARN_RATIO = 0.8
 # Uncensored / abliterated overlay catalog from MODELS.md. Each entry names
 # its closest compatible base family/model; free=True entries also work on the
@@ -428,55 +476,93 @@ def _tui_model_fit(family: str, model: str, plan_key: str):
     return ram_gb, max_ctx
 
 
-def _tui_context_fit_problem(draft: dict, context: int) -> "str | None":
+def _tui_memory_estimate(draft: dict, context: int) -> dict:
     plan_key = draft.get("plan", "paid-t4")
     family = str(draft.get("family") or "?")
     model = str(draft.get("model") or "?")
     vm = TUI_VM_FIT.get(plan_key, TUI_VM_FIT["paid-t4"])
     plan_label = TUI_PLANS.get(plan_key, {}).get("label", plan_key)
-    fit = _tui_model_fit(family, model, plan_key)
-    if fit is None:
-        max_ctx = 32768 if plan_key == "free" else 65536
-        ram_gb = 0
-    else:
-        ram_gb, max_ctx = fit
-    if ram_gb > vm["ram_gb"]:
-        return (
-            f"{family}/{model} needs ~{ram_gb} GB host RAM but {plan_label} "
-            f"provides ~{vm['ram_gb']} GB RAM ({vm['gpu']} {vm['vram_gb']} GiB "
-            "VRAM); choose a smaller model or another account/GPU")
     try:
         ctx_num = int(context)
     except (TypeError, ValueError):
+        ctx_num = 0
+    weight_gb = TUI_MODEL_WEIGHT_GB.get((family, model))
+    if weight_gb is None:
+        weight_gb = 0.0
+    kv_rate = TUI_FAMILY_KV_MIB_PER_1K.get(family, 64.0)
+    kv_gb = (ctx_num / 1024.0) * kv_rate / 1024.0
+    overhead_gb = TUI_MEMORY_OVERHEAD_GB
+    required_gb = weight_gb + kv_gb + overhead_gb
+    available_gb = float(vm["ram_gb"]) + float(vm["vram_gb"])
+    fit = _tui_model_fit(family, model, plan_key)
+    recommended_max = fit[1] if fit is not None else (
+        32768 if plan_key == "free" else 65536)
+    return {
+        "plan_key": plan_key,
+        "plan_label": plan_label,
+        "family": family,
+        "model": model,
+        "vm": vm,
+        "context": ctx_num,
+        "weight_gb": weight_gb,
+        "kv_rate": kv_rate,
+        "kv_gb": kv_gb,
+        "overhead_gb": overhead_gb,
+        "required_gb": required_gb,
+        "available_gb": available_gb,
+        "recommended_max": recommended_max,
+        "known": (family, model) in TUI_MODEL_WEIGHT_GB,
+    }
+
+
+def _tui_context_fit_problem(draft: dict, context: int) -> "str | None":
+    try:
+        int(context)
+    except (TypeError, ValueError):
         return "context must be an integer token count"
-    if ctx_num > max_ctx:
+    est = _tui_memory_estimate(draft, context)
+    if est["weight_gb"] and est["required_gb"] > est["available_gb"] + 1e-9:
+        vm = est["vm"]
         return (
-            f"context {_tui_context_label(ctx_num)} exceeds the validated max "
-            f"{_tui_context_label(max_ctx)} for {family}/{model} on "
-            f"{plan_label} (~{vm['ram_gb']} GB RAM, {vm['gpu']} "
-            f"{vm['vram_gb']} GiB VRAM)")
+            f"estimated memory ~{est['required_gb']:.1f} GB (weights "
+            f"~{est['weight_gb']:.1f} GB + KV ~{est['kv_gb']:.1f} GB @ "
+            f"{_tui_context_label(est['context'])} + "
+            f"{est['overhead_gb']:.1f} GB overhead) exceeds "
+            f"{est['plan_label']} combined GPU VRAM + VM RAM "
+            f"~{est['available_gb']:.0f} GB ({vm['ram_gb']} GB RAM + "
+            f"{vm['gpu']} {vm['vram_gb']} GiB VRAM); choose a smaller context "
+            "or model/GPU")
+    return None
+
+
+def _tui_context_unvalidated(draft: dict, context: int) -> "str | None":
+    if _tui_context_fit_problem(draft, context):
+        return None
+    est = _tui_memory_estimate(draft, context)
+    if est["context"] > est["recommended_max"]:
+        return (
+            f"context {_tui_context_label(est['context'])} exceeds "
+            f"MODELS.md validated/recommended "
+            f"{_tui_context_label(est['recommended_max'])} for "
+            f"{est['family']}/{est['model']} on {est['plan_label']}; it fits "
+            "estimated combined GPU+VM memory but is unmeasured")
     return None
 
 
 def _tui_fit_summary(draft: dict) -> str:
-    plan_key = draft.get("plan", "paid-t4")
-    family = str(draft.get("family") or "?")
-    model = str(draft.get("model") or "?")
-    vm = TUI_VM_FIT.get(plan_key, TUI_VM_FIT["paid-t4"])
-    plan_label = TUI_PLANS.get(plan_key, {}).get("label", plan_key)
-    fit = _tui_model_fit(family, model, plan_key)
-    if fit is None:
-        max_ctx = 32768 if plan_key == "free" else 65536
-        return (
-            f"{family}/{model}: fit data unavailable; {plan_label} ~"
-            f"{vm['ram_gb']} GB RAM / {vm['gpu']} {vm['vram_gb']} GiB VRAM; "
-            f"validated max context {_tui_context_label(max_ctx)}")
-    ram_gb, max_ctx = fit
-    fits = "" if ram_gb <= vm["ram_gb"] else " — model exceeds VM RAM"
-    return (
-        f"{family}/{model}: needs ~{ram_gb} GB RAM{fits}; {plan_label} ~"
-        f"{vm['ram_gb']} GB RAM / {vm['gpu']} {vm['vram_gb']} GiB VRAM; "
-        f"validated max context {_tui_context_label(max_ctx)}")
+    est = _tui_memory_estimate(draft, draft.get("context", 0))
+    vm = est["vm"]
+    base = (
+        f"{est['family']}/{est['model']}: ~{est['weight_gb']:.1f} GB weights + "
+        f"KV ~{est['kv_gb']:.1f} GB @ "
+        f"{_tui_context_label(est['context'])} + {est['overhead_gb']:.1f} GB "
+        f"overhead = ~{est['required_gb']:.1f} GB of ~{est['available_gb']:.0f} "
+        f"GB combined ({est['plan_label']}: {vm['ram_gb']} GB RAM + "
+        f"{vm['gpu']} {vm['vram_gb']} GiB VRAM); MODELS.md recommended max "
+        f"{_tui_context_label(est['recommended_max'])}")
+    if est["weight_gb"] and est["required_gb"] > est["available_gb"] + 1e-9:
+        base += " — exceeds combined memory"
+    return base
 
 
 def _tui_bool(value, default: bool = False) -> bool:
@@ -562,13 +648,14 @@ def _tui_parse_caps_input(text) -> tuple:
 
 def _tui_parse_context_input(text) -> int:
     raw = str(text).strip().lower().replace(",", "")
-    match = re.fullmatch(r"(\d+)\s*k", raw)
+    match = re.fullmatch(r"(\d+)\s*([km])", raw)
     if match:
-        value = int(match.group(1)) * 1024
+        value = int(match.group(1)) * (1024 if match.group(2) == "k"
+                                       else 1024 * 1024)
     elif re.fullmatch(r"\d+", raw):
         value = int(raw)
     else:
-        raise ValueError("enter a token count like 98304 or 96K")
+        raise ValueError("enter a token count like 98304, 96K or 1M")
     if not 1024 <= value <= 1048576:
         raise ValueError("context must be 1024-1048576 tokens")
     return value
@@ -3246,9 +3333,15 @@ class TuiApp:
             self._set_notice(f"Context not changed: {problem}.", "warning")
             return False
         draft["context"] = int(context)
-        self._settings_notify_draft(
+        unvalidated = _tui_context_unvalidated(draft, int(context))
+        message = (
             f"Context set to {draft['context']} tokens. "
             "Choose 6 Review & apply to save.")
+        if unvalidated:
+            message += f" Warning: {unvalidated}."
+        self.screen = "settings"
+        self._set_notice(message, "warning" if unvalidated else "info")
+        self._dirty = True
         return True
 
     def _settings_choose_budget(self, soft: int, hard: int) -> None:
@@ -4863,14 +4956,19 @@ class TuiApp:
                 "Fit:", _tui_fit_summary(draft), cols, group="essential")
             for idx, (ctx, label) in enumerate(TUI_CONTEXT_PRESETS, 1):
                 mark = " [current]" if int(ctx) == int(draft["context"]) else ""
-                fits = (" [does not fit]" if _tui_context_fit_problem(
-                    draft, int(ctx)) else "")
+                if _tui_context_fit_problem(draft, int(ctx)):
+                    badge = " [does not fit memory]"
+                elif _tui_context_unvalidated(draft, int(ctx)):
+                    badge = " [fits memory; unvalidated]"
+                else:
+                    badge = ""
                 body += self._indented_entries(
-                    f"{idx} {label}{mark}{fits}", cols, indent=2,
+                    f"{idx} {label}{mark}{badge}", cols, indent=2,
                     group="essential")
             body += self._indented_entries(
-                "5 Custom — enter a token count (validated against model + "
-                "GPU/VM fit)", cols, indent=2, group="essential")
+                "5 Custom — enter a token count (blocked only if estimated "
+                "weights+KV exceed combined GPU VRAM + VM RAM)", cols,
+                indent=2, group="essential")
             body.append(("", "  b Back to settings   Esc Cancel all changes",
                          "essential"))
             return self._settings_screen(
@@ -4981,8 +5079,10 @@ class TuiApp:
             body += self._field_entries(
                 "Fit:", _tui_fit_summary(draft), cols, group="essential")
             body += self._field_entries(
-                "Format:", "token count (e.g. 98304 or 96K), validated against "
-                "the model/GPU/VM fit above", cols, group="normal")
+                "Format:", "token count (e.g. 98304 or 96K); only blocked when "
+                "estimated weights+KV exceed combined GPU VRAM + VM RAM; "
+                "above recommended max warns as unvalidated", cols,
+                group="normal")
             return self._settings_screen(
                 "SETTINGS — CONTEXT (CUSTOM)", body, cols,
                 how_ansi=("How: type a token count; Enter = apply; Backspace "
@@ -5130,6 +5230,12 @@ class TuiApp:
                 f"Error: {fit_problem}. Choose 3 Context and select a fitting "
                 "context; apply is blocked until fixed.", cols, indent=2,
                 style="error", group="essential")
+        else:
+            unvalidated = _tui_context_unvalidated(draft, draft["context"])
+            if unvalidated:
+                body += self._indented_entries(
+                    f"Warning: {unvalidated}.", cols, indent=2,
+                    style="warn", group="normal")
         if draft.get("override_repo"):
             variant = draft.get("override_variant", "")
             label = (f"{draft['override_repo']} [{variant}]" if variant

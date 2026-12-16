@@ -726,12 +726,15 @@ UI `tui.py` / `colabctl app`.
   `45m 3h`, bounds idle 0-10080, wall 1-10080, idle <= wall when enabled;
   budget accepts per-session soft/hard values such as `soft=15 hard=30` or
   `15 30`); the input box echoes typed text, empty Enter backs out and `Esc`
-  discards the whole settings flow. The Context screen validates context fit
-  against the selected model, account/GPU and VM memory profile (Free-shaped
-  ~12 GB RAM / T4 15 GiB VRAM; paid High-RAM ~50 GB RAM / T4 15 GiB or L4
-  24 GiB VRAM): presets that do not fit are marked `[does not fit]`, oversized
-  presets/custom values are rejected with a fit notice, and review/apply
-  blocks an unfitting context. The CU budget screens explain per-session scope
+  discards the whole settings flow. The Context screen estimates
+  weights + KV cache + overhead against combined GPU VRAM + VM RAM
+  (Free-shaped ~12 GB RAM / T4 15 GiB VRAM; paid High-RAM ~50 GB RAM / T4
+  15 GiB or L4 24 GiB VRAM): presets overflowing that combined memory are
+  marked `[does not fit memory]` and rejected/apply-blocked, while contexts
+  above the `MODELS.md` recommended default that fit the memory estimate are
+  allowed with an unvalidated warning and marked `[fits memory; unvalidated]`
+  (not blocked by an arbitrary max-context cap). The CU budget screens
+  explain per-session scope
   (soft warns only, hard auto-stops, each new session starts at 0, historical
   ledger not a total limit), and the TUI home shows the same rules plus an
   essential warning when the session approaches (>=80%) or crosses the soft

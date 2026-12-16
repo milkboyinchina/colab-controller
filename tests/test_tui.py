@@ -762,8 +762,10 @@ class SettingsActionTests(TuiBase):
             for model in models:
                 self.assertIn((family, model), tui.TUI_MODEL_DETAILS)
                 self.assertIn((family, model), tui.TUI_MODEL_FIT)
+                self.assertIn((family, model), tui.TUI_MODEL_WEIGHT_GB)
                 detail = tui.TUI_MODEL_DETAILS[(family, model)]
                 self.assertRegex(detail, r"GB|unmeasured|measured")
+            self.assertIn(family, tui.TUI_FAMILY_KV_MIB_PER_1K)
         self.assertEqual(
             tui.TUI_MODEL_FAMILIES["qwen4"],
             ["UD-Q2_K_XL", "UD-IQ2_XS", "UD-Q3_K_XL", "UD-IQ4_XS",
@@ -903,19 +905,26 @@ class SettingsActionTests(TuiBase):
         text = app.render()
         self.assertIn("5 Custom", text)
         self.assertIn("Fit:", text)
-        self.assertIn("needs ~20 GB RAM", text)
-        self.assertIn("3 128K (131,072 tokens) [does not fit]", text)
-        # Selecting an oversized preset is rejected with a fit warning.
+        self.assertIn("GB weights + KV", text)
+        self.assertIn("recommended max 64K (65536)", text)
+        # Above the MODELS.md recommended 64K but within estimated combined
+        # GPU+VM memory: allowed with an unvalidated warning, not blocked.
+        self.assertIn("3 128K (131,072 tokens) [fits memory; unvalidated]", text)
+        self.assertIn("4 256K (262,144 tokens) [fits memory; unvalidated]", text)
         app.handle_input_chunk("3")
-        self.assertEqual(app.screen, "settings_context")
-        self.assertIn("Context not changed", app.notice)
-        self.assertIn("exceeds the validated max 64K (65536)", app.notice)
-        self.assertEqual(app.settings_draft["context"], 65536)
+        self.assertEqual(app.screen, "settings")
+        self.assertEqual(app.settings_draft["context"], 131072)
+        self.assertIn("Warning: context 128K", app.notice)
+        self.assertIn("fits estimated combined GPU+VM memory", app.notice)
+        # Custom values are blocked only when estimated weights+KV overflow
+        # combined GPU VRAM + VM RAM; 1M tokens overflows paid T4.
+        app.handle_input_chunk("3")
         app.handle_input_chunk("5")
         self.assertEqual(app.screen, "settings_context_custom")
-        app.handle_input_chunk("96K\r")  # too large for qwen4/Q2 on paid T4
+        app.handle_input_chunk("1M\r")
         self.assertEqual(app.screen, "settings_context_custom")
         self.assertIn("Context not changed", app.notice)
+        self.assertIn("combined GPU VRAM + VM RAM", app.notice)
         app.handle_input_chunk("48K\r")
         self.assertEqual(app.screen, "settings")
         self.assertEqual(app.settings_draft["context"], 49152)
@@ -963,44 +972,56 @@ class SettingsActionTests(TuiBase):
             "model": "UD-Q2_K_XL", "context": 65536,
         }
         self.assertIsNone(tui._tui_context_fit_problem(draft, 65536))
-        self.assertIn(
-            "exceeds the validated max 64K (65536)",
-            tui._tui_context_fit_problem(draft, 262144))
-        self.assertIn(
-            "needs ~20 GB RAM",
-            tui._tui_fit_summary(draft))
-        self.assertIn(
-            "validated max context 64K (65536)",
-            tui._tui_fit_summary(draft))
-        # L4 gets 24 GiB VRAM; qwen4/Q3 has a larger L4 context ceiling.
+        # 256K fits combined ~65 GB (weights+KV+overhead) -> allowed, but is
+        # above the MODELS.md recommended 64K so marked unvalidated.
+        self.assertIsNone(tui._tui_context_fit_problem(draft, 262144))
+        unvalidated = tui._tui_context_unvalidated(draft, 262144)
+        self.assertIn("exceeds MODELS.md validated/recommended 64K (65536)",
+                      unvalidated)
+        self.assertIn("fits estimated combined GPU+VM memory", unvalidated)
+        # 1M tokens overflows combined GPU VRAM + VM RAM and is blocked.
+        problem = tui._tui_context_fit_problem(draft, 1048576)
+        self.assertIn("estimated memory", problem)
+        self.assertIn("combined GPU VRAM + VM RAM", problem)
+        summary = tui._tui_fit_summary(draft)
+        self.assertIn("GB weights + KV", summary)
+        self.assertIn("of ~65 GB combined", summary)
+        self.assertIn("recommended max 64K (65536)", summary)
+        # L4 gets 24 GiB VRAM (~74 GB combined); qwen4/Q3 recommended 128K.
         l4 = dict(draft, plan="paid-l4", gpu="L4", model="UD-Q3_K_XL")
         self.assertIsNone(tui._tui_context_fit_problem(l4, 131072))
-        self.assertIn(
-            "exceeds the validated max 128K (131072)",
-            tui._tui_context_fit_problem(l4, 262144))
+        self.assertIsNone(tui._tui_context_unvalidated(l4, 131072))
+        self.assertIn("of ~74 GB combined", tui._tui_fit_summary(l4))
+        self.assertIn("estimated memory",
+                      tui._tui_context_fit_problem(l4, 1048576))
+        # T4 Q3 128K fits memory but is above the T4 recommended 64K.
         t4 = dict(draft, model="UD-Q3_K_XL")
-        self.assertIn(
-            "exceeds the validated max 64K (65536)",
-            tui._tui_context_fit_problem(t4, 131072))
-        # Qwen4 Q8 (~56 GB RAM) does not fit the ~50 GB paid High-RAM VM.
+        self.assertIsNone(tui._tui_context_fit_problem(t4, 131072))
+        self.assertIn("exceeds MODELS.md validated/recommended 64K",
+                      tui._tui_context_unvalidated(t4, 131072))
+        # Qwen4 Q8 + 32K KV + overhead (~66.3 GB) overflows paid T4 ~65 GB.
         big = dict(draft, model="UD-Q8_K_XL", context=32768)
-        self.assertIn(
-            "needs ~56 GB host RAM",
-            tui._tui_context_fit_problem(big, 32768))
-        self.assertIn(
-            "model exceeds VM RAM",
-            tui._tui_fit_summary(big))
-        # Free-shaped 12 GB T4 / 15 GiB VRAM: inkling max 32K.
+        self.assertIn("estimated memory",
+                      tui._tui_context_fit_problem(big, 32768))
+        self.assertIn("exceeds combined memory", tui._tui_fit_summary(big))
+        # Free-shaped 12 GB RAM + T4 15 GiB VRAM (~27 GB combined):
+        # inkling 64K/128K fit memory (unvalidated above recommended 32K);
+        # 256K (~27.7 GB required) overflows combined memory.
         free = {
             "plan": "free", "gpu": "T4", "family": "inkling",
             "model": "UD-Q2_K_XL", "context": 32768,
         }
-        self.assertIsNone(tui._tui_context_fit_problem(free, 32768))
-        self.assertIn(
-            "exceeds the validated max 32K (32768)",
-            tui._tui_context_fit_problem(free, 65536))
+        self.assertIsNone(tui._tui_context_fit_problem(free, 65536))
+        self.assertIn("exceeds MODELS.md validated/recommended 32K (32768)",
+                      tui._tui_context_unvalidated(free, 65536))
+        self.assertIsNone(tui._tui_context_fit_problem(free, 131072))
+        self.assertIn("estimated memory",
+                      tui._tui_context_fit_problem(free, 262144))
+        self.assertIn("exceeds combined memory",
+                      tui._tui_fit_summary(dict(free, context=262144)))
 
-        # UI: choosing a model that exceeds VM RAM warns; review blocks apply.
+        # UI: choosing a model whose default context overflows memory warns;
+        # review blocks apply.
         app, runner = self._stopped_app()
         app.handle_input_chunk("7")
         app.handle_input_chunk("2")
@@ -1008,12 +1029,13 @@ class SettingsActionTests(TuiBase):
         app.handle_input_chunk("n")
         app.handle_input_chunk("7")  # page 2: qwen4 / UD-Q8_K_XL
         self.assertEqual(app.settings_draft["model"], "UD-Q8_K_XL")
-        self.assertIn("needs ~56 GB host RAM", app.notice)
         self.assertIn("Warning:", app.notice)
+        self.assertIn("combined GPU VRAM + VM RAM", app.notice)
         app.handle_input_chunk("6")
         self.assertEqual(app.screen, "settings_review")
         review = app.render()
-        self.assertIn("Error: qwen4/UD-Q8_K_XL needs ~56 GB host RAM", review)
+        self.assertIn("Error: estimated memory", review)
+        self.assertIn("combined GPU VRAM + VM RAM", review)
         self.assertIn("apply is blocked", review)
         app.handle_input_chunk("y")
         self.assertEqual(app.screen, "settings_review")
@@ -1022,7 +1044,9 @@ class SettingsActionTests(TuiBase):
             args == ("config", "apply", "--json")
             for args, _text in runner.json_inputs))
 
-        # Free-shaped UI marks 64K/128K/256K as not fitting and rejects custom.
+        # Free-shaped UI: 64K/128K fit memory with unvalidated warning; 256K
+        # overflows combined memory; custom 64K accepted with warning and
+        # custom 256K rejected.
         free_runner = fakes.ScriptedRunner(dict(self.default_responses))
         free_runner.responses[("status", "--json")] = status_doc(
             state="STOPPED", live=False, free=True)
@@ -1034,15 +1058,28 @@ class SettingsActionTests(TuiBase):
         free_app.handle_input_chunk("7")
         free_app.handle_input_chunk("3")
         text = free_app.render()
-        self.assertIn("validated", text)
-        self.assertIn("32K (32768)", text)
-        self.assertIn("2 64K (65,536 tokens) [does not fit]", text)
-        self.assertIn("4 256K (262,144 tokens) [does not fit]", text)
+        self.assertIn("of ~27 GB combined", text)
+        self.assertIn("recommended max 32K (32768)", text)
+        self.assertIn("2 64K (65,536 tokens) [fits memory; unvalidated]", text)
+        self.assertIn("3 128K (131,072 tokens) [fits memory; unvalidated]", text)
+        self.assertIn("4 256K (262,144 tokens) [does not fit memory]", text)
+        free_app.handle_input_chunk("2")
+        self.assertEqual(free_app.screen, "settings")
+        self.assertEqual(free_app.settings_draft["context"], 65536)
+        self.assertIn("Warning: context 64K", free_app.notice)
+        free_app.handle_input_chunk("3")
         free_app.handle_input_chunk("5")
         free_app.handle_input_chunk("64K\r")
+        self.assertEqual(free_app.screen, "settings")
+        self.assertEqual(free_app.settings_draft["context"], 65536)
+        self.assertIn("Warning: context 64K", free_app.notice)
+        free_app.handle_input_chunk("3")
+        free_app.handle_input_chunk("5")
+        free_app.handle_input_chunk("256K\r")
         self.assertEqual(free_app.screen, "settings_context_custom")
         self.assertIn("Context not changed", free_app.notice)
-        self.assertEqual(free_app.settings_draft["context"], 32768)
+        self.assertIn("combined GPU VRAM + VM RAM", free_app.notice)
+        self.assertEqual(free_app.settings_draft["context"], 65536)
 
     def test_home_budget_rule_and_soft_limit_warnings(self):
         app, _runner = self._stopped_app()
