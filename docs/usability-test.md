@@ -1,18 +1,18 @@
 # Usability test script and observation sheet
 
 This document is the runnable protocol for the medium-low technical usability
-gate (plan P0.3/P4.5). It contains the participant script, consent note,
-moderator instructions, timing/assistance rules, raw billing-verification steps
-and per-platform result tables. Store completed raw observations and billing
-outputs in the external `../reports/` workspace directory, **not** in the
-published repository; redact personal identifiers, account details and raw
-balances before sharing summaries.
+gate. It contains the participant script, consent note, moderator
+instructions, timing/assistance rules, raw billing-verification steps and
+per-platform result tables. Store completed raw observations and billing
+outputs **outside the published repository**; redact personal identifiers,
+account details and raw balances before sharing summaries.
 
-> **Execution status:** P4.5 human usability test was **skipped by owner on
-> 2026-12-16** and was not run; this protocol/template is retained. No
-> participant rows are recorded and no human-gate pass is claimed. P4.6
-> operator/live pilot findings, fixes and residual re-test requirements are in
-> `../reports/2026-12-16-p4-2-p4-6-launcher-and-live-pilot.md`.
+> **Execution status:** the multi-participant human usability test was
+> **waived by the project owner on 2026-12-16** and was not run; this protocol
+> and template are retained for a future study. No participant rows are
+> recorded and no human-gate pass is claimed. Release `v3.0.0` followed the
+> maintainer's live operator pilot (Linux TUI Start → Chat → verified Stop) and
+> macOS launcher check; see `CHANGELOG.md` for the release summary.
 
 ## 1. Persona and preconditions
 
@@ -36,7 +36,7 @@ Record whether each precondition is true before starting the timer:
 - [ ] Internet access to the public repository, Colab/PyPI/astral, and the
       Google sign-in page as needed.
 - [ ] Google account with Colab access. Prefer the free path; paid T4/L4 trials
-      use an owner-approved account and the live-test allowance under D14.
+      use an owner-approved account and approved live-test allowance.
 - [ ] Participant receives only the public README/install entry point and the
       product UI/prompts.
 
@@ -66,8 +66,8 @@ Record consent: [ ] Yes  [ ] No (if No, do not run the live task).
 ### Before the timer
 
 1. Confirm consent and fresh-machine/account preconditions above.
-2. Confirm the live-test allowance/account arrangement (D14); prefer Free where
-   valid. Never authorize a live run without explicit owner approval.
+2. Confirm the approved live-test allowance/account arrangement; prefer Free
+   where valid. Never authorize a live run without explicit owner approval.
 3. Have the participant open the public repository instructions/entry point.
 4. Have the external observation sheet ready. Start screen/terminal
    observation only after consent.
@@ -154,7 +154,7 @@ when a live assignment/session remained after the participant attempted Stop.
   recorded.
 - **Pass gate:** 2 of 3 medium-low technical participants complete the flow
   **unaided in ≤15 minutes** with **0 billing leaks**. Independent Linux
-  **and** macOS success is required (D15); WSL2 is best-effort.
+  **and** macOS success is required; WSL2 is best-effort.
 
 ## 5. Observation sheet
 
@@ -273,7 +273,7 @@ Complete one row per participant. Keep raw logs in the external report.
 | Unaided success rate | At least 2 of 3 participants unaided in ≤15 minutes | `[PASS/FAIL]` |
 | Billing safety | 0 billing leaks, all teardowns verified | `[PASS/FAIL]` |
 | Platform gate | Independent Linux success and independent macOS success; WSL2 best-effort recorded if available | `[PASS/FAIL]` |
-| Live allowance | Total live spend within the approved D14 allowance and verified | `[PASS/FAIL]` |
+| Live allowance | Total live spend within the approved live-test allowance and verified | `[PASS/FAIL]` |
 
 ## 8. Failure and retest log
 

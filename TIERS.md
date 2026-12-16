@@ -7,7 +7,7 @@ Everything here traces to one of three sources, marked throughout:
 
 | Marker | Meaning |
 |---|---|
-| **measured** | run on a Colab T4 or L4 in Dec 2026; raw runs live in the parent workspace's `results/` |
+| **measured** | run on a Colab T4 or L4 in Dec 2026; development logs are not shipped in this repository |
 | **derived** | arithmetic from measured figures plus published model sizes |
 | **`[UNVERIFIED]`** | a reasoned estimate; not yet observed here |
 
@@ -309,7 +309,7 @@ was not entitled (HTTP 503), not because it lost.
 `colabctl` records `output_tokens`, `tokens_per_cu` and `cu_per_1m_output` at
 teardown when the supervisor saw the requests. In this sweep the engine was
 restarted per tier, so `ledger.jsonl` left those fields empty; the tok/CU values
-above are computed from the per-request `decode_tok_s` in `results/` and the
+above are computed from the per-request `decode_tok_s` measurements and the
 balance delta, not from the ledger's aggregate.
 
 **Why it can invert the advice.** Decode is bandwidth-bound; prefill is
@@ -329,7 +329,7 @@ Per-session cost on a T4 at the measured effective rate (2.14 CU/hr):
 
 | Session | CU | Notes |
 |---|---:|---|
-| 5 min cold start | 0.18 | mostly the 27.7 GB download |
+| 5–13 min cold start | 0.18–0.46 | weights download + kernel build/startup |
 | 30 min idle timeout | 1.07 | what `IDLE_MIN` exists to prevent |
 | 1 h working | 2.14 | |
 | 8 h overnight | 17.1 | ~2.8 % of a 600 CU balance |

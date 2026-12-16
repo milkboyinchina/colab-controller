@@ -140,12 +140,13 @@ The recommended path for a medium-low technical user is the terminal UI,
 
 ## Three limits to know before you start
 
-- **Cold start is roughly five minutes** on a Pro T4 (~8 minutes on the free
-  2-vCPU shape, where the 9.7 GB Inkling download and engine install dominate).
-  The VM is ephemeral, so every `up` re-downloads the weights — at the
-  ~229 MB/s measured here that is about two minutes for 27.7 GB, plus engine
-  install and load. Caching on Drive is slower than re-downloading: Drive reads
-  run far below CDN throughput.
+- **Cold start varies from about five to thirteen minutes** on a Pro T4
+  depending on the CUDA kernel build/download; the 2-vCPU Free-shaped profile
+  can take roughly 30 minutes on its first build (hence the 45-minute
+  `HEALTH_TIMEOUT=2700` default). The VM is ephemeral, so every `up`
+  re-downloads the weights — at the ~229 MB/s measured here that is about two
+  minutes for 27.7 GB, plus engine install, build and load. Caching on Drive is
+  slower than re-downloading: Drive reads run far below CDN throughput.
 - **Decode is tens of tokens/second, not hundreds.** A Colab T4 is power-capped
   at 70 W and runs near base clock, not boost. Budget accordingly.
 - **First-token latency is prompt-bound**, not model-bound. A coding agent that
@@ -197,9 +198,10 @@ commands, is in
 ## Install from the public repository
 
 The project is distributed directly from the public GitHub repository
-`https://github.com/milkboyinchina/colab-controller` (once made public per the
-release plan). There is no installer script piped from the network and no
-`curl | sh` step in this path.
+`https://github.com/milkboyinchina/colab-controller`. Release `v3.0.0` is
+published at <https://github.com/milkboyinchina/colab-controller/releases/tag/v3.0.0>
+with notes in [CHANGELOG.md](CHANGELOG.md). There is no installer script piped
+from the network and no `curl | sh` step in this path.
 
 ### Clone (one-command path)
 
@@ -211,15 +213,16 @@ For a reproducible release, check out the release tag (or the exact commit
 listed in the release notes) and re-run the offline checks before `up`:
 
 ```sh
-git checkout v3.0.0          # replace with the published release tag/commit
+git checkout v3.0.0          # current release tag; use the latest published tag
 ./colabctl selftest
-./colabctl lint
 ```
 
 ### Release archive and checksum
 
 Each release publishes both `colab-controller-<version>.tar.gz` and its
-SHA-256 file `colab-controller-<version>.tar.gz.sha256` as release assets.
+SHA-256 file `colab-controller-<version>.tar.gz.sha256` as release assets; the
+`v3.0.0` assets are on the
+[Releases page](https://github.com/milkboyinchina/colab-controller/releases).
 Download both into one directory and verify the checksum **before** extracting
 (`curl -fLO` downloads the files; it is not piped to a shell):
 
@@ -350,7 +353,7 @@ $EDITOR colab.env            # optional: GPU (T4/L4), budget, a different tier
 
 ./colabctl doctor            # preflight, zero cost
 ./colabctl selftest          # offline tests, zero cost
-./colabctl up                # ~5 min paid (~0.2 CU) / ~8 min free; prints the endpoint
+./colabctl up                # ~5–13 min paid / ~30 min Free-shaped; prints the endpoint
 ./colabctl status
 ```
 
@@ -407,7 +410,7 @@ OpenAI-compatible client at the rendered URL. When you are done:
 | `watch stop` | stop the supervisor — **also disables the idle and budget stops** |
 | `models [family]` | tiers known to work per family |
 | `doctor` | preflight checks, including an `.env` syntax and typo diff |
-| `lint` | scan tracked files for secrets before publishing |
+| `lint` | scan tracked files for secrets (see [Publishing](#publishing) for known false positives) |
 | `selftest` | offline tests of the pure functions — run before you trust `up` |
 
 ### Setup, auth and spend safety
@@ -437,8 +440,8 @@ OpenAI-compatible client at the rendered URL. When you are done:
 - **Offline/read-only:** `setup --offline` or `COLABCTL_OFFLINE=1` skips auth
   and install commands; setup detects a read-only checkout and refuses to
   write. Wizard-written configs enable `CLEANUP_ON_FAILURE=true` after the
-  Phase 2 verified teardown/death-recovery tests; failures then use the same
-  verified teardown as `down --json`. The manual `colab.env.example` default
+  verified teardown/death-recovery tests; failures then use the same verified
+  teardown as `down --json`. The manual `colab.env.example` default
   deliberately stays `false`.
 
 ## Configuration
@@ -607,7 +610,7 @@ Screens/actions:
 
 - **Status card:** durable state/reason, session/tunnel/engine, model/profile,
   plan, cost meter, time-left with honest `unknown` when deadlines are
-  missing/stale, and the persisted deadline semantics from Phase 2.
+  missing/stale, and the persisted deadline semantics.
 - **Start:** disabled until auth verifies; requires an explicit TUI confirmation
   (default No). Only after confirmation does the paid path pass `--yes` to
   `colabctl start --json-events`; Free starts omit `--yes`. Start is disabled
@@ -754,12 +757,16 @@ Every row is a failure that has actually happened.
 colabctl               entry point (Python, stdlib only)
 tui.py                 terminal UI (stdlib only)
 setup_wizard.py        setup/auth/guided config logic
-colab.env              your settings, chmod 600        not shared
-colab.env.example      defaults + schema                safe to share
-REQUIREMENTS.md        host, CLI, account tiers
+README.md              this guide
+REQUIREMENTS.md        host, CLI, account tiers, contracts, distribution
 TIERS.md               model / GPU / speed / cost matrix
+CHANGELOG.md           release notes and version history
+docs/usability-test.md usability protocol and observation sheet (waived for 3.0.0)
+tests/                 offline unit tests, import allowlist and publication scanners
 clients/               client config templates
 clients-out/           rendered configs                 generated
+colab.env              your settings, chmod 600        not shared
+colab.env.example      defaults + schema                safe to share
 remote/bootstrap.sh    runs on the VM (shell)
 remote/patch_config.py runs on the VM (JSON edits)
 state/                 session id, ports, pids, lifecycle journal/queue, pause  generated
@@ -770,9 +777,9 @@ ledger.md              rendered view                    generated
 
 Everything marked *generated* is gitignored; delete it freely.
 
-This repository contains the `colabctl` harness. Historical sweep helpers,
-reports and the optional NetBird note live in the surrounding workspace and
-are not required to run or develop `colabctl`.
+This repository contains the `colabctl` harness. Historical sweep helpers and
+raw reports from development are not included; nothing outside this checkout
+is required to run or develop `colabctl`.
 
 ## Access
 
@@ -788,18 +795,21 @@ which is why `shell`, `logs` and `down` close the tunnel first.
 
 ## Publishing
 
-`./colabctl lint` scans **git-tracked** files (falling back to a walk outside a
-repo) for tokens, UUID-shaped setup keys, RFC1918 and CGNAT addresses,
-`/home/` and `/Users/` paths, and compute-unit balances. Site-specific
-exceptions go in `lint.allow`, which is gitignored so personal strings never
-ship.
+The repository is public and release tags are immutable. `./colabctl lint`
+scans **git-tracked** files (falling back to a walk outside a repo) for tokens,
+UUID-shaped setup keys, RFC1918 and CGNAT addresses, `/home/` and `/Users/`
+paths, and compute-unit balances. Site-specific exceptions go in `lint.allow`,
+which is gitignored so personal strings never ship.
 
-```sh
-printf './colabctl lint || exit 1\n' > .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit
-```
+> **Known lint false positives:** on the `v3.0.0` tree `./colabctl lint` exits
+> 1 with 21 `compute-unit balance` findings in `colabctl` and test fixtures
+> that discuss the balance concept rather than a real balance. Add matching
+> patterns to `lint.allow` if you want it to exit 0 locally; do not treat those
+> findings as leaked data.
 
-Before publishing a release, run the full offline gate from the checkout or
-extracted archive:
+`tests/check_private_data.py` is the authoritative publication scanner. Before
+publishing a release, run the full offline gate from the checkout or extracted
+archive:
 
 ```sh
 PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest discover -s tests -p 'test_*.py' -q

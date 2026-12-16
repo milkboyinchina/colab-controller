@@ -330,13 +330,12 @@ are not mistaken for bugs:
 - **First-token latency tracks prompt size**, not model speed — a large tool
   schema costs seconds of prefill before the first token.
 
-## 9. Locked lifecycle, auth and security contracts (P0.2 / v1.6)
+## 9. Lifecycle, auth and security contracts
 
-These contracts are locked in the onboarding plan (§4.6/§4.9). P0.2 recorded
-them; **Phase 2 (P2.1–P2.9) implements the status/error/diagnostics contracts
-and the single-owner lifecycle worker, queue, journal and startup watchdog**
-(see §9.6) and **Phase 3 (P3.1–P3.7) implements the stdlib terminal UI
-`tui.py` / `colabctl app`** (see §9.7).
+These contracts remain in force; the implementation notes in §9.6 and §9.7
+describe the shipped status/error/diagnostics contracts, the single-owner
+lifecycle worker, queue, journal and startup watchdog, and the stdlib terminal
+UI `tui.py` / `colabctl app`.
 
 ### 9.1 H1 — Single-owner lifecycle worker and thin clients
 
@@ -467,7 +466,7 @@ and the single-owner lifecycle worker, queue, journal and startup watchdog**
   and `poll`; it exits 0 whenever a valid document is emitted, including
   `STOPPED`. Live status polls coalesce through `state/status_poll.lock` and
   `state/status_cache.json` (mode 0600) so slow Colab calls cannot overlap.
-- **Ledger settlement reconciliation (P4.6 follow-up):** paid ledger rows are
+- **Ledger settlement reconciliation:** paid ledger rows are
   written as `settlement: pending` with `balance_start`/`balance_end_seen` and
   provisional `cu_used` (marked `*` in `ledger.md`); `cost`, `down`, and
   `start`/budget checks reconcile them later against the settled balance and
@@ -608,13 +607,14 @@ and the single-owner lifecycle worker, queue, journal and startup watchdog**
   SIGKILL of all local components cannot be cleaned up immediately by
   host-side code; the journal records state and next launch reconciles.
 
-## 10. Distribution and installation (P0.6)
+## 10. Distribution and installation
 
-`colabctl` is distributed as the public GitHub repository
-`https://github.com/milkboyinchina/colab-controller` (made public only after
-P0.8/P5.2). It is not a Python package and has no third-party dependencies.
-The current release version is `3.0.0` (`./colabctl --version`), with release
-notes and history in `CHANGELOG.md`.
+`colabctl` is distributed from the public GitHub repository
+<https://github.com/milkboyinchina/colab-controller>. It is not a Python package
+and has no third-party dependencies. The current release is `v3.0.0`
+(`./colabctl --version` → `colabctl 3.0.0`), published at
+<https://github.com/milkboyinchina/colab-controller/releases/tag/v3.0.0> with
+release notes and history in `CHANGELOG.md`.
 
 ### One-command clone path
 
@@ -626,16 +626,18 @@ Pin a release by checking out the published tag or exact commit from the
 release notes, then verify offline before using a paid GPU:
 
 ```sh
-git checkout v3.0.0          # replace with the published release tag/commit
+git checkout v3.0.0          # current release tag; use the latest published tag
 ./colabctl selftest
-./colabctl lint
 ```
 
 ### Archive and checksum verification
 
 Each release publishes `colab-controller-<version>.tar.gz` and
-`colab-controller-<version>.tar.gz.sha256` as GitHub release assets. Download
-both into one directory and check the SHA-256 digest before extracting:
+`colab-controller-<version>.tar.gz.sha256` as GitHub release assets; the
+`v3.0.0` assets are on the
+[Releases page](https://github.com/milkboyinchina/colab-controller/releases).
+Download both into one directory and check the SHA-256 digest before
+extracting:
 
 ```sh
 VERSION=3.0.0

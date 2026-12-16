@@ -4,6 +4,14 @@ All notable changes to `colab-controller` are documented here. The version
 covers the `colabctl` CLI and terminal UI surface; JSON contracts carry their
 own additive `schema_version`.
 
+## [Unreleased]
+
+### Documentation
+
+- Refreshed public documentation after the `v3.0.0` release: removed stale
+  pre-publication wording, aligned cold-start timings and lint notes, clarified
+  the waived usability protocol and removed external workspace references.
+
 ## [3.0.0] - 2026-12-16
 
 Initial public release. Version `3.0.0` is used because the terminal UI ships
@@ -90,7 +98,7 @@ in this release (a wizard-only release would have been `2.2.0`).
 
 ### Known limitations
 
-- The planned multi-participant human usability study (P4.5) was waived by
+- The planned multi-participant human usability study was waived by
   the project owner and was not run; no human-gate pass is claimed.
 - WSL2 is documented best-effort and not release-gated.
 - Native Windows is not supported; use WSL2.

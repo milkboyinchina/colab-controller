@@ -1,8 +1,8 @@
 # clients/
 
-Templates for client harnesses. `colabctl up` renders them into `../clients-out/`
-with the live endpoint substituted, so a client config never needs editing
-between sessions.
+Templates for client harnesses. `colabctl up` renders them into `clients-out/`
+in the checkout root with the live endpoint substituted, so a client config
+never needs editing between sessions.
 
 ## Placeholders
 
