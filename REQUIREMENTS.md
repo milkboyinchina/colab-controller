@@ -598,7 +598,9 @@ UI `tui.py` / `colabctl app`.
   mark them `settled`. Reconciliation is skipped while a session is active or
   `teardown_unverified` exists. `logs`/short `colab ssh` calls serialize via a
   private lock and retry HTTP 429/“another colab ssh is connected” with bounded
-  backoff.
+  backoff. `logs` also scans recent output for OOM markers (`Killed`,
+  `Out of memory`, `CUDA out of memory`, `std::bad_alloc`, exit 137, etc.) and
+  prints actionable recovery guidance without changing state.
 - **Error taxonomy (P2.3):** stable codes include `MISSING_CLI`, `NO_AUTH`,
   `AUTH_UNKNOWN`, `KEYRING`, `NO_ENTITLEMENT`, `PORT_BUSY`, `MODEL_MISMATCH`,
   `HEALTH_TIMEOUT`, `STALE_SESSION`, `TEARDOWN_UNVERIFIED`, `BUDGET_REACHED`,
@@ -750,11 +752,21 @@ UI `tui.py` / `colabctl app`.
   copies model/log/status text. The Settings action (`7`) opens native
   sectioned TUI screens for account/plan/GPU, model family/model/overlay,
   context, CU budget and idle/wall caps, styled like the rest of the TUI.
-  Model menus cover every curated family/tier in `MODELS.md` with concise
-  size/status notes and n/p pagination on short terminals, plus the
-  uncensored/abliterated overlay catalog (`u`), a custom Hugging Face GGUF
-  overlay entry (`c`, `owner/repo [variant] [sha256]` on the current base),
-  and `0` clear overlay; free-plan overlays use free-compatible base models.
+  Model menus cover every curated family/tier in `MODELS.md` for both
+  Free-shaped and paid plans with concise size/status notes and n/p pagination
+  on short terminals, plus the uncensored/abliterated overlay catalog (`u`), a
+  custom Hugging Face GGUF overlay entry (`c`, `owner/repo [variant] [sha256]`
+  on the current base), and `0` clear overlay; free-plan overlays use
+  free-compatible base models. Models larger than the GPU card (VRAM) are
+  selectable for Free-shaped and paid plans only when estimated weights + KV
+  cache + overhead fit combined GPU VRAM + VM RAM, marked `[>VRAM risk]` and
+  warned at selection, Settings and review that streaming from system RAM may
+  be slower and unstable or cause a VM OOM; models whose estimated minimum
+  memory (~1K context) exceeds combined memory are marked `[does not fit]`
+  and rejected at selection. If a VM OOM still happens, the warning/README
+  troubleshooting and `colabctl logs` OOM-marker detection give the recovery
+  steps: stop/verify billing with `down`/`down --all`, then lower context or
+  pick a smaller model after stopping.
   Context, CU budget and idle/wall caps include text-entry `Custom` screens
   (caps accept minutes or `m`/`h`/`d` durations as `idle=45m wall=3h` or
   `45m 3h`, bounds idle 0-10080, wall 1-10080, idle <= wall when enabled;
@@ -817,7 +829,17 @@ UI `tui.py` / `colabctl app`.
   input/history and SSE lines/output bounded, malformed/oversized chunks
   ignored with warnings, partial chunks/disconnects reported honestly and
   cancellation closes the upstream response. First-token time and decode speed
-  are displayed; streamed model text is sanitized incrementally. Reasoning
+  are displayed; streamed model text is sanitized incrementally. Streamed
+  chunks append to the current line and break only on actual newlines from the
+  model; rendered chat lines wrap to the layout width with hanging continuation
+  indent. The message viewport scrolls with keyboard (Up/Down, PgUp/PgDn,
+  Home/End) and mouse wheel while keeping the input visible, shows
+  `latest`/`scrolled up` line ranges, and keeps a scrolled-up view anchored
+  while new output streams; sending/End returns to latest and plain mode
+  accepts `/up` `/down` `/pgup` `/pagedown` `/top` `/bottom`. ANSI input
+  consumes CSI/SS3 sequences so arrow/Page keys do not trigger standalone Esc
+  actions; chat enables mouse reporting only while in chat and disables it on
+  leave/exit. Reasoning
   content (`reasoning_content`) is displayed separately as `[thinking]`, decode
   speed counts visible answer tokens only, and reasoning-only completions are
   labeled honestly without a bogus tokens/second value.

@@ -8,6 +8,33 @@ own additive `schema_version`.
 
 ### Added
 
+- TUI chat readability and scrollback:
+  - Streamed response/reasoning chunks now append to the current line (breaking
+    only on actual model newlines) instead of putting every few words on a new
+    line, and long chat lines wrap to the terminal width with hanging
+    continuation indent.
+  - Chat has a scrollable message viewport with an always-visible input:
+    Up/Down, PageUp/PageDown, Home/End and mouse wheel move through history,
+    the separator shows `latest` or `scrolled up` line ranges, and a
+    scrolled-up view stays anchored while new streamed output arrives (End or
+    sending a message returns to latest). Plain terminals can use `/up`,
+    `/down`, `/pgup`, `/pagedown`, `/top` and `/bottom`.
+  - ANSI input now parses CSI/SS3 escape sequences so arrow/Page keys do not
+    trigger standalone Esc cancel/back; chat enables mouse wheel reporting
+    only while open and disables it on leave/exit.
+- Settings model choices now allow Free-shaped and paid users to choose a
+  model larger than the GPU card (VRAM) when estimated weights + KV cache +
+  overhead fit combined GPU VRAM + VM RAM, with `[>VRAM risk]` markers and
+  warnings that streaming from system RAM may be slower/unstable or cause a
+  VM OOM; models that cannot fit combined memory even at ~1K context are
+  rejected as `[does not fit]`. The model picker lists every curated family
+  for Free-shaped too (no hidden families), and review/Settings explain OOM
+  recovery (stop/verify billing with `colabctl down` or `down --all`, then
+  lower Context or pick a smaller model once stopped).
+- `colabctl logs` now detects common OOM markers (`Killed`, `Out of memory`,
+  `CUDA out of memory`, `std::bad_alloc`, exit 137, etc.) in recent VM logs
+  and prints step-by-step recovery guidance (stop/verify billing, reduce
+  context/model, fresh Start); `HEALTH_TIMEOUT` error guidance mentions OOM.
 - Start/stop progress now shows live activity and wait estimate:
   - TUI `ACTIVITY` progress header (and the dedicated `STOPPING SESSION`
     screen) shows an animated ASCII spinner plus elapsed time while starting

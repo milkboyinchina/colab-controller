@@ -86,6 +86,9 @@ BILLING_WARNING = (
     "the detached lifecycle worker, watchdog and/or supervisor may continue "
     "and billing may continue."
 )
+CHAT_BILLING_WARNING = (
+    "[WARNING] Closing or quitting does not stop session or billing."
+)
 ENDPOINT_SELECT_HINT = (
     "Press 4 to copy (OSC 52 opt-in), or select the endpoint text manually."
 )
@@ -288,6 +291,15 @@ TUI_FAMILY_KV_MIB_PER_1K = {
     "lfm25": 48.0,
 }
 TUI_MEMORY_OVERHEAD_GB = 2.0
+TUI_MIN_CONTEXT = 1024
+OOM_RECOVERY_HINT = (
+    "OOM recovery: if the Colab VM runs out of memory (engine killed, /health "
+    "times out, or SSH stops responding), stop and verify billing with "
+    "`colabctl down` (use `colabctl down --all` if teardown cannot be "
+    "verified), check `colabctl logs`, then reopen Settings after the session "
+    "is stopped and lower Context or choose a smaller model/quantization; "
+    "each Start is a fresh VM."
+)
 TUI_BUDGET_SOFT_WARN_RATIO = 0.8
 # Uncensored / abliterated overlay catalog from MODELS.md. Each entry names
 # its closest compatible base family/model; free=True entries also work on the
@@ -576,6 +588,61 @@ def _tui_fit_summary(draft: dict) -> str:
     if est["weight_gb"] and est["required_gb"] > est["available_gb"] + 1e-9:
         base += " — exceeds combined memory"
     return base
+
+
+def _tui_vram_warning_for(draft: dict, context=None) -> "str | None":
+    """Warn when model weights exceed GPU VRAM but may fit combined memory."""
+    try:
+        ctx = int(draft.get("context", 0) if context is None else context)
+    except (TypeError, ValueError):
+        ctx = 0
+    est = _tui_memory_estimate(draft, ctx)
+    weight = float(est["weight_gb"] or 0.0)
+    vram = float(est["vm"]["vram_gb"])
+    if weight > vram + 1e-9:
+        return (
+            f"model {est['family']}/{est['model']} (~{weight:.1f} GB) is larger "
+            f"than GPU VRAM {vram:.0f} GiB on {est['plan_label']}; allowed only "
+            f"if combined GPU+VM memory fits (~{est['available_gb']:.0f} GB) — "
+            "expect slower generation and possible instability or VM OOM; if "
+            "the VM OOMs, stop with `colabctl down`, then lower Context or "
+            "choose a smaller model")
+    return None
+
+
+def _tui_model_min_fit_problem(draft: dict, family: str, model: str) -> "str | None":
+    probe = dict(draft)
+    probe["family"] = family
+    probe["model"] = model
+    est = _tui_memory_estimate(probe, TUI_MIN_CONTEXT)
+    if est["weight_gb"] and est["required_gb"] > est["available_gb"] + 1e-9:
+        vm = est["vm"]
+        return (
+            f"estimated minimum memory for {family}/{model} "
+            f"~{est['required_gb']:.1f} GB (weights ~{est['weight_gb']:.1f} GB "
+            f"+ KV ~{est['kv_gb']:.2f} GB @ 1K + {est['overhead_gb']:.1f} GB "
+            f"overhead) exceeds {est['plan_label']} combined GPU VRAM + VM RAM "
+            f"~{est['available_gb']:.0f} GB ({vm['ram_gb']} GB RAM + "
+            f"{vm['gpu']} {vm['vram_gb']} GiB VRAM); choose a smaller "
+            "model/quantization or larger-memory plan")
+    return None
+
+
+def _tui_model_fit_badge(draft: dict, family: str, model: str) -> str:
+    if _tui_model_min_fit_problem(draft, family, model):
+        return " [does not fit]"
+    ctx = _tui_default_context(family, model, draft.get("gpu", "T4"))
+    probe = dict(draft)
+    probe["family"] = family
+    probe["model"] = model
+    probe["context"] = ctx
+    if _tui_context_fit_problem(probe, ctx):
+        if _tui_vram_warning_for(probe, ctx):
+            return " [lower ctx; >VRAM risk]"
+        return " [lower ctx]"
+    if _tui_vram_warning_for(probe, ctx):
+        return " [>VRAM risk]"
+    return ""
 
 
 def _tui_bool(value, default: bool = False) -> bool:
@@ -2486,6 +2553,37 @@ def _wrap_plain(text: str, width: int) -> list:
     return lines
 
 
+def _wrap_chat_line(text: str, width: int) -> list:
+    """Wrap one sanitized chat line, hanging continuation under the speaker."""
+    limit = max(12, int(width))
+    raw = str(text)
+    if not raw:
+        return [""]
+    if len(raw) <= limit:
+        return [raw]
+    hang = "  "
+    for marker in ("you> ", "assistant> [thinking] ", "assistant> "):
+        if raw.startswith(marker) and len(marker) <= max(4, limit // 2):
+            hang = " " * len(marker)
+            break
+    lines = []
+    rest = raw
+    first = True
+    while rest:
+        avail = limit if first else max(8, limit - len(hang))
+        if len(rest) <= avail:
+            lines.append((("" if first else hang) + rest).rstrip())
+            break
+        cut = rest.rfind(" ", 0, avail + 1)
+        if cut <= 0:
+            cut = avail
+        chunk = rest[:cut].rstrip()
+        lines.append((("" if first else hang) + chunk))
+        rest = rest[cut:].lstrip(" ")
+        first = False
+    return lines or [""]
+
+
 def _ansi_style_line(style: str, text: str) -> str:
     code = ANSI_STYLES.get(style)
     if not code or not text or not text.strip():
@@ -2552,6 +2650,13 @@ class TuiApp:
         self.chat_messages: list = []
         self.chat_scrollback = deque()
         self.chat_scrollback_chars = 0
+        self._chat_line_open = False
+        self.chat_follow_tail = True
+        self.chat_scroll_top = 0
+        self._chat_view_rows = 10
+        self._chat_total_wrapped = 0
+        self.chat_mouse_enabled = False
+        self._input_escape_buffer = ""
         self.chat_in_progress = False
         self.chat_cancel_event = threading.Event()
         self.chat_client = None
@@ -2930,20 +3035,20 @@ class TuiApp:
             text = event.get("text") or ""
             if text:
                 if not self.chat_had_reasoning:
-                    self.append_chat("assistant> [thinking] ")
+                    self.append_chat_fragment("assistant> [thinking] ")
                     self.chat_had_reasoning = True
-                self.append_chat(text)
+                self.append_chat_fragment(text)
             return
         if kind == "chat_chunk":
             text = event.get("text") or ""
             if text:
                 if not self.chat_had_content:
                     if self.chat_had_reasoning:
-                        self.append_chat("\nassistant> ")
+                        self.append_chat_fragment("\nassistant> ")
                     else:
-                        self.append_chat("assistant> ")
+                        self.append_chat_fragment("assistant> ")
                     self.chat_had_content = True
-                self.append_chat(text)
+                self.append_chat_fragment(text)
             return
         if kind == "chat_warning":
             text = event.get("text") or ""
@@ -3674,9 +3779,9 @@ class TuiApp:
     def _settings_pending_updates(self) -> dict:
         return {key: new for key, _old, new in self.settings_diff()}
 
-    def _settings_notify_draft(self, message: str) -> None:
+    def _settings_notify_draft(self, message: str, kind: str = "info") -> None:
         self.screen = "settings"
-        self._set_notice(message, "info")
+        self._set_notice(message, kind)
 
     def _settings_cancel(self) -> None:
         if self.settings_apply_in_progress:
@@ -3756,16 +3861,11 @@ class TuiApp:
         self._settings_notify_draft(message)
 
     def _settings_families(self) -> list:
-        plan_key = (self.settings_draft or {}).get("plan", "paid-t4")
-        if plan_key == "free":
-            return [fam for fam in TUI_MODEL_FAMILIES
-                    if fam in TUI_FREE_MODELS]
+        # Free-shaped and paid users both see every curated family; model
+        # memory fit is validated per plan/context instead of hiding families.
         return list(TUI_MODEL_FAMILIES)
 
     def _settings_models(self, family: str) -> list:
-        plan_key = (self.settings_draft or {}).get("plan", "paid-t4")
-        if plan_key == "free":
-            return list(TUI_FREE_MODELS.get(family, []))
         return list(TUI_MODEL_FAMILIES.get(family, []))
 
     def _settings_overlay_groups(self) -> list:
@@ -3918,6 +4018,12 @@ class TuiApp:
                              "warning")
             return
         draft = self.settings_draft
+        min_problem = _tui_model_min_fit_problem(draft, family, model)
+        if min_problem:
+            self._set_notice(
+                f"Model {family}/{model} not selected: {min_problem}.",
+                "warning")
+            return
         same = (draft["family"] == family and draft["model"] == model)
         had_overlay = bool(
             draft.get("override_repo") or draft.get("override_variant") or
@@ -3940,9 +4046,14 @@ class TuiApp:
         fit_problem = _tui_context_fit_problem(draft, draft["context"])
         if fit_problem:
             message += f" Warning: {fit_problem}."
+        vram_warning = _tui_vram_warning_for(draft)
+        if vram_warning:
+            message += f" Warning: {vram_warning}."
         if had_overlay:
             message += " Overlay cleared (official base weights)."
-        self._settings_notify_draft(message)
+        self._settings_notify_draft(
+            message,
+            "warning" if (fit_problem or vram_warning) else "info")
 
     def _settings_choose_context(self, context: int) -> bool:
         draft = self.settings_draft
@@ -3952,13 +4063,17 @@ class TuiApp:
             return False
         draft["context"] = int(context)
         unvalidated = _tui_context_unvalidated(draft, int(context))
+        vram_warning = _tui_vram_warning_for(draft)
         message = (
             f"Context set to {draft['context']} tokens. "
             "Choose 6 Review & apply to save.")
         if unvalidated:
             message += f" Warning: {unvalidated}."
+        if vram_warning:
+            message += f" Warning: {vram_warning}."
         self.screen = "settings"
-        self._set_notice(message, "warning" if unvalidated else "info")
+        self._set_notice(
+            message, "warning" if (unvalidated or vram_warning) else "info")
         self._dirty = True
         return True
 
@@ -4570,16 +4685,31 @@ class TuiApp:
         self.screen = "chat"
         self.input_buffer = ""
         self.line_buffer = ""
-        self._set_notice("Chat ready. Enter a message; Esc cancels/returns, "
-                         "Ctrl-X is global Stop.", "info")
+        self.chat_follow_tail = True
+        self.chat_scroll_top = 0
+        self._input_escape_buffer = ""
+        self._enable_chat_mouse()
+        self._set_notice("Chat ready. Enter sends; Esc returns.", "info")
 
     def leave_chat(self) -> None:
+        self._disable_chat_mouse()
         self.cancel_chat()
         if self.screen == "chat":
             self.screen = "home"
         self.input_buffer = ""
         self.line_buffer = ""
+        self._input_escape_buffer = ""
         self._dirty = True
+
+    def _enable_chat_mouse(self) -> None:
+        if self.terminal.ansi and not self.chat_mouse_enabled:
+            self.terminal.write("\x1b[?1000h\x1b[?1006h")
+            self.chat_mouse_enabled = True
+
+    def _disable_chat_mouse(self) -> None:
+        if self.chat_mouse_enabled:
+            self.terminal.write("\x1b[?1006l\x1b[?1000l")
+            self.chat_mouse_enabled = False
 
     def cancel_chat(self) -> None:
         self.chat_cancel_event.set()
@@ -4592,21 +4722,125 @@ class TuiApp:
         if self.chat_in_progress and self.chat_worker is not None:
             self.chat_worker.join(timeout=0.2)
 
-    def append_chat(self, text: str) -> None:
-        if not text:
-            return
-        safe = sanitize_untrusted(text, max_chars=4000, max_line_chars=1000)
-        if not safe:
-            return
-        for piece in safe.split("\n"):
-            self.chat_scrollback.append(piece)
-            self.chat_scrollback_chars += len(piece) + 1
+    def _chat_wrap_width(self, cols=None) -> int:
+        layout_cols = self._layout_cols(cols)
+        return max(20, int(layout_cols) - 4)
+
+    def _chat_wrapped_lines(self, cols=None) -> list:
+        width = self._chat_wrap_width(cols)
+        lines = []
+        for raw in self.chat_scrollback:
+            lines.extend(_wrap_chat_line(raw, width))
+        return lines
+
+    def _chat_trim_scrollback(self) -> None:
+        width = self._chat_wrap_width()
         while (len(self.chat_scrollback) > MAX_SCROLLBACK_LINES or
                self.chat_scrollback_chars > MAX_SCROLLBACK_CHARS):
             if not self.chat_scrollback:
                 break
             old = self.chat_scrollback.popleft()
-            self.chat_scrollback_chars -= len(old) + 1
+            self.chat_scrollback_chars = max(
+                0, self.chat_scrollback_chars - len(old) - 1)
+            if not self.chat_follow_tail and self.chat_scroll_top > 0:
+                removed = len(_wrap_chat_line(old, width))
+                self.chat_scroll_top = max(0, self.chat_scroll_top - removed)
+        if not self.chat_scrollback:
+            self.chat_scrollback_chars = 0
+            self._chat_line_open = False
+            self.chat_scroll_top = 0
+            self.chat_follow_tail = True
+
+    def _chat_push_line(self, line: str) -> None:
+        self.chat_scrollback.append(line)
+        self.chat_scrollback_chars += len(line) + 1
+        self._chat_line_open = False
+        self._chat_trim_scrollback()
+
+    def _chat_append_to_last(self, text: str) -> None:
+        if not text:
+            return
+        if not self.chat_scrollback:
+            self._chat_push_line(text)
+            return
+        last = self.chat_scrollback.pop()
+        self.chat_scrollback_chars = max(
+            0, self.chat_scrollback_chars - len(last) - 1)
+        merged = last + text
+        self.chat_scrollback.append(merged)
+        self.chat_scrollback_chars += len(merged) + 1
+        self._chat_trim_scrollback()
+
+    def append_chat(self, text: str) -> None:
+        """Append line-oriented chat text (user turns, warnings, status)."""
+        if not text:
+            return
+        safe = sanitize_untrusted(text, max_chars=4000, max_line_chars=1000)
+        if not safe:
+            return
+        self._chat_line_open = False
+        pieces = safe.split("\n")
+        if pieces and pieces[-1] == "":
+            pieces.pop()
+        for piece in pieces:
+            self._chat_push_line(piece)
+        self._dirty = True
+
+    def append_chat_fragment(self, text: str) -> None:
+        """Append streamed text to the current line; split only on newline."""
+        if not text:
+            return
+        safe = sanitize_untrusted(text, max_chars=4000, max_line_chars=1000)
+        if not safe:
+            return
+        parts = safe.split("\n")
+        for idx, part in enumerate(parts):
+            has_newline = idx < len(parts) - 1
+            if not self._chat_line_open:
+                if part or has_newline:
+                    self._chat_push_line(part)
+                    self._chat_line_open = not has_newline
+            else:
+                self._chat_append_to_last(part)
+                if has_newline:
+                    self._chat_line_open = False
+        self._dirty = True
+
+    def chat_scroll_lines(self, lines: int) -> None:
+        """Scroll the chat message viewport; positive scrolls toward older."""
+        if self.screen != "chat":
+            return
+        total = len(self._chat_wrapped_lines())
+        viewport = max(1, int(self._chat_view_rows or 1))
+        max_start = max(0, total - viewport)
+        if self.chat_follow_tail or total <= viewport:
+            current = max_start
+        else:
+            current = max(0, min(int(self.chat_scroll_top), max_start))
+        try:
+            delta = int(lines)
+        except (TypeError, ValueError):
+            return
+        new_start = max(0, min(max_start, current - delta))
+        if new_start >= max_start:
+            self.chat_follow_tail = True
+            self.chat_scroll_top = max_start
+        else:
+            self.chat_follow_tail = False
+            self.chat_scroll_top = new_start
+        self._dirty = True
+
+    def chat_scroll_page(self, direction: int) -> None:
+        page = max(1, int(self._chat_view_rows or 1) - 1)
+        self.chat_scroll_lines(page * (1 if direction >= 0 else -1))
+
+    def chat_scroll_home(self) -> None:
+        total = len(self._chat_wrapped_lines())
+        self.chat_scroll_lines(max(1, total))
+
+    def chat_scroll_end(self) -> None:
+        self.chat_follow_tail = True
+        self.chat_scroll_top = 0
         self._dirty = True
 
     def submit_chat(self, text: str) -> None:
@@ -4637,10 +4871,13 @@ class TuiApp:
         except ChatError as exc:
             self._set_notice(f"Chat request rejected: {exc}", "error")
             return
-        self.append_chat(f"\nyou> {cleaned}\n")
+        prefix = "\n" if self.chat_scrollback else ""
+        self.append_chat(f"{prefix}you> {cleaned}\n")
         self.chat_messages.append({"role": "user", "content": cleaned})
         self.input_buffer = ""
         self.line_buffer = ""
+        self.chat_follow_tail = True
+        self.chat_scroll_top = 0
         self.chat_in_progress = True
         self.chat_stats = ""
         self.chat_had_reasoning = False
@@ -4869,12 +5106,122 @@ class TuiApp:
 
     # ── input handling ───────────────────────────────────────────────────
 
+    def _handle_ansi_chunk(self, chunk: str) -> None:
+        """Split ANSI input into keys and CSI/SS3 escape sequences."""
+        buf = self._input_escape_buffer + chunk
+        self._input_escape_buffer = ""
+        i = 0
+        while i < len(buf):
+            ch = buf[i]
+            if ch != "\x1b":
+                self._handle_key(ch)
+                i += 1
+                continue
+            if i + 1 >= len(buf):
+                # A lone ESC (standalone Esc key) is handled immediately.
+                self._handle_key("\x1b")
+                i += 1
+                continue
+            nxt = buf[i + 1]
+            if nxt == "[":
+                # Legacy X10 mouse report: ESC [ M Cb Cx Cy.
+                if i + 2 < len(buf) and buf[i + 2] == "M":
+                    if i + 6 <= len(buf):
+                        self._handle_escape_sequence(buf[i:i + 6])
+                        i += 6
+                        continue
+                    self._input_escape_buffer = buf[i:]
+                    break
+                j = i + 2
+                while j < len(buf) and not ("@" <= buf[j] <= "~"):
+                    j += 1
+                if j < len(buf):
+                    self._handle_escape_sequence(buf[i:j + 1])
+                    i = j + 1
+                    continue
+                self._input_escape_buffer = buf[i:]
+                break
+            if nxt == "O":
+                if i + 2 < len(buf):
+                    self._handle_escape_sequence(buf[i:i + 3])
+                    i += 3
+                    continue
+                self._input_escape_buffer = buf[i:]
+                break
+            # Alt+key or double Esc: treat ESC as standalone Esc and process
+            # the following character normally.
+            self._handle_key("\x1b")
+            i += 1
+
+    def _handle_escape_sequence(self, seq: str) -> None:
+        if self.screen == "quitting_stop":
+            return
+        if self.screen == "chat":
+            self._handle_chat_escape(seq)
+        # Other screens ignore navigation sequences (their keys are direct).
+
+    def _chat_mouse_button(self, button: int) -> None:
+        if not (button & 64):
+            return
+        low = button & 3
+        if low == 0:
+            self.chat_scroll_lines(3)
+        elif low == 1:
+            self.chat_scroll_lines(-3)
+
+    def _handle_chat_escape(self, seq: str) -> None:
+        if seq.startswith("\x1b[M") and len(seq) >= 6:
+            self._chat_mouse_button(ord(seq[3]) - 32)
+            return
+        if seq.startswith("\x1b[<") and seq.endswith(("M", "m")):
+            parts = seq[3:-1].split(";")
+            if len(parts) == 3 and parts[0].isdigit():
+                self._chat_mouse_button(int(parts[0]))
+            return
+        if seq in ("\x1bOA", "\x1b[A"):
+            self.chat_scroll_lines(1)
+            return
+        if seq in ("\x1bOB", "\x1b[B"):
+            self.chat_scroll_lines(-1)
+            return
+        if seq in ("\x1bOH", "\x1b[H", "\x1b[1~", "\x1b[7~"):
+            self.chat_scroll_home()
+            return
+        if seq in ("\x1bOF", "\x1b[F", "\x1b[4~", "\x1b[8~"):
+            self.chat_scroll_end()
+            return
+        if seq in ("\x1b[5~",):
+            self.chat_scroll_page(1)
+            return
+        if seq in ("\x1b[6~",):
+            self.chat_scroll_page(-1)
+            return
+        if seq.startswith("\x1b[") and len(seq) >= 3:
+            final = seq[-1]
+            if final == "A":
+                self.chat_scroll_lines(1)
+            elif final == "B":
+                self.chat_scroll_lines(-1)
+            elif final == "H":
+                self.chat_scroll_home()
+            elif final == "F":
+                self.chat_scroll_end()
+            elif final == "~":
+                param = seq[2:-1].split(";")[0]
+                if param == "5":
+                    self.chat_scroll_page(1)
+                elif param == "6":
+                    self.chat_scroll_page(-1)
+                elif param in ("1", "7"):
+                    self.chat_scroll_home()
+                elif param in ("4", "8"):
+                    self.chat_scroll_end()
+
     def handle_input_chunk(self, chunk: str) -> None:
         if not chunk:
             return
         if self.terminal.ansi:
-            for ch in chunk:
-                self._handle_key(ch)
+            self._handle_ansi_chunk(chunk)
         else:
             for ch in chunk:
                 if ch == "\x18":
@@ -5006,6 +5353,18 @@ class TuiApp:
             elif lower == "/cancel":
                 self.cancel_chat()
                 self._set_notice("Cancelling chat stream...", "info")
+            elif lower in ("/up", "/scroll"):
+                self.chat_scroll_lines(1)
+            elif lower == "/down":
+                self.chat_scroll_lines(-1)
+            elif lower in ("/pgup", "/pageup"):
+                self.chat_scroll_page(1)
+            elif lower in ("/pgdown", "/pagedown"):
+                self.chat_scroll_page(-1)
+            elif lower in ("/top", "/home"):
+                self.chat_scroll_home()
+            elif lower in ("/bottom", "/latest", "/end"):
+                self.chat_scroll_end()
             else:
                 self.input_buffer = line
                 self.submit_chat(line)
@@ -5247,54 +5606,133 @@ class TuiApp:
         entries.extend(self._notice_entries(cols))
         return entries
 
+    def _chat_input_line(self, cols: int) -> str:
+        prefix = f"  Chat input ({len(self.input_buffer)}/{MAX_INPUT_CHARS}): "
+        suffix = "_"
+        width = min(int(cols), MAX_SECTION_WIDTH)
+        max_text = max(8, width - len(prefix) - len(suffix))
+        text = _safe(self.input_buffer, MAX_INPUT_CHARS)
+        if len(text) > max_text:
+            text = ("\u2026" + text[-(max_text - 1):]
+                    if max_text > 1 else text[-1:])
+        return prefix + text + suffix
+
+    def _chat_bottom_rule(self, cols: int, total: int, start: int,
+                          end: int, viewport_rows: int) -> tuple:
+        width = min(int(cols), MAX_SECTION_WIDTH)
+        if total <= viewport_rows:
+            return ("dim", SECTION_RULE_CHAR * width, "normal")
+        if self.chat_follow_tail:
+            style = "dim"
+            label = (f"── latest · lines {start + 1}-{end}/{total} · "
+                     "Up/PgUp scroll ")
+        else:
+            style = "warn"
+            more = "new below · " if end < total else ""
+            label = (f"── scrolled up · lines {start + 1}-{end}/{total} · "
+                     f"{more}End=latest ")
+        if len(label) >= width:
+            return (style, label[:width], "normal")
+        return (style, label + SECTION_RULE_CHAR * (width - len(label)),
+                "normal")
+
     def _chat_entries(self, cols: int) -> list:
         state, _reason = self.status_summary()
         endpoint = self.endpoint()
         live, live_label = self.endpoint_live_status()
-        entries = [
+        width = int(cols)
+        _cols, rows = self.terminal.size()
+        height = max(5, rows - 1)
+        wrap_width = self._chat_wrap_width(cols)
+        wrapped = []
+        for raw in self.chat_scrollback:
+            wrapped.extend(_wrap_chat_line(raw, wrap_width))
+        total = len(wrapped)
+
+        header = [
             ("title", "Colab Controller — Terminal UI", "normal"),
-            ("warning", "[WARNING] " + BILLING_WARNING, "normal"),
-            self._section_entry("CHAT", cols, "normal"),
         ]
-        entries += self._field_entries(
+        for piece in _wrap_plain(CHAT_BILLING_WARNING, max(12, width)):
+            header.append(("warning", piece, "normal"))
+        header.append(self._section_entry("CHAT", cols, "normal"))
+        header += self._field_entries(
             "Session:", f"{state}  ·  Model: {self.profile_text()}", cols,
             group="normal")
-        entries += self._field_entries(
+        header += self._field_entries(
             "Endpoint:", f"{endpoint or 'unavailable'}  {live_label}", cols,
             style="good" if live else "warn", group="normal")
-        entries += self._field_entries("Model ID:", self.model_id(), cols,
-                                       group="normal")
-        entries += self._indented_entries(ENDPOINT_SELECT_HINT, cols,
-                                          style="dim", indent=4, group="normal")
-        entries.append(("dim", SECTION_RULE_CHAR * min(int(cols), MAX_SECTION_WIDTH),
-                        "normal"))
-        max_chat_lines = 14
-        scroll = list(self.chat_scrollback)[-max_chat_lines:]
-        if not scroll:
-            entries.append(("", "(no messages yet)", "normal"))
-        else:
-            for line in scroll:
-                entries.append(("", line, "normal"))
-        entries.append(("dim", SECTION_RULE_CHAR * min(int(cols), MAX_SECTION_WIDTH),
-                        "normal"))
+        header += self._field_entries("Model ID:", self.model_id(), cols,
+                                      group="normal")
+        hint_entries = self._indented_entries(
+            ENDPOINT_SELECT_HINT, cols, style="dim", indent=4,
+            group="normal")
+
+        footer = []
         if self.chat_in_progress:
-            entries.append(("warn",
-                            "Streaming... (Esc cancels; Ctrl-X Stop global)",
-                            "normal"))
+            footer += self._indented_entries(
+                "Streaming... (Esc cancels; Ctrl-X Stop global)", cols,
+                style="warn", indent=2, group="normal")
         elif self.chat_stats:
-            entries.append(("", "Last response: " + self.chat_stats, "normal"))
-        entries.append(self._section_entry("CHAT INPUT", cols, "normal"))
-        entries += self._indented_entries(
-            "How: type a message and press Enter to send; Esc cancels/returns, "
-            "Ctrl-X = global Stop.", cols, indent=2, style="dim", group="normal")
-        entries.append(("input",
-                        f"  Chat input ({len(self.input_buffer)}/{MAX_INPUT_CHARS}): "
-                        f"{_safe(self.input_buffer, MAX_INPUT_CHARS)}_",
-                        "normal"))
-        entries.append(("dim",
-                        "Keys: Enter send | Esc cancel/back | Ctrl-X Stop global | "
-                        "Ctrl-C quit confirmation", "normal"))
-        entries.extend(self._notice_entries(cols))
+            footer += self._indented_entries(
+                "Last response: " + self.chat_stats, cols, indent=2,
+                group="normal")
+        footer.append(self._section_entry("CHAT INPUT", cols, "normal"))
+        footer += self._indented_entries(
+            "How: type a message and press Enter to send.", cols,
+            indent=2, style="dim", group="normal")
+        footer.append(("input", self._chat_input_line(cols), "normal"))
+        if self.terminal.ansi:
+            keys_text = ("Keys: Enter send | Up/Down PgUp/PgDn | Home/End | "
+                         "Esc back | Ctrl-X Stop")
+        else:
+            keys_text = ("Commands: /up /down /pgup /pagedown /top /bottom | "
+                         "/back | /stop | /quit")
+        footer += self._indented_entries(keys_text, cols, indent=2,
+                                         style="dim", group="normal")
+        footer += self._notice_entries(cols)
+
+        rule = ("dim",
+                SECTION_RULE_CHAR * min(int(cols), MAX_SECTION_WIDTH),
+                "normal")
+
+        def viewport_for(head):
+            return height - len(head) - 2 - len(footer)
+
+        head = header + hint_entries
+        if viewport_for(head) < 3:
+            head = header
+        avail = viewport_for(head)
+        viewport_rows = max(1, avail)
+
+        if total == 0:
+            view = []
+            start = end = 0
+        else:
+            max_start = max(0, total - viewport_rows)
+            if self.chat_follow_tail or total <= viewport_rows:
+                self.chat_follow_tail = True
+                start = max_start
+            else:
+                start = max(0, min(int(self.chat_scroll_top or 0), max_start))
+                self.chat_scroll_top = start
+            end = min(total, start + viewport_rows)
+            view = wrapped[start:end]
+        self._chat_view_rows = viewport_rows
+        self._chat_total_wrapped = total
+
+        entries = list(head)
+        entries.append(rule)
+        if not view:
+            view = ["(no messages yet)"]
+        shown = view[:viewport_rows]
+        for line in shown:
+            entries.append(("", ("  " + line).rstrip() if line else "",
+                            "normal"))
+        for _ in range(max(0, viewport_rows - len(shown))):
+            entries.append(("", "", "normal"))
+        entries.append(self._chat_bottom_rule(
+            cols, total, start, end, viewport_rows))
+        entries += footer
         return entries
 
     def _quitting_stop_entries(self, cols: int) -> list:
@@ -5482,6 +5920,11 @@ class TuiApp:
                 "Model:", f"{draft['family']} / {draft['model']} @ context "
                 f"{self._settings_context_text(draft['context'])}", cols,
                 group="essential")
+            vram_warning = _tui_vram_warning_for(draft)
+            if vram_warning:
+                body += self._indented_entries(
+                    f"Warning: {vram_warning}.", cols, indent=2,
+                    style="warn", group="normal")
             if draft.get("override_repo"):
                 variant = draft.get("override_variant", "")
                 label = (f"{draft['override_repo']} [{variant}]" if variant
@@ -5551,6 +5994,13 @@ class TuiApp:
                 body += self._field_entries(
                     "Overlay:", f"{overlay_label} (unmeasured)", cols,
                     group="normal")
+            if draft["plan"] == "free":
+                body += self._indented_entries(
+                    "Free-shaped: all families shown. A model is selectable "
+                    "only if estimated weights+KV+overhead fit combined "
+                    "12 GB RAM + 15 GiB VRAM (~27 GB); models larger than GPU "
+                    "VRAM are allowed with a slower/unstable/OOM warning.",
+                    cols, indent=2, style="warn", group="normal")
             for idx, family in enumerate(families, 1):
                 note = TUI_FAMILY_NOTES.get(family, "")
                 body += self._indented_entries(
@@ -5604,8 +6054,15 @@ class TuiApp:
                         f"{self._settings_context_text(ctx)}{mark}")
                 if detail:
                     line += f" — {detail}"
+                line += _tui_model_fit_badge(draft, family, model)
                 body += self._indented_entries(
                     line, cols, indent=2, group="essential")
+            body += self._indented_entries(
+                "Fit: models larger than GPU VRAM are allowed only when "
+                "estimated combined GPU+VM memory fits — slower generation and "
+                "possible instability/OOM. If OOM: `colabctl down`, then lower "
+                "Context or choose a smaller model.", cols, indent=2,
+                style="dim", group="normal")
             if pages > 1:
                 body += self._indented_entries(
                     f"Page {page + 1}/{pages} — n next page · p previous page",
@@ -5632,6 +6089,11 @@ class TuiApp:
                 cols, group="normal")
             body += self._field_entries(
                 "Fit:", _tui_fit_summary(draft), cols, group="essential")
+            vram_warning = _tui_vram_warning_for(draft)
+            if vram_warning:
+                body += self._indented_entries(
+                    f"Warning: {vram_warning}.", cols, indent=2,
+                    style="warn", group="essential")
             for idx, (ctx, label) in enumerate(TUI_CONTEXT_PRESETS, 1):
                 mark = " [current]" if int(ctx) == int(draft["context"]) else ""
                 if _tui_context_fit_problem(draft, int(ctx)):
@@ -5915,6 +6377,14 @@ class TuiApp:
                 body += self._indented_entries(
                     f"Warning: {unvalidated}.", cols, indent=2,
                     style="warn", group="normal")
+        vram_warning = _tui_vram_warning_for(draft)
+        if vram_warning:
+            body += self._indented_entries(
+                f"Warning: {vram_warning}.", cols, indent=2,
+                style="warn", group="essential")
+            body += self._indented_entries(
+                OOM_RECOVERY_HINT, cols, indent=2, style="dim",
+                group="normal")
         if draft.get("override_repo"):
             variant = draft.get("override_variant", "")
             label = (f"{draft['override_repo']} [{variant}]" if variant
@@ -6208,6 +6678,7 @@ class TuiApp:
                     self.render()
         finally:
             self._shutdown_workers()
+            self._disable_chat_mouse()
             self.terminal.leave()
             self._restore_signal_handlers()
             self.release_app_lock()

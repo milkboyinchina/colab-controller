@@ -1212,6 +1212,33 @@ class JournalAndContractsTests(BaseCase):
         self.assertTrue(lock_path.exists())
         self.assertEqual(lock_path.stat().st_mode & 0o777, 0o600)
 
+    def test_logs_detect_oom_and_print_recovery_guidance(self):
+        cfg = self.cfg()
+        ok = subprocess.CompletedProcess(
+            ["colab", "ssh"], 0,
+            "--- engine\nCUDA out of memory\nKilled\n", "")
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(self.mod, "run", return_value=ok), \
+                mock.patch.object(self.mod, "load_cfg", return_value=cfg), \
+                mock.patch.object(self.mod, "tunnel_down"), \
+                mock.patch.object(self.mod, "ssh_identity",
+                                  return_value=Path("/tmp/key")), \
+                contextlib.redirect_stdout(out), \
+                contextlib.redirect_stderr(err):
+            code = self.mod.main(["logs"])
+        self.assertEqual(code, 0)
+        self.assertIn("CUDA out of memory", out.getvalue())
+        guidance = err.getvalue()
+        self.assertIn("out-of-memory (OOM)", guidance)
+        self.assertIn("colabctl down", guidance)
+        self.assertIn("colabctl down --all", guidance)
+        self.assertIn("7 Settings", guidance)
+        self.assertIn("lower the context", guidance)
+        self.assertIn("fresh VM", guidance)
+        self.assertTrue(self.mod.oom_log_detected("std::bad_alloc"))
+        self.assertTrue(self.mod.oom_log_detected("exit code 137"))
+        self.assertFalse(self.mod.oom_log_detected("bootstrap done"))
+
     def test_stop_timeout_records_uncertain_and_preserves_state(self):
         state = self.root / "state"
         state.mkdir()

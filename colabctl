@@ -230,6 +230,37 @@ def redact_text(text) -> str:
     return value
 
 
+OOM_LOG_RE = re.compile(
+    r"(?i)(\bout[\s-]of[\s-]memory\b|\boom\b|\boom[-_ ]?kill(?:ed|er)?\b|"
+    r"\bnot enough memory\b|\binsufficient memory\b|"
+    r"\bcannot allocate memory\b|\bstd::bad_alloc\b|\bmemoryerror\b|"
+    r"\bcudamalloc\b|\bcuda error\b.{0,40}memory|"
+    r"\bkilled\b|\bsigkill\b|\bexit (?:code )?137\b)")
+
+
+def oom_log_detected(text: str) -> bool:
+    """Best-effort OOM marker detection in recent VM log output."""
+    return bool(text and OOM_LOG_RE.search(str(text)))
+
+
+def oom_log_guidance() -> str:
+    return (
+        "[colabctl] WARNING: log output looks like an out-of-memory (OOM) kill "
+        "or allocation failure.\n"
+        "What happened: the model/engine likely exceeded GPU VRAM or VM RAM "
+        "for the selected model+context.\n"
+        "What to do:\n"
+        "  1. Stop and verify billing: `colabctl down` (if the VM is "
+        "unresponsive or teardown cannot be verified: `colabctl down --all`, "
+        "then confirm `colab usage` shows zero active assignments).\n"
+        "  2. After the session is stopped, run `colabctl app` -> 7 Settings "
+        "-> 3 Context to lower the context (e.g. 32K/16K) and/or 2 Model / "
+        "overlay to choose a smaller model/quantization; paid plans can also "
+        "switch to a High-RAM plan.\n"
+        "  3. Start again: each Start provisions a fresh VM; if it OOMs again, "
+        "reduce memory further.\n")
+
+
 ERROR_CATALOG = {
     "MISSING_CLI": {
         "what_happened": "A required command is missing from PATH.",
@@ -264,7 +295,7 @@ ERROR_CATALOG = {
     "HEALTH_TIMEOUT": {
         "what_happened": "The engine did not answer /health before HEALTH_TIMEOUT.",
         "what_it_means": "The engine did not become healthy in time; if cleanup is not verified, the remote VM may still be running and billing.",
-        "what_to_do": "Run `colabctl logs`; if teardown is not verified, run `colabctl down` and confirm `colab usage` shows zero active assignments.",
+        "what_to_do": "Run `colabctl logs`; if teardown is not verified, run `colabctl down` and confirm `colab usage` shows zero active assignments. If logs show an OOM kill/allocation failure, lower Context or choose a smaller model before retrying.",
     },
     "WALL_CAP": {
         "what_happened": "MAX_SESSION_MIN elapsed before startup finished.",
@@ -5444,8 +5475,12 @@ def cmd_logs(args) -> int:
         warn("colab ssh is still busy after retries (only one SSH channel per "
              "runtime; `up` may still be using it). Try `colabctl logs` again "
              "shortly.")
-    sys.stdout.write(proc.stdout or "")
-    sys.stderr.write(proc.stderr or "")
+    out = proc.stdout or ""
+    err = proc.stderr or ""
+    sys.stdout.write(out)
+    sys.stderr.write(err)
+    if oom_log_detected(out + "\n" + err):
+        sys.stderr.write(oom_log_guidance())
     return 0
 
 
@@ -6745,6 +6780,14 @@ def cmd_selftest(args) -> int:
         check("status model has six states",
               set(STATES) == {"STOPPED", "STARTING", "READY", "DEGRADED",
                               "STOPPING", "ERROR"})
+        check("logs OOM marker detection and guidance",
+              oom_log_detected("CUDA out of memory") and
+              oom_log_detected("Killed") and
+              oom_log_detected("std::bad_alloc") and
+              not oom_log_detected("bootstrap done") and
+              "colabctl down" in oom_log_guidance() and
+              "7 Settings" in oom_log_guidance() and
+              "fresh VM" in oom_log_guidance())
         for code, label in (("MISSING_CLI", "command not found: colab"),
                             ("NO_AUTH", "oauth sign-in"),
                             ("PORT_BUSY", "port busy"),
@@ -6894,6 +6937,23 @@ def cmd_selftest(args) -> int:
                                          "COLABCTL_BELL": "1"}) is False and
               tu.terminal_supports_bell({"TERM": "xterm",
                                          "COLABCTL_BELL": "1"}) is True)
+        chat_wrapped = tu._wrap_chat_line(
+            "assistant> " + "word " * 20, 40)
+        check("tui chat wraps long lines with hanging indent",
+              len(chat_wrapped) > 1 and
+              all(len(line) <= 40 for line in chat_wrapped) and
+              chat_wrapped[1].startswith(" " * len("assistant> ")))
+        free_big = {"plan": "free", "gpu": "T4", "family": "inkling",
+                    "model": "UD-Q4_K_XL", "context": 32768}
+        check("tui allows >VRAM models that fit combined memory with warning",
+              tu._tui_model_min_fit_problem(
+                  free_big, "inkling", "UD-Q4_K_XL") is None and
+              "larger than GPU VRAM 15 GiB" in (
+                  tu._tui_vram_warning_for(free_big) or "") and
+              tu._tui_model_fit_badge(
+                  free_big, "inkling", "UD-Q4_K_XL") == " [>VRAM risk]" and
+              tu._tui_model_min_fit_problem(
+                  free_big, "qwen4", "UD-Q8_K_XL") is not None)
         try:
             tu.validate_cli_args(("start", "--json-events", "--yes"))
             allowed_ok = True

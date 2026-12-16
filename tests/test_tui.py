@@ -834,6 +834,101 @@ class SettingsActionTests(TuiBase):
         self.assertIn("qwen4-gsq / IQ2_S", app.render())
         self.assertIn("35.1 GB · unmeasured", app.render())
 
+    def test_settings_allows_models_larger_than_gpu_vram_with_warning(self):
+        free_draft = {"plan": "free", "gpu": "T4", "family": "inkling",
+                      "model": "UD-Q4_K_XL", "context": 32768}
+        self.assertIsNone(tui._tui_model_min_fit_problem(
+            free_draft, "inkling", "UD-Q4_K_XL"))
+        self.assertIsNone(tui._tui_context_fit_problem(free_draft, 32768))
+        warning = tui._tui_vram_warning_for(free_draft)
+        self.assertIn("larger than GPU VRAM 15 GiB", warning)
+        self.assertIn("slower generation", warning)
+        self.assertIn("instability or VM OOM", warning)
+        self.assertIn("colabctl down", warning)
+        self.assertEqual(
+            tui._tui_model_fit_badge(free_draft, "inkling", "UD-Q4_K_XL"),
+            " [>VRAM risk]")
+        self.assertIn(
+            "exceeds", tui._tui_model_min_fit_problem(
+                free_draft, "qwen4", "UD-Q8_K_XL"))
+        # Paid T4 also warns for a model larger than its 15 GiB card while it
+        # remains selectable when combined GPU+VM memory fits.
+        paid_draft = {"plan": "paid-t4", "gpu": "T4", "family": "lfm25",
+                      "model": "Q8_0", "context": 32768}
+        self.assertIsNone(tui._tui_model_min_fit_problem(
+            paid_draft, "lfm25", "Q8_0"))
+        self.assertIn("larger than GPU VRAM 15 GiB",
+                      tui._tui_vram_warning_for(paid_draft))
+        self.assertEqual(
+            tui._tui_model_fit_badge(paid_draft, "lfm25", "Q8_0"),
+            " [>VRAM risk]")
+
+        # Free UI: all families are listed; inkling UD-Q4_K_XL (18.2 GB >
+        # 15 GiB VRAM, fits 27 GB combined) is selectable with warnings.
+        runner = fakes.ScriptedRunner(dict(self.default_responses))
+        runner.responses[("status", "--json")] = status_doc(
+            state="STOPPED", live=False, free=True)
+        runner.responses[("config", "--json")] = config_doc(
+            tier="free", FREE_FAMILY="inkling", FREE_MODEL="UD-Q2_K_XL",
+            FREE_CONTEXT="32768")
+        app = self.make_app(runner=runner)
+        self.refresh(app)
+        app.handle_input_chunk("7")
+        app.handle_input_chunk("2")
+        self.assertIn("Free-shaped: all families shown", app.render())
+        app.handle_input_chunk("5")  # inkling
+        self.assertEqual(app.screen, "settings_model")
+        model_text = app.render()
+        self.assertIn("inkling / UD-Q4_K_XL", model_text)
+        self.assertIn("[>VRAM risk]", model_text)
+        app.handle_input_chunk("4")  # inkling / UD-Q4_K_XL
+        self.assertEqual(app.screen, "settings")
+        self.assertEqual(app.settings_draft["family"], "inkling")
+        self.assertEqual(app.settings_draft["model"], "UD-Q4_K_XL")
+        self.assertEqual(app.settings_draft["context"], 32768)
+        self.assertIn("Warning:", app.notice)
+        self.assertIn("larger than GPU VRAM 15 GiB", app.notice)
+        self.assertIn("colabctl down", app.notice)
+        settings_text = app.render()
+        self.assertIn("Warning:", settings_text)
+        self.assertIn("larger than GPU VRAM 15 GiB", settings_text)
+        app.handle_input_chunk("6")
+        review = app.render()
+        self.assertIn("larger than GPU VRAM 15 GiB", review)
+        self.assertIn("OOM recovery:", review)
+        self.assertIn("colabctl down", review)
+        # Model cannot fit free combined memory at all: selection is rejected.
+        app.handle_input_chunk("n")
+        self.assertEqual(app.screen, "home")
+        app.handle_input_chunk("7")
+        app.handle_input_chunk("2")
+        app.handle_input_chunk("1")  # qwen4
+        self.assertEqual(app.screen, "settings_model")
+        app.handle_input_chunk("n")
+        paginated = app.render()
+        self.assertIn("qwen4 / UD-Q8_K_XL", paginated)
+        self.assertIn("[does not fit]", paginated)
+        app.handle_input_chunk("7")
+        self.assertEqual(app.screen, "settings_model")
+        self.assertIn("not selected", app.notice)
+        self.assertEqual(app.settings_draft["model"], "UD-Q2_K_XL")
+
+        # Paid UI: lfm25 Q8_0 (25.5 GB > 15 GiB VRAM) allowed with warning.
+        paid_runner = fakes.ScriptedRunner(dict(self.default_responses))
+        paid_runner.responses[("status", "--json")] = status_doc(
+            state="STOPPED", live=False)
+        paid_app = self.make_app(runner=paid_runner)
+        self.refresh(paid_app)
+        paid_app.handle_input_chunk("7")
+        paid_app.handle_input_chunk("2")
+        paid_app.handle_input_chunk("6")  # lfm25
+        self.assertEqual(paid_app.screen, "settings_model")
+        self.assertIn("[>VRAM risk]", paid_app.render())
+        paid_app.handle_input_chunk("5")  # lfm25 / Q8_0
+        self.assertEqual(paid_app.screen, "settings")
+        self.assertEqual(paid_app.settings_draft["model"], "Q8_0")
+        self.assertIn("larger than GPU VRAM 15 GiB", paid_app.notice)
+
     def test_settings_caps_custom_input_ansi_and_plain(self):
         app, _runner = self._stopped_app()
         app.handle_input_chunk("7")
@@ -1274,9 +1369,11 @@ class SettingsActionTests(TuiBase):
         self.refresh(app)
         app.handle_input_chunk("7")
         app.handle_input_chunk("2")
-        self.assertIn("inkling", app.render())
-        self.assertIn("lfm25", app.render())
-        self.assertNotIn("qwen4", app.render())
+        text = app.render()
+        self.assertIn("inkling", text)
+        self.assertIn("lfm25", text)
+        self.assertIn("qwen4", text)
+        self.assertIn("Free-shaped: all families shown", text)
         app.handle_input_chunk("u")
         self.assertEqual(app.screen, "settings_overlay_groups")
         text = app.render()
@@ -1730,14 +1827,15 @@ class LifecycleTuiTests(TuiBase):
 
 
 class ChatTests(TuiBase):
-    def _chat_app(self, server, env=None, profile_model="UD-Q2_K_XL"):
+    def _chat_app(self, server, env=None, profile_model="UD-Q2_K_XL",
+                  terminal=None):
         status = status_doc()
         status["profile"] = {"family": "qwen4", "model": profile_model,
                              "context": "65536", "tier": "pro"}
         runner = fakes.ScriptedRunner(dict(self.default_responses))
         runner.responses[("status", "--json")] = status
         runner.responses[("config", "--json")] = config_doc(port=server.port)
-        app = self.make_app(runner=runner, env=env)
+        app = self.make_app(runner=runner, env=env, terminal=terminal)
         self.refresh(app)
         return app
 
@@ -2039,6 +2137,171 @@ class ChatTests(TuiBase):
         app.status_doc = status_doc(state="STARTING", live=False)
         app.open_chat()
         self.assertEqual(app.screen, "home")
+
+    def test_chat_stream_chunks_stay_on_one_line_until_newline(self):
+        server = fakes.FakeChatServer(
+            mode="ok",
+            chunks=["Hello", " there", ", friend", "\nSecond", " line."])
+        try:
+            app = self._chat_app(server)
+            app.open_chat()
+            app.handle_input_chunk("hi")
+            app.handle_input_chunk("\r")
+            self.assertTrue(app.pump_until(lambda: not app.chat_in_progress))
+            lines = list(app.chat_scrollback)
+            self.assertIn("you> hi", lines)
+            self.assertIn("assistant> Hello there, friend", lines)
+            self.assertIn("Second line.", lines)
+            self.assertEqual(
+                sum(1 for line in lines if line.startswith("assistant>")), 1)
+            rendered = app.render()
+            self.assertIn("you> hi", rendered)
+            self.assertIn("assistant> Hello there, friend", rendered)
+            self.assertIn("Second line.", rendered)
+        finally:
+            server.stop()
+
+    def test_chat_wraps_long_lines_to_terminal_width(self):
+        wrapped = tui._wrap_chat_line(
+            "assistant> " + "word " * 30, 40)
+        self.assertGreater(len(wrapped), 1)
+        self.assertTrue(wrapped[0].startswith("assistant> word"))
+        for line in wrapped:
+            self.assertLessEqual(len(line), 40)
+            if line is not wrapped[0]:
+                self.assertTrue(line.startswith(" " * len("assistant> ")))
+        server = fakes.FakeChatServer(
+            mode="ok", chunks=["alpha beta gamma delta epsilon zeta eta theta "
+                               "iota kappa lambda mu nu xi omicron pi rho "
+                               "sigma tau upsilon phi chi psi omega."])
+        try:
+            term = fakes.FakeTerminal(ansi=False, size=(60, 24))
+            app = self._chat_app(server, terminal=term)
+            app.open_chat()
+            app.handle_input_chunk("long")
+            app.handle_input_chunk("\r")
+            self.assertTrue(app.pump_until(lambda: not app.chat_in_progress))
+            text = app.render()
+            for line in text.splitlines():
+                self.assertLessEqual(len(line), 60)
+            flat = " ".join(text.split())
+            self.assertIn("assistant> alpha beta", flat)
+            self.assertIn("omega.", flat)
+            self.assertIn("CHAT INPUT", text)
+        finally:
+            server.stop()
+
+    def test_chat_keyboard_scroll_keeps_input_visible(self):
+        server = fakes.FakeChatServer(mode="ok")
+        try:
+            term = fakes.FakeTerminal(ansi=True, size=(70, 24))
+            app = self._chat_app(server, terminal=term)
+            app.open_chat()
+            for i in range(40):
+                app.append_chat(f"you> question {i:02d}")
+                app.append_chat(f"assistant> answer {i:02d} ok")
+            app.chat_follow_tail = True
+            app.chat_scroll_top = 0
+            text_latest = app.render()
+            self.assertIn("── latest", text_latest)
+            self.assertIn("answer 39 ok", text_latest)
+            self.assertNotIn("question 00", text_latest)
+            self.assertIn("CHAT INPUT", text_latest)
+
+            # Up arrow (and split CSI across chunks) scrolls older without
+            # typing characters or cancelling chat.
+            app.handle_input_chunk("\x1b[")
+            app.handle_input_chunk("A")
+            self.assertEqual(app.screen, "chat")
+            self.assertEqual(app.input_buffer, "")
+            self.assertFalse(app.chat_follow_tail)
+            text_up = app.render()
+            self.assertIn("scrolled up", text_up)
+            self.assertIn("CHAT INPUT", text_up)
+
+            # PageUp reaches the earliest lines.
+            for _ in range(30):
+                app.handle_input_chunk("\x1b[5~")
+            text_top = app.render()
+            self.assertIn("question 00", text_top)
+            self.assertIn("Chat input", text_top)
+            self.assertIn("CHAT INPUT", text_top)
+
+            # Home/End and PageDown move predictably.
+            app.handle_input_chunk("\x1b[6~")
+            self.assertNotEqual(app.render(), text_top)
+            app.handle_input_chunk("\x1b[H")
+            self.assertIn("question 00", app.render())
+            app.handle_input_chunk("\x1b[F")
+            self.assertTrue(app.chat_follow_tail)
+            text_end = app.render()
+            self.assertIn("answer 39 ok", text_end)
+            self.assertIn("── latest", text_end)
+
+            # Standalone Esc still leaves chat (or cancels a stream).
+            app.handle_input_chunk("\x1b")
+            self.assertEqual(app.screen, "home")
+        finally:
+            server.stop()
+
+    def test_chat_scrolled_view_stays_put_while_streaming_and_wheel_scrolls(self):
+        server = fakes.FakeChatServer(mode="ok")
+        try:
+            term = fakes.FakeTerminal(ansi=True, size=(70, 24))
+            app = self._chat_app(server, terminal=term)
+            app.open_chat()
+            for i in range(40):
+                app.append_chat(f"you> question {i:02d}")
+                app.append_chat(f"assistant> answer {i:02d} ok")
+            app.render()
+            # SGR mouse wheel up scrolls older; wheel down newer.
+            app.handle_input_chunk("\x1b[<64;10;5M")
+            self.assertFalse(app.chat_follow_tail)
+            after_up = app.chat_scroll_top
+            app.handle_input_chunk("\x1b[<64;10;5M")
+            self.assertLess(app.chat_scroll_top, after_up)
+            app.handle_input_chunk("\x1b[<65;10;5M")
+            self.assertGreater(app.chat_scroll_top, after_up - 3)
+            # Go to top, then stream new content: top view must stay pinned.
+            app.handle_input_chunk("\x1b[H")
+            before = app.render()
+            self.assertIn("question 00", before)
+            app.append_chat_fragment("assistant> streamed new tail")
+            after = app.render()
+            self.assertIn("question 00", after)
+            self.assertNotIn("streamed new tail", after)
+            self.assertIn("new below", after)
+            app.handle_input_chunk("\x1b[F")
+            self.assertIn("streamed new tail", app.render())
+        finally:
+            server.stop()
+
+    def test_chat_plain_mode_scroll_commands_and_mouse_cleanup(self):
+        server = fakes.FakeChatServer(mode="ok")
+        try:
+            term = fakes.FakeTerminal(ansi=False, size=(70, 24))
+            app = self._chat_app(server, terminal=term)
+            app.open_chat()
+            for i in range(40):
+                app.append_chat(f"you> question {i:02d}")
+                app.append_chat(f"assistant> answer {i:02d} ok")
+            app.render()
+            app.handle_input_chunk("/top\n")
+            self.assertIn("question 00", app.render())
+            app.handle_input_chunk("/bottom\n")
+            self.assertTrue(app.chat_follow_tail)
+            self.assertIn("answer 39 ok", app.render())
+            app.handle_input_chunk("/back\n")
+            self.assertEqual(app.screen, "home")
+        finally:
+            server.stop()
+        ansi_term = fakes.FakeTerminal(ansi=True, size=(70, 24))
+        app = self._chat_app(server, terminal=ansi_term)
+        app.open_chat()
+        self.assertIn("\x1b[?1000h\x1b[?1006h", ansi_term.text())
+        app.handle_input_chunk("\x1b")
+        self.assertEqual(app.screen, "home")
+        self.assertIn("\x1b[?1006l\x1b[?1000l", ansi_term.text())
 
 
 class ActivityIndicatorAndBellTests(TuiBase):

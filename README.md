@@ -482,7 +482,7 @@ OpenAI-compatible client at the rendered URL. When you are done:
 | `clients` | re-render `clients/` into `clients-out/` |
 | `shell [cmd]` | `colab ssh`; closes the tunnel first, reopens it after. With `cmd`, runs one command |
 | `pull <remote> <local>` | copy a file out over the ssh channel, verify each line as JSON, reopen the tunnel. It targets `COLAB_SESSION`; it has **no `--session` flag** |
-| `logs` | tail bootstrap, server and engine logs |
+| `logs` | tail bootstrap, server and engine logs; detects OOM markers and prints stop/lower-context/smaller-model recovery steps |
 | `watch` | the supervisor: telemetry sampling, idle stop, hard-budget stop; auto-stop submits a thin-client Stop to the lifecycle worker |
 | `watch pause [min]` | keep the idle and budget stops armed but ignore engine restarts (default 180 min) |
 | `watch stop` | stop the supervisor — **also disables the idle and budget stops** |
@@ -819,14 +819,23 @@ Screens/actions:
   style/`ACTION INPUT` box (no foreground setup wizard) for changing account
   type (Free-shaped vs Paid T4/L4), model family/model, context, CU budget
   and idle/wall caps. The model picker lists every family/tier in
-  [MODELS.md](MODELS.md) with its size and measured/upstream-estimated/
-  unmeasured note (paginated with `n`/`p` on short terminals); the family
-  screen also offers `u` for the curated uncensored/abliterated overlay
-  catalog from `MODELS.md`, `c` for a custom Hugging Face GGUF overlay
-  (`owner/repo [variant] [sha256]`, on the current base family/model), and
-  `0` to clear an active overlay. Overlay selections are unmeasured, clear
-  `OVERRIDE_SHA256`, set `OVERRIDE_ALLOW_UNVERIFIED=false`, and show
-  checksum/Gemma-4 KV caveats in review. Context, CU budget and idle/wall caps
+  [MODELS.md](MODELS.md) for both Free-shaped and paid plans, with its size
+  and measured/upstream-estimated/unmeasured note (paginated with `n`/`p` on
+  short terminals); the family screen also offers `u` for the curated
+  uncensored/abliterated overlay catalog from `MODELS.md`, `c` for a custom
+  Hugging Face GGUF overlay (`owner/repo [variant] [sha256]`, on the current
+  base family/model), and `0` to clear an active overlay. Overlay selections
+  are unmeasured, clear `OVERRIDE_SHA256`, set
+  `OVERRIDE_ALLOW_UNVERIFIED=false`, and show checksum/Gemma-4 KV caveats in
+  review. Model choices are allowed as long as estimated weights + KV cache +
+  overhead fit combined GPU VRAM + VM RAM (Free-shaped ~12 GB RAM / T4 15 GiB
+  VRAM ≈ 27 GB combined; paid High-RAM ~50 GB RAM / T4 15 GiB or L4 24 GiB
+  VRAM ≈ 65/74 GB combined). A model **larger than the GPU card (VRAM)** is
+  allowed when that combined estimate fits, marked `[>VRAM risk]`, and warned
+  at selection, Settings and review that experts/KV stream from system RAM
+  and generation may be slower and unstable or cause a VM OOM; a model whose
+  minimum memory (~1K context) exceeds combined memory is rejected as
+  `[does not fit]`. Context, CU budget and idle/wall caps
   screens have a `Custom` text-entry option (`5`/`3`/`5`); caps accept
   `idle=45m wall=3h` or `45m 3h` (minutes or `m`/`h`/`d` durations, idle
   `0-10080`, wall `1-10080`, idle <= wall when enabled); typed custom input
@@ -839,7 +848,10 @@ Screens/actions:
   estimate overflows combined GPU+VM memory; contexts above the `MODELS.md`
   recommended default (e.g. inkling 64K/128K on Free-shaped, qwen4/Q2 128K+
   on T4) are allowed with a warning and marked `[fits memory; unvalidated]`
-  when the estimate fits. CU budget
+  when the estimate fits. If OOM happens despite the estimate, the warning and
+  [Troubleshooting](#troubleshooting) give the recovery steps: stop/verify
+  billing, lower Context or choose a smaller model after the session stops.
+  CU budget
   screens explain that thresholds are **per-session only** (soft = warning
   only; hard = auto-stop for the running session; each new session starts at
   0; historical ledger is not a total limit); the TUI home shows the same
@@ -887,6 +899,13 @@ Screens/actions:
   with proxies ignored, redirects rejected, no credentials, bounded request
   input/history, bounded sanitized scrollback, cancellation-aware timeouts,
   partial-chunk/disconnect handling, first-token time and decode speed.
+  Streamed chunks stay on the same line (breaking only on actual newlines from
+  the model) and long lines wrap to the terminal width with continuation
+  indent. The chat viewport scrolls with Up/Down, PageUp/PageDown, Home/End
+  and the mouse wheel, shows `latest`/`scrolled up` line-range indicators, and
+  keeps the input visible; new streamed output does not move a scrolled-up
+  view (End returns to latest, sending a message jumps to latest). Plain
+  terminals can use `/up`, `/down`, `/pgup`, `/pagedown`, `/top`, `/bottom`.
   Reasoning content (`reasoning_content`) is shown separately as
   `assistant> [thinking] ...`; decode speed uses visible answer tokens only
   (`N visible (+M reasoning) tokens`), and a reasoning-only completion is
@@ -1041,10 +1060,34 @@ Every row is a failure that has actually happened.
 | WSL2 endpoint not reachable from Windows | WSL localhost forwarding is not assumed | use TUI chat inside WSL or run the client in WSL |
 | first token takes 20 s+ for a one-word question | the prompt is thousands of tokens of tool schemas | check `reused` in `colabctl metrics`; trim tools |
 | VRAM close to the total | KV growth at long context | lower `POLY_CONTEXT`, or `POLY_KV=q4_0` |
+| VM OOM / engine killed / `/health` times out / SSH freezes after a model fits estimate | actual weights + KV + system overhead exceeded VM RAM or GPU VRAM (models larger than the card stream more from RAM) | `colabctl down` (or `down --all` if teardown is unverified) to stop billing; after stopped, `colabctl app` → `7 Settings` → `3 Context` lower context and/or `2 Model / overlay` choose a smaller model/quant; restart fresh. `colabctl logs` detects OOM markers and prints the same steps |
 | client cannot connect | tunnel down, or session gone | `colabctl status`, then `up` |
 | balance still dropping after `down` | a session lingered, or `down` only stopped the named one | read `down`'s output: it distinguishes 0 / sessions-still-listed / could-not-verify. Then `colabctl down --all` |
 | `pull` left an extra session running | `colabctl pull` uses `COLAB_SESSION`, and `colab ssh -s NAME` **auto-creates** the session if that name is absent | stop it with `colab stop -s <name>`; keep `COLAB_SESSION` equal to the live session, and check `colab sessions` after a pull |
 | `patch_config` refuses to start | the run script's port format is not one it can rewrite | it prints the offending line; fix the template |
+
+### If the Colab VM runs out of memory (OOM)
+
+The TUI Settings estimate is approximate; real KV growth, backend buffers,
+fragmentation, or a model larger than the GPU card streaming from system RAM
+can still trigger an OOM kill. Typical signs: the engine disappears or
+`/health` stops answering, the session/SSH stops responding, or `colabctl logs`
+shows `Killed` / `Out of memory` / `CUDA out of memory` / `std::bad_alloc`.
+`colabctl logs` prints a warning and these recovery steps automatically when
+it sees such a marker.
+
+1. **Stop billing first:** run `colabctl down`. If the VM is unresponsive or
+   teardown is not verified, run `colabctl down --all` (and check the Colab
+   dashboard if needed), then confirm `colab usage` shows zero active
+   assignments. Do not leave the OOM loop running.
+2. **Reduce memory:** once the session is stopped, run `colabctl app` → `7
+   Settings` → `3 Context` and choose a lower context (e.g. 32K/16K), and/or
+   `2 Model / overlay` and choose a smaller model/quantization. On paid T4/L4,
+   the High-RAM shape already supplies ~50 GB RAM; use a smaller context/model
+   rather than repeatedly retrying the same combination on Free-shaped
+   (~12 GB RAM + 15 GiB VRAM).
+3. **Start fresh:** each Start provisions a new VM. If it OOMs again, reduce
+   context/model further; keep `colabctl logs` in the diagnosis loop.
 
 ## File map
 

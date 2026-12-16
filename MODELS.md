@@ -49,6 +49,20 @@ Free-shaped setup always uses **T4** and rejects `qwen4` (it needs a 16–20+ GB
 RAM floor because of its 11.52 GiB PLE table). New or unmeasured model choices
 show a review warning; the default remains the measured `inkling/UD-Q2_K_XL`.
 
+**TUI Settings model picker (Free-shaped and paid):** `7 Settings` → `2 Model
+/ overlay` lists every curated family/tier for both plans and allows a model
+larger than the GPU card (VRAM) as long as the estimated weights + KV cache +
+overhead fit combined GPU VRAM + VM RAM (Free-shaped ~27 GB). Such choices are
+marked `[>VRAM risk]` and warned that streaming from system RAM may be slower
+and unstable or cause a VM OOM; choices whose minimum memory (~1K context)
+exceeds combined memory are marked `[does not fit]` and rejected. If a VM
+does OOM (engine killed, `/health` timeout, SSH unresponsive, or
+`colabctl logs` OOM markers), stop/verify billing with `colabctl down` (or
+`down --all` if teardown is unverified), then after stopping lower Context or
+choose a smaller model/quantization and start a fresh VM. `colabctl logs`
+prints these recovery steps automatically when it sees OOM markers. See also
+README Troubleshooting.
+
 No supported PolyStrata free-tier fit is smaller than `inkling/UD-Q2_K_XL`
 (9.7 GB). Close candidates not offered:
 
