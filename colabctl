@@ -778,16 +778,83 @@ def unknown_keys() -> list:
 # process helpers
 # ───────────────────────────────────────────────────────────────────────────
 
-def run(args, check: bool = True, timeout=None) -> subprocess.CompletedProcess:
-    try:
-        proc = subprocess.run(args, timeout=timeout, text=True,
-                              capture_output=True, stdin=subprocess.DEVNULL)
-    except FileNotFoundError:
-        fail("MISSING_CLI", f"command not found: {args[0]}")
-    except subprocess.TimeoutExpired:
-        if check:
-            fail("OPERATION_TIMEOUT", f"timed out after {timeout}s: {' '.join(map(str, args[:3]))}")
-        return subprocess.CompletedProcess(args, 124, "", "")
+def _sleep_cancellable(seconds: float, cancel=None) -> None:
+    if cancel is None:
+        time.sleep(seconds)
+        return
+    deadline = time.time() + max(0.0, float(seconds))
+    while True:
+        cancel.check()
+        remaining = deadline - time.time()
+        if remaining <= 0:
+            return
+        time.sleep(min(0.2, remaining))
+
+
+def run(args, check: bool = True, timeout=None,
+        cancel=None) -> subprocess.CompletedProcess:
+    if cancel is not None:
+        cancel.check()
+        try:
+            child = subprocess.Popen(
+                args, text=True, stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        except FileNotFoundError:
+            fail("MISSING_CLI", f"command not found: {args[0]}")
+        started = time.time()
+        cancelled = False
+        timed_out = False
+        out, err = "", ""
+        while True:
+            try:
+                out, err = child.communicate(timeout=0.1)
+                break
+            except subprocess.TimeoutExpired:
+                if cancel.is_set():
+                    cancelled = True
+                    break
+                if timeout is not None and time.time() - started >= float(timeout):
+                    timed_out = True
+                    break
+        if cancelled or timed_out:
+            try:
+                child.terminate()
+            except OSError:
+                pass
+            try:
+                out, err = child.communicate(timeout=2)
+            except subprocess.TimeoutExpired:
+                try:
+                    child.kill()
+                except OSError:
+                    pass
+                try:
+                    out, err = child.communicate(timeout=2)
+                except Exception:
+                    out, err = "", ""
+            except Exception:
+                out, err = "", ""
+        if cancelled:
+            cancel.check()
+            raise OperationCancelled(cancel.reason or "cancelled")
+        if timed_out:
+            if check:
+                fail("OPERATION_TIMEOUT",
+                     f"timed out after {timeout}s: {' '.join(map(str, args[:3]))}")
+            return subprocess.CompletedProcess(args, 124, out or "", err or "")
+        proc = subprocess.CompletedProcess(
+            args, int(child.returncode if child.returncode is not None else 1),
+            out or "", err or "")
+    else:
+        try:
+            proc = subprocess.run(args, timeout=timeout, text=True,
+                                  capture_output=True, stdin=subprocess.DEVNULL)
+        except FileNotFoundError:
+            fail("MISSING_CLI", f"command not found: {args[0]}")
+        except subprocess.TimeoutExpired:
+            if check:
+                fail("OPERATION_TIMEOUT", f"timed out after {timeout}s: {' '.join(map(str, args[:3]))}")
+            return subprocess.CompletedProcess(args, 124, "", "")
     if check and proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or "").strip().splitlines()
         last = detail[-1] if detail else "no output"
@@ -847,7 +914,7 @@ def _is_ssh_busy_output(proc) -> bool:
 
 
 def ssh(session: str, script: str, check: bool = True, timeout=None,
-        identity=None) -> subprocess.CompletedProcess:
+        identity=None, cancel=None) -> subprocess.CompletedProcess:
     if not identity:
         fail("CONFIG_INVALID", "SSH identity was not resolved for colab ssh")
     argv = ["colab", "ssh", "--identity", str(identity),
@@ -856,14 +923,14 @@ def ssh(session: str, script: str, check: bool = True, timeout=None,
     proc = None
     for attempt in range(attempts):
         with colab_ssh_lock():
-            proc = run(argv, check=False, timeout=timeout)
+            proc = run(argv, check=False, timeout=timeout, cancel=cancel)
         if proc.returncode == 0:
             return proc
         if attempt < attempts - 1 and _is_ssh_busy_output(proc):
             delay = max(0.0, float(SSH_BUSY_DELAY) * (attempt + 1))
             info(f"colab ssh is busy (HTTP 429); retrying in {delay:.0f}s "
                  f"({attempt + 1}/{SSH_BUSY_RETRIES})")
-            time.sleep(delay)
+            _sleep_cancellable(delay, cancel)
             continue
         break
     if check:
@@ -878,8 +945,9 @@ def ssh(session: str, script: str, check: bool = True, timeout=None,
     return proc
 
 
-def colab(args, check: bool = True, timeout=None) -> subprocess.CompletedProcess:
-    return run(["colab", *args], check=check, timeout=timeout)
+def colab(args, check: bool = True, timeout=None,
+          cancel=None) -> subprocess.CompletedProcess:
+    return run(["colab", *args], check=check, timeout=timeout, cancel=cancel)
 
 
 def have(binary: str) -> bool:
@@ -1298,7 +1366,7 @@ def ssh_identity(cfg: dict, create: bool = True) -> Path:
     return preferred
 
 
-def tunnel_up(cfg: dict, poly_port: int) -> None:
+def tunnel_up(cfg: dict, poly_port: int, cancel=None) -> None:
     session = cfg_str(cfg, "COLAB_SESSION")
     tunnel_port = cfg_int(cfg, "TUNNEL_PORT")
 
@@ -1331,6 +1399,8 @@ def tunnel_up(cfg: dict, poly_port: int) -> None:
     url = f"http://127.0.0.1:{tunnel_port}/health"
     deadline = time.time() + 30
     while time.time() < deadline:
+        if cancel is not None:
+            cancel.check()
         if proc.poll() is not None:
             err = (proc.stderr.read() if proc.stderr else "") or ""
             tunnel_down(cfg)
@@ -1338,7 +1408,7 @@ def tunnel_up(cfg: dict, poly_port: int) -> None:
         if http_code(url) == 200:
             info(f"tunnel up: http://127.0.0.1:{tunnel_port}/v1")
             return
-        time.sleep(1)
+        _sleep_cancellable(1, cancel)
 
     tunnel_down(cfg)
     die("tunnel opened but /health never returned 200")
@@ -2572,7 +2642,10 @@ class Session:
         if self.identity is None:
             self.identity = ssh_identity(self.cfg, create=True)
         return ssh(self.name, script, check=check, timeout=timeout,
-                   identity=self.identity)
+                   identity=self.identity, cancel=self.cancel)
+
+    def _sleep(self, seconds: float) -> None:
+        _sleep_cancellable(seconds, self.cancel)
 
     # ---- zero-cost checks -------------------------------------------------
     def preflight(self) -> None:
@@ -2621,7 +2694,8 @@ class Session:
                      f"creating session '{self.name}' (gpu={gpu}, high-mem={high})")
         base = ["new", "-s", self.name, "--gpu", gpu]
         if high:
-            proc = colab([*base, "--high-mem"], check=False, timeout=900)
+            proc = colab([*base, "--high-mem"], check=False, timeout=900,
+                         cancel=self.cancel)
             if proc.returncode == 0:
                 self.provisioned_here = True
                 return
@@ -2638,7 +2712,7 @@ class Session:
             else:
                 fail(classify_error_message(text),
                      f"colab new failed: {text.strip()[-800:]}")
-        proc = colab(base, check=False, timeout=900)
+        proc = colab(base, check=False, timeout=900, cancel=self.cancel)
         if proc.returncode != 0:
             detail = (proc.stdout or proc.stderr or "").strip()[-800:]
             fail(classify_error_message(detail), f"colab new failed: {detail}")
@@ -2675,7 +2749,8 @@ class Session:
                               (REMOTE_DIR / "patch_config.py", "/content/patch_config.py"),
                               (remote_env, "/content/remote.env")):
             self.checkpoint()
-            proc = colab(["upload", "-s", self.name, str(local), remote], check=False, timeout=300)
+            proc = colab(["upload", "-s", self.name, str(local), remote], check=False,
+                         timeout=300, cancel=self.cancel)
             if proc.returncode != 0:
                 fail("INTERNAL", f"upload failed: {local.name}")
 
@@ -2756,7 +2831,7 @@ class Session:
                 info("runtime ssh is not ready yet; waiting briefly "
                      f"(last: {last_error})")
                 warned = True
-            time.sleep(RUNTIME_PROBE_INTERVAL)
+            self._sleep(RUNTIME_PROBE_INTERVAL)
 
     def _cold_start_hint(self) -> str:
         if cfg_str(self.cfg, "TIER").strip().lower() == "free":
@@ -2788,7 +2863,7 @@ class Session:
                              f"({_format_duration_short(now - started)} elapsed; "
                              f"timeout {timeout_text}; {self._cold_start_hint()})")
                 next_report = now + HEALTH_PROGRESS_INTERVAL
-            time.sleep(10)
+            self._sleep(10)
         return False
 
 
@@ -3383,6 +3458,10 @@ def cmd_down(args) -> int:
     # Thin client: ensure worker, enqueue Stop, tail the journal, exit with
     # the operation's exit code (P2.8 / H1).  SIGINT lets teardown finish.
     json_mode = bool(getattr(args, "json", False))
+    if not json_mode and read_status_state().get("state") == "STARTING":
+        info("stop requested during STARTING: cancelling the active Start at "
+             "the next safe checkpoint and verifying teardown; this can take "
+             "up to a few minutes")
     opid = enqueue_lifecycle_request(
         "stop", {"all": bool(getattr(args, "all", False))}, source="cli")
     result = wait_for_operation_client(
@@ -3511,7 +3590,7 @@ def execute_start_operation(cfg: dict, request: dict,
         sess.bootstrap()
         ctx.token.check()
         ctx.emit("tunnel", "opening and verifying the ssh tunnel")
-        tunnel_up(cfg, sess.poly_port)
+        tunnel_up(cfg, sess.poly_port, cancel=ctx.token)
         ctx.token.check()
         supervisor_pid = watch_pid()
         if not supervisor_pid:
@@ -3547,8 +3626,8 @@ def execute_start_operation(cfg: dict, request: dict,
         ctx.emit("cancelling",
                  f"Start cancelled at a safe checkpoint ({exc.reason}); checking teardown")
         data = {"cancelled": True, "reason": exc.reason,
-                "provisioned": bool(remote_active)}
-        if remote_active:
+                "provisioned": bool(remote_active or provision_attempted)}
+        if remote_active or provision_attempted:
             payload, _ = _cmd_down(
                 argparse.Namespace(all=False, operation_id=ctx.operation_id),
                 lock_held=True, cfg=cfg, emit=ctx.emit)
@@ -3817,7 +3896,8 @@ def wait_for_operation_client(operation_id: str, *, after_seq: int = 0,
                 clear_spinner()
                 print(
                     f"[colabctl] interrupted: cancel requested for {operation_id}; "
-                    "exit 130. The detached worker continues safe cancellation and verified teardown.",
+                    "exit 130. The detached worker continues safe cancellation and verified teardown. "
+                    "Use `colabctl down` or `colabctl status --plain` to confirm teardown.",
                     file=sys.stderr, flush=True)
         elif interrupt_mode == "stop":
             if not cancel_sent:
@@ -4507,6 +4587,38 @@ def _read_profile_state() -> "dict | None":
     return value if isinstance(value, dict) else None
 
 
+def operation_progress_snapshot(operation_id: "str | None") -> "dict | None":
+    """Latest journal step for the current operation (read-only; additive)."""
+    if not operation_id or not valid_operation_id(str(operation_id)):
+        return None
+    try:
+        events = EventJournal().read_events(operation_id=str(operation_id))
+    except Exception:
+        return None
+    if not events:
+        return None
+    started_at = None
+    for ev in events:
+        if ev.get("phase") in ("started", "stopping"):
+            try:
+                started_at = int(ev.get("at"))
+            except (TypeError, ValueError):
+                started_at = None
+            break
+    last = events[-1]
+    elapsed = None
+    if started_at is not None:
+        elapsed = max(0, int(time.time() - started_at))
+    return {
+        "operation_id": str(operation_id),
+        "phase": str(last.get("phase") or ""),
+        "message": str(last.get("message") or ""),
+        "at": last.get("at"),
+        "terminal": bool(last.get("terminal")),
+        "elapsed_seconds": elapsed,
+    }
+
+
 def build_status_document(cfg: dict, probes: dict, poll_meta: "dict | None" = None) -> dict:
     status_state = read_status_state()
     session = probes.get("session", {})
@@ -4613,6 +4725,7 @@ def build_status_document(cfg: dict, probes: dict, poll_meta: "dict | None" = No
         },
         "errors": errors,
         "poll": poll_meta or {"coalesced": False, "source": "live"},
+        "operation": operation_progress_snapshot(operation_id),
     }
     return doc
 
@@ -4708,10 +4821,20 @@ def format_status_plain(doc: dict) -> str:
         f"State: {doc.get('state')}",
         f"Reason: {doc.get('reason') or 'none'}",
         f"Operation ID: {doc.get('operation_id') or 'none'}",
+    ]
+    op = doc.get("operation")
+    if isinstance(op, dict) and op.get("phase"):
+        step = f"Operation step: {op.get('phase')}"
+        if op.get("message"):
+            step += f": {op.get('message')}"
+        if op.get("elapsed_seconds") is not None:
+            step += f" ({_format_duration_short(op.get('elapsed_seconds'))} elapsed)"
+        lines.append(step)
+    lines.extend([
         f"Session: {doc.get('session', {}).get('name')} "
         f"({'running' if doc.get('session', {}).get('live') else 'not running'})",
         f"Tunnel: {'up (pid ' + str(doc.get('tunnel', {}).get('pid')) + ')' if doc.get('tunnel', {}).get('up') else 'down'}",
-    ]
+    ])
     eng = doc.get("engine")
     if not eng:
         lines.append("Engine: unreachable")

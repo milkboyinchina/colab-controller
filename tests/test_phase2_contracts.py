@@ -17,6 +17,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from importlib.machinery import SourceFileLoader
@@ -525,6 +526,44 @@ class ErrorMappingTests(BaseCase):
                 sess.resolve_poly_port()
         self.assertEqual(ctx.exception.error_code, "PORT_BUSY")
         self.assertIn("POLY_PORT 8081 is busy inside the VM", ctx.exception.detail)
+
+    def test_run_cancels_subprocess_and_raises_operation_cancelled(self):
+        token = self.mod.CancelToken("op-cancel-subproc")
+        timer = threading.Timer(0.1, lambda: token.request_cancel("stop_priority"))
+        timer.daemon = True
+        timer.start()
+        started = time.time()
+        try:
+            with self.assertRaises(self.mod.OperationCancelled) as ctx:
+                self.mod.run([sys.executable, "-c", "import time; time.sleep(10)"],
+                             cancel=token)
+        finally:
+            timer.join(timeout=1.0)
+        self.assertEqual(ctx.exception.reason, "stop_priority")
+        self.assertLess(time.time() - started, 4.0)
+
+    def test_status_includes_operation_progress_step(self):
+        cfg = self.cfg()
+        opid = "op-status-0001"
+        journal = self.mod.EventJournal()
+        journal.append(opid, phase="started", message="start operation started")
+        journal.append(opid, phase="provisioning",
+                       message="creating session 'qwen4-t4'")
+        self.mod.write_status_state("STARTING", opid, "START_REQUESTED")
+        probes = {
+            "session": {"name": "qwen4-t4", "live": False},
+            "tunnel": {"up": False, "pid": None},
+            "engine": None, "assignments": None,
+            **_balance_value(float("4.0")),
+        }
+        doc = self.mod.build_status_document(cfg, probes)
+        self.assertEqual(doc["state"], "STARTING")
+        self.assertEqual(doc["operation"]["phase"], "provisioning")
+        self.assertEqual(doc["operation"]["message"], "creating session 'qwen4-t4'")
+        self.assertIsNotNone(doc["operation"]["elapsed_seconds"])
+        plain = self.mod.format_status_plain(doc)
+        self.assertIn("Operation step: provisioning: creating session 'qwen4-t4'", plain)
+        self.assertIn("elapsed", plain)
 
     def test_session_reports_health_progress_events(self):
         sess = self.mod.Session(self.cfg())

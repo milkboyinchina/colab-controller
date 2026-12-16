@@ -731,6 +731,62 @@ class WorkerContractTests(LifecycleBase):
             down.assert_not_called()
 
 
+    def test_execute_start_cancel_during_provision_runs_verified_teardown(self):
+        mod = self.mod
+        calls = []
+
+        class CancelInProvisionSession:
+            def __init__(self, cfg, cancel=None):
+                self.name = "qwen4-t4"
+                self.profile = {}
+                self.tunnel_port = 18081
+                self.provisioned_here = False
+                self.reused_existing = False
+                self.cancel = cancel
+                self.report = None
+
+            def preflight(self):
+                pass
+
+            def provision(self):
+                calls.append("provision")
+                self.cancel.request_cancel("stop_during_provision")
+                raise mod.OperationCancelled("stop_during_provision")
+
+        def make_ctx():
+            worker = mod.LifecycleWorker()
+            token = mod.CancelToken("op-cancel-provision-0001")
+            return mod.OperationContext(worker, "op-cancel-provision-0001", token)
+
+        auth_ok = {"status": "authenticated", "code": "AUTH_OK",
+                   "checked": True, "message": "ok"}
+        teardown_payload = {
+            "stop_requested": True, "assignment_count": 0,
+            "remaining_sessions": [], "verified": True, "error": None,
+            "schema_version": 1, "command": "down",
+            "operation_id": "op-cancel-provision-0001", "code": "OK",
+            "message": "STOP CONFIRMED", "error_info": None,
+        }
+        with mock.patch.object(self.mod, "auth_probe", return_value=auth_ok), \
+                mock.patch.object(self.mod, "budget_gate"), \
+                mock.patch.object(self.mod, "cu_balance", return_value=5.0), \
+                mock.patch.object(self.mod, "spawn_startup_watchdog", return_value=777), \
+                mock.patch.object(self.mod, "Session", CancelInProvisionSession), \
+                mock.patch.object(self.mod, "_cmd_down",
+                                  return_value=(teardown_payload, 0)) as down:
+            result = self.mod.execute_start_operation(
+                self.cfg, {"action": "start"}, make_ctx())
+        self.assertEqual(calls, ["provision"])
+        self.assertEqual(result["exit_code"], 130)
+        self.assertEqual(result["phase"], "cancelled")
+        self.assertTrue(result["data"]["cancelled"])
+        self.assertTrue(result["data"]["verified"])
+        self.assertTrue(result["data"]["teardown_verified"])
+        self.assertIn("verified teardown completed", result["message"])
+        down.assert_called_once()
+        self.assertTrue(down.call_args.kwargs["lock_held"])
+
+
 class WatchdogTests(LifecycleBase):
     def test_activation_hands_off_and_dead_worker_before_activation_recovers(self):
         with mock.patch.object(self.mod, "supervisor_is_active", return_value=True), \

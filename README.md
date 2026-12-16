@@ -367,6 +367,17 @@ updates about once a minute during the long model download / first CUDA kernel
 build. `--verbose` prints every step with `+m:ss` timestamps and no spinner for
 logs/pipes; `--json-events` remains the machine-readable JSONL contract.
 
+**Stopping mid-start is graceful:** while `STARTING`, open another terminal and
+run `./colabctl down` (or in the TUI press Stop / Ctrl-X). Stop has priority:
+the active Start is cancelled at the next safe checkpoint — including long
+local `colab`/SSH waits, which are terminated promptly — and verified teardown
+runs whenever provisioning may have started. `colabctl down` waits for the
+`STOP CONFIRMED` / `TEARDOWN_UNVERIFIED` result. Pressing Ctrl-C in the `start`
+terminal requests the same cancellation, exits 130 immediately, and leaves the
+detached worker to finish teardown; confirm with `./colabctl down` or
+`./colabctl status --plain` (which shows the current operation step and
+elapsed time while `STARTING`).
+
 The defaults are valid for a paid T4 — you do **not** need to edit `POLY_MODEL`
 just to start. On a free tier, `TIER=auto` selects the `FREE_*` profile
 (Inkling) automatically. Read [TIERS.md](TIERS.md) before changing the model.
@@ -407,7 +418,7 @@ OpenAI-compatible client at the rendered URL. When you are done:
 | `setup` | guided config/prerequisite/auth wizard; `--dry-run`, `--json`, `--yes`, `--restore`, `--offline`, `--install-cli` |
 | `config` | safe effective config (`--json`) or allowlisted `config set KEY=VALUE` |
 | `auth` | read-only non-interactive auth probe (`--json`); `--verify` runs the explicit foreground `colab usage` check |
-| `status` | default output unchanged: session, health, VRAM, residency, supervisor; `--plain` adds durable state/deadlines/time-left; `--json` is the versioned app contract (exit 0 even when STOPPED) |
+| `status` | default output unchanged: session, health, VRAM, residency, supervisor; `--plain` adds durable state/deadlines/time-left and the current operation step/elapsed while starting/stopping; `--json` is the versioned app contract (exit 0 even when STOPPED; additive `operation` progress field) |
 | `diagnose` | offline-by-default, whitelist-based, redacted diagnostic bundle; `--json`, `--live` (read-only auth probe only), `--output FILE` (mode 0600) |
 | `metrics` | `/metrics` summary plus a per-request prefill/decode table |
 | `cost` | current accrual + history; `--month`, `--session`, `--json` (versioned; existing `records`/`current` keys preserved additively) |

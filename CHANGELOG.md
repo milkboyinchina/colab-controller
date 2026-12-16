@@ -42,6 +42,14 @@ own additive `schema_version`.
   updates, and the CLI/TUI client wait adapts to `HEALTH_TIMEOUT + 15 min`.
   The TUI Start notice also shows the typical cold-start time and engine
   timeout.
+- Graceful mid-start Stop: `down`/`stop` during `STARTING` now cancels the
+  active Start at the next safe checkpoint with cancellable local `colab`/SSH
+  waits (child process terminated promptly, interruptible sleeps/retries), and
+  runs verified teardown whenever provisioning was attempted (even if
+  cancellation interrupted `colab new` before it returned). `down` notes when
+  it is stopping an active Start; `status --plain` shows the current operation
+  step and elapsed time, and `status --json` adds an additive `operation`
+  progress object from the journal.
 
 ### Documentation
 

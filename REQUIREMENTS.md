@@ -532,6 +532,16 @@ UI `tui.py` / `colabctl app`.
   with `--json-events` is a usage error. Engine-health wait emits an initial
   event and periodic (~60s) elapsed updates; the client wait timeout is
   `max(45 min, HEALTH_TIMEOUT + 15 min)`. JSON/event contracts are unchanged.
+- **Graceful mid-start Stop:** while `STARTING`, `down`/`stop` (TUI Stop /
+  Ctrl-X) uses Stop priority to cancel the active Start at the next safe
+  checkpoint. Local `colab`/SSH waits accept the cancel token and terminate the
+  child promptly (polling subprocesses + interruptible sleeps/retries), and
+  cancellation during or after provisioning runs verified teardown instead of
+  assuming no GPU was started. `down` prints a STARTING-specific note and waits
+  for the verified stop result. Ctrl-C on the `start` thin client keeps its
+  existing contract (enqueue cancel, exit 130, worker continues teardown) with
+  confirmation guidance. `status --plain` and `status --json` add the latest
+  operation step/message/elapsed (`operation`, additive) from the journal.
 - **Single-owner lifecycle worker (P2.8):** only the detached
   `_lifecycle-worker` holds `state/colabctl.lock` and executes Start/Stop.
   Synchronous `up`/`start`/`down`/`stop` (including `--json-events`/`--json`)
