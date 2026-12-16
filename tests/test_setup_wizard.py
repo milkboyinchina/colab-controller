@@ -736,6 +736,26 @@ class SetupCliTests(unittest.TestCase):
         self.assertIn("Idle cap:      30 min (stop after no requests)", out)
         self.assertFalse((self.root / "colab.env").exists())
 
+    def test_setup_reports_local_port_availability_and_next_free_suggestion(self):
+        with mock.patch.object(sw, "local_port_available", return_value=True):
+            code, out, err = self.run_cli(
+                ["setup", "--dry-run", "--plan", "free"],
+                detection=prepared_detection())
+        self.assertEqual(code, 0, err)
+        self.assertIn("Local port:    TUNNEL_PORT 18081 free locally", out)
+        self.assertIn("Remote port:   POLY_PORT auto (probed 8081-8099 inside the VM at Start)", out)
+
+        with mock.patch.object(sw, "local_port_available", return_value=False), \
+                mock.patch.object(sw, "next_free_local_port", return_value=18082):
+            code, out, err = self.run_cli(
+                ["setup", "--dry-run", "--plan", "free"],
+                detection=prepared_detection())
+        self.assertEqual(code, 0, err)
+        self.assertIn("Local port:    TUNNEL_PORT 18081 in use locally; next free: 18082", out)
+        self.assertIn("Local TUNNEL_PORT 18081 is in use", out)
+        self.assertIn("next free local port: 18082", out)
+        self.assertIn("changed deliberately", out)
+
     def test_free_setup_idle_zero_warns_about_metered_accounts(self):
         code, out, err = self.run_cli(
             ["setup", "--dry-run", "--plan", "free", "--idle-min", "0"],

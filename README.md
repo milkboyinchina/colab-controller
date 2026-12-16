@@ -464,11 +464,17 @@ Five settings are traps; the example comments each one:
 1024–1048576; `IDLE_MIN` 0–10080 (`0` = no idle stop); `MAX_SESSION_MIN`
 1–10080 and at least `IDLE_MIN` when idle stop is enabled; `WATCH_POLL` 5–600
 seconds; `UNREACHABLE_STOP_MIN` 1–1440 minutes; `HEALTH_TIMEOUT` 120–7200
-seconds; `PRO_MIN_RAM_GB` 4–1024; `TUNNEL_PORT` 1024–65535; `POLY_KV` one of
-the engine cache types; `COLAB_PROJECT`/`POLY_DATA` safe absolute paths (not
-`/` or `/content`, no `..` segments). Interactive setup re-asks immediately for
-invalid custom budget or cap values, and reviews warn about paid cost for long
-caps (`>24 h`) or a disabled idle stop.
+seconds; `PRO_MIN_RAM_GB` 4–1024; `TUNNEL_PORT` 1024–65535 (fixed, not
+`auto`); `POLY_KV` one of the engine cache types; `COLAB_PROJECT`/`POLY_DATA`
+safe absolute paths (not `/` or `/content`, no `..` segments). Interactive
+setup re-asks immediately for invalid custom budget or cap values, and reviews
+warn about paid cost for long caps (`>24 h`) or a disabled idle stop.
+
+Port availability is checked before provisioning: `setup` tests the local
+`TUNNEL_PORT` and reports a next-free suggestion without changing it; `doctor`
+does the same. `POLY_PORT=auto` probes `8081–8099` inside the VM at Start,
+while a fixed `POLY_PORT` is checked for availability inside the VM before the
+bootstrap download begins (busy fixed port fails `PORT_BUSY` early).
 
 ### SSH key
 

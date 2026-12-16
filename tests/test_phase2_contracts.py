@@ -497,6 +497,35 @@ class ErrorMappingTests(BaseCase):
                 self.assertEqual(ctx.exception.error_code, "CONFIG_INVALID")
                 self.assertIn(expected, ctx.exception.detail)
 
+    def test_port_validation_and_remote_fixed_poly_port_probe(self):
+        with self.assertRaises(self.mod.ColabctlError) as ctx:
+            self.mod.port_of(self.cfg(TUNNEL_PORT="auto"), "TUNNEL_PORT")
+        self.assertEqual(ctx.exception.error_code, "CONFIG_INVALID")
+        with self.assertRaises(self.mod.ColabctlError) as ctx:
+            self.mod.port_of(self.cfg(TUNNEL_PORT="80"), "TUNNEL_PORT")
+        self.assertEqual(ctx.exception.error_code, "CONFIG_INVALID")
+        with self.assertRaises(self.mod.ColabctlError) as ctx:
+            self.mod.port_of(self.cfg(TUNNEL_PORT="8080"), "TUNNEL_PORT")
+        self.assertEqual(ctx.exception.error_code, "PORT_BUSY")
+        self.assertEqual(self.mod.port_of(self.cfg(POLY_PORT="auto"), "POLY_PORT"),
+                         "auto")
+        self.assertEqual(self.mod.port_of(self.cfg(POLY_PORT="8081"), "POLY_PORT"),
+                         8081)
+        self.assertEqual(self.mod.port_of(self.cfg(TUNNEL_PORT="19000"), "TUNNEL_PORT"),
+                         19000)
+
+        sess = self.mod.Session(self.cfg(POLY_PORT="8081"))
+        sess.identity = Path("/tmp/key")
+        free = subprocess.CompletedProcess(["colab", "ssh"], 0, "free\n", "")
+        busy = subprocess.CompletedProcess(["colab", "ssh"], 0, "busy\n", "")
+        with mock.patch.object(sess, "_ssh", return_value=free):
+            self.assertEqual(sess.resolve_poly_port(), 8081)
+        with mock.patch.object(sess, "_ssh", return_value=busy):
+            with self.assertRaises(self.mod.ColabctlError) as ctx:
+                sess.resolve_poly_port()
+        self.assertEqual(ctx.exception.error_code, "PORT_BUSY")
+        self.assertIn("POLY_PORT 8081 is busy inside the VM", ctx.exception.detail)
+
     def test_preflight_enforces_new_config_bounds_and_safe_paths(self):
         cases = (
             ({"IDLE_MIN": "600", "MAX_SESSION_MIN": "300"},

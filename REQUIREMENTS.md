@@ -476,8 +476,13 @@ UI `tui.py` / `colabctl app`.
   `WATCH_POLL` 5–600 s, `UNREACHABLE_STOP_MIN` 1–1440 min, `HEALTH_TIMEOUT`
   120–7200 s, `PRO_MIN_RAM_GB` 4–1024, `TUNNEL_PORT` 1024–65535, `POLY_KV` in
   the engine allowlist, and safe absolute `COLAB_PROJECT`/`POLY_DATA` paths
-  (not `/` or `/content`, no `..`). Interactive setup re-prompts for invalid
-  budget/cap values and warns on paid cost for disabled idle or >24 h caps.
+  (not `/` or `/content`, no `..`). `TUNNEL_PORT` must be a fixed local port
+  (no `auto`); setup/doctor probe local availability and report the next free
+  suggestion without changing config. `POLY_PORT=auto` probes 8081–8099 inside
+  the VM at Start; a fixed `POLY_PORT` is probed inside the VM before
+  bootstrap/install and fails `PORT_BUSY` early if occupied. Interactive setup
+  re-prompts for invalid budget/cap values and warns on paid cost for disabled
+  idle or >24 h caps.
 - **Ledger settlement reconciliation:** paid ledger rows are
   written as `settlement: pending` with `balance_start`/`balance_end_seen` and
   provisional `cu_used` (marked `*` in `ledger.md`); `cost`, `down`, and

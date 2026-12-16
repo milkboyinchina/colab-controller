@@ -28,6 +28,12 @@ own additive `schema_version`.
   `COLAB_PROJECT`/`POLY_DATA` paths, and `POLY_KV` engine allowlist;
   interactive re-prompts for invalid custom budget/soft-hard/cap values;
   long (>24 h) cap paid-cost and overlapping `POLY_PORT`/`TUNNEL_PORT` warnings.
+- Port availability checks: `setup` now probes the local `TUNNEL_PORT`, shows
+  free/in-use status in the review and warns with the next free port without
+  auto-changing config; `doctor` reports a next-free suggestion when busy;
+  `TUNNEL_PORT=auto` is rejected (fixed port required); fixed `POLY_PORT` is
+  probed inside the VM before bootstrap and fails `PORT_BUSY` early (auto still
+  probes 8081–8099 at Start).
 
 ### Documentation
 

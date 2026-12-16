@@ -747,17 +747,23 @@ def cfg_bool(cfg: dict, key: str) -> bool:
 
 
 def port_of(cfg: dict, key: str) -> "int | str":
-    """POLY_PORT and TUNNEL_PORT accept 'auto'."""
+    """POLY_PORT accepts 'auto'; TUNNEL_PORT must be a fixed local port."""
     raw = cfg_str(cfg, key).strip()
     if raw.lower() == "auto":
+        if key == "TUNNEL_PORT":
+            fail("CONFIG_INVALID",
+                 "TUNNEL_PORT must be a fixed port 1024-65535 ('auto' is not supported)")
         return "auto"
     try:
         val = int(raw)
     except ValueError:
         fail("CONFIG_INVALID", f"{key}={raw!r} is neither a port number nor 'auto'")
-    if not 1 <= val <= 65535:
+    if key == "TUNNEL_PORT":
+        if not 1024 <= val <= 65535:
+            fail("CONFIG_INVALID", f"{key}={val} is outside 1024-65535")
+    elif not 1 <= val <= 65535:
         fail("CONFIG_INVALID", f"{key}={val} is outside 1-65535")
-    if key == "POLY_PORT" and val == FORBIDDEN_PORT:
+    if val == FORBIDDEN_PORT:
         fail("PORT_BUSY", f"{key}={val} is taken by Colab's own node process; use 'auto' or 8081")
     return val
 
@@ -1094,11 +1100,20 @@ def port_free(port: int) -> bool:
             return False
 
 
-def pick_local_port(start: int = 18081, span: int = 20) -> int:
-    for port in range(start, start + span):
+def find_free_local_port(start: int = 18081, span: int = 20) -> "int | None":
+    low = max(1024, int(start))
+    high = min(65536, int(start) + int(span))
+    for port in range(low, high):
         if port_free(port):
             return port
-    die(f"no free local port in {start}-{start + span - 1}")
+    return None
+
+
+def pick_local_port(start: int = 18081, span: int = 20) -> int:
+    port = find_free_local_port(start, span)
+    if port is None:
+        die(f"no free local port in {start}-{start + span - 1}")
+    return port
 
 
 def state_path(name: str) -> Path:
@@ -2660,12 +2675,25 @@ class Session:
             fail("HEALTH_TIMEOUT",
                  "engine did not become healthy before HEALTH_TIMEOUT")
 
+    def _remote_port_available(self, port: int) -> bool:
+        script = ("if python3 -c 'import socket,sys;s=socket.socket();"
+                  "s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1);"
+                  f"s.bind((\"127.0.0.1\",{int(port)}));s.close()' 2>/dev/null; "
+                  "then echo free; else echo busy; fi")
+        proc = self._ssh(script, check=True, timeout=60)
+        return (proc.stdout or "").strip() == "free"
+
     def resolve_poly_port(self) -> int:
         want = port_of(self.cfg, "POLY_PORT")
         if isinstance(want, int):
+            if not self._remote_port_available(want):
+                fail("PORT_BUSY",
+                     f"POLY_PORT {want} is busy inside the VM; "
+                     "use POLY_PORT=auto or another port")
             return want
         script = ("for p in $(seq 8081 8099); do "
                   "python3 -c 'import socket,sys;s=socket.socket();"
+                  "s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1);"
                   "s.bind((\"127.0.0.1\",int(sys.argv[1])));s.close()' $p 2>/dev/null "
                   "&& { echo $p; exit 0; }; done; exit 1")
         proc = self._ssh(script, check=False, timeout=180)
@@ -5468,8 +5496,15 @@ def cmd_doctor(args) -> int:
     try:
         tport = cfg_int_range(cfg, "TUNNEL_PORT", 1024, 65535)
         busy = not port_free(tport)
-        check(not busy or bool(tunnel_pid(cfg)), f"TUNNEL_PORT {tport}",
-              "free" if not busy else "in use by our tunnel")
+        ours = bool(tunnel_pid(cfg))
+        if not busy or ours:
+            detail = "free" if not busy else "in use by our tunnel"
+        else:
+            alt = find_free_local_port(tport + 1, 20)
+            detail = ("busy (not ours)" +
+                      (f"; next free local port: {alt}" if alt is not None
+                       else "; no free port in the next 20"))
+        check(not busy or ours, f"TUNNEL_PORT {tport}", detail)
     except SystemExit:
         check(False, "TUNNEL_PORT 1024-65535")
 

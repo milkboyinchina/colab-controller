@@ -13,6 +13,7 @@ import os
 import re
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -823,6 +824,32 @@ def confirm_spend(plan: str, gpu: str, assume_yes: bool = False,
 def _which(binary: str, env=None) -> "str | None":
     path = None if env is None else env.get("PATH")
     return shutil.which(binary, path=path)
+
+
+def local_port_available(port) -> bool:
+    """Read-only availability probe for the local 127.0.0.1 tunnel port."""
+    try:
+        value = int(port)
+    except (TypeError, ValueError):
+        return False
+    if not 1024 <= value <= 65535:
+        return False
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind(("127.0.0.1", value))
+            return True
+    except OSError:
+        return False
+
+
+def next_free_local_port(start: int = 18081, span: int = 20) -> "int | None":
+    low = max(1024, int(start))
+    high = min(65536, int(start) + int(span))
+    for port in range(low, high):
+        if local_port_available(port):
+            return port
+    return None
 
 
 def _is_read_only(path: Path) -> bool:
@@ -1703,11 +1730,35 @@ def build_review(paths, cfg, selection: dict, updates: dict,
     # Warn when POLY_PORT and TUNNEL_PORT overlap numerically (different hosts,
     # but often a copy/paste mistake).
     poly_port = str(cfg.get("POLY_PORT", "")).strip()
-    tunnel_port = str(cfg.get("TUNNEL_PORT", "")).strip()
-    if poly_port.isdigit() and tunnel_port.isdigit() and poly_port == tunnel_port:
+    tunnel_port_raw = str(cfg.get("TUNNEL_PORT", "")).strip()
+    if poly_port.isdigit() and tunnel_port_raw.isdigit() and poly_port == tunnel_port_raw:
         warnings.append(
             f"POLY_PORT and TUNNEL_PORT are both {poly_port} (remote VM vs local "
             "host; verify this is intentional).")
+    try:
+        tunnel_port = int(tunnel_port_raw)
+    except ValueError:
+        tunnel_port = None
+    tunnel_detail = "invalid"
+    if tunnel_port is not None:
+        if local_port_available(tunnel_port):
+            tunnel_detail = f"{tunnel_port} free locally"
+        else:
+            alt = next_free_local_port(tunnel_port + 1, 20)
+            tunnel_detail = f"{tunnel_port} in use locally"
+            if alt is not None:
+                tunnel_detail += f"; next free: {alt}"
+            warnings.append(
+                f"Local TUNNEL_PORT {tunnel_port} is in use; `up` will fail with "
+                "PORT_BUSY unless the port is freed or TUNNEL_PORT is changed "
+                "deliberately"
+                + (f" (next free local port: {alt})" if alt is not None else "")
+                + ". If an existing colabctl tunnel owns it, check "
+                "`./colabctl status`.")
+    if poly_port.lower() == "auto":
+        poly_detail = "auto (probed 8081-8099 inside the VM at Start)"
+    else:
+        poly_detail = f"{poly_port} (fixed; checked inside the VM at Start)"
     warnings.append("CLEANUP_ON_FAILURE=true is enabled for wizard-written configs: Start failures use the same verified teardown (manual colab.env.example default stays false).")
     return {
         "plan": selection["plan_label"],
@@ -1715,6 +1766,12 @@ def build_review(paths, cfg, selection: dict, updates: dict,
         "gpu": selection["gpu"],
         "high_mem": selection["high_mem"],
         "budget": budget_review,
+        "port_check": {
+            "tunnel_port": tunnel_port,
+            "tunnel_detail": tunnel_detail,
+            "poly_port": poly_port,
+            "poly_detail": poly_detail,
+        },
         "idle_cap_min": selection["idle_min"],
         "wall_cap_min": selection["max_session_min"],
         "env_diff": diff,
@@ -1758,6 +1815,10 @@ def render_review_lines(review: dict, detection: dict,
                 f"{review['idle_cap_min']} min (stop after no requests)")
     lines.append(f"  Idle cap:      {idle_cap}")
     lines.append(f"  Wall cap:      {review['wall_cap_min']} min (maximum session duration)")
+    ports = review.get("port_check") or {}
+    if ports:
+        lines.append(f"  Local port:    TUNNEL_PORT {ports.get('tunnel_detail')}")
+        lines.append(f"  Remote port:   POLY_PORT {ports.get('poly_detail')}")
     lines.append("  Change caps later: ./colabctl config set IDLE_MIN=45 MAX_SESSION_MIN=120")
     lines.append("                     (example values; applies to the next session)")
     for line in review["budget"]["lines"]:
