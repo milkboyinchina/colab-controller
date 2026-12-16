@@ -267,6 +267,84 @@ class StatusContractTests(BaseCase):
             fcntl.flock(handle, fcntl.LOCK_UN)
             handle.close()
 
+    def test_status_refresh_reconciles_stale_teardown_unverified_marker(self):
+        cfg = self.cfg()
+        state = self.root / "state"
+        state.mkdir()
+        marker = state / "teardown_unverified"
+        marker.write_text(json.dumps({
+            "state": "TEARDOWN_UNVERIFIED", "at": int(time.time()),
+            "error": "1 active assignment(s) remain",
+        }), encoding="utf-8")
+        (state / "started_at").write_text(str(int(time.time()) - 60),
+                                          encoding="utf-8")
+        (state / "profile").write_text(json.dumps({
+            "family": "inkling", "model": "UD-Q2_K_XL",
+            "context": "32768", "tier": "free"}), encoding="utf-8")
+        self.mod.write_status_state("ERROR", "op-stop-old-0001",
+                                    "TEARDOWN_UNVERIFIED",
+                                    error_code="TEARDOWN_UNVERIFIED")
+        probes = {
+            "session": {"name": "colab-gpu", "live": False},
+            "tunnel": {"up": False, "pid": None},
+            "engine": None, "balance": None, "assignments": 0,
+            "sessions_ok": True, "remaining_sessions": [],
+        }
+        with mock.patch.object(self.mod, "_status_probe_live",
+                               return_value=probes), \
+                mock.patch.object(self.mod, "record_session") as rec:
+            doc = self.mod.collect_status_document(cfg, coalesce=False)
+        self.assertEqual(doc["state"], "STOPPED")
+        rec.assert_called_once()
+        self.assertFalse(marker.exists())
+        self.assertFalse((state / "started_at").exists())
+        self.assertFalse((state / "profile").exists())
+        status_state = json.loads((state / "status.json").read_text())
+        self.assertEqual(status_state["state"], "STOPPED")
+
+        # Still-active assignment or unverified session listing keeps marker.
+        marker.write_text(json.dumps({
+            "state": "TEARDOWN_UNVERIFIED", "at": int(time.time()),
+        }), encoding="utf-8")
+        self.mod.write_status_state("ERROR", "op-stop-old-0002",
+                                    "TEARDOWN_UNVERIFIED",
+                                    error_code="TEARDOWN_UNVERIFIED")
+        active = dict(probes, assignments=1)
+        with mock.patch.object(self.mod, "_status_probe_live",
+                               return_value=active):
+            doc2 = self.mod.collect_status_document(cfg, coalesce=False)
+        self.assertEqual(doc2["state"], "ERROR")
+        self.assertEqual(doc2["reason"], "TEARDOWN_UNVERIFIED")
+        self.assertTrue(marker.exists())
+
+        listing = dict(probes, assignments=0, sessions_ok=False)
+        with mock.patch.object(self.mod, "_status_probe_live",
+                               return_value=listing):
+            doc3 = self.mod.collect_status_document(cfg, coalesce=False)
+        self.assertEqual(doc3["state"], "ERROR")
+        self.assertTrue(marker.exists())
+
+    def test_status_probe_includes_session_listing_for_teardown_marker(self):
+        cfg = self.cfg()
+        state = self.root / "state"
+        state.mkdir()
+        (state / "teardown_unverified").write_text(
+            json.dumps({"state": "TEARDOWN_UNVERIFIED"}),
+            encoding="utf-8")
+        with mock.patch.object(self.mod, "session_exists", return_value=False), \
+                mock.patch.object(self.mod, "tunnel_pid", return_value=None), \
+                mock.patch.object(self.mod, "http_json", return_value=None), \
+                mock.patch.object(self.mod, "cu_balance", return_value=None), \
+                mock.patch.object(self.mod, "active_assignments",
+                                  return_value=0), \
+                mock.patch.object(self.mod, "sessions_snapshot",
+                                  return_value={"ok": True, "names": [],
+                                                "malformed": [], "raw": ""}):
+            probes = self.mod._status_probe_live(cfg)
+        self.assertTrue(probes["sessions_ok"])
+        self.assertEqual(probes["remaining_sessions"], [])
+        self.assertEqual(probes["assignments"], 0)
+
     def test_supervisor_activation_requires_live_pid_and_state_deadlines(self):
         cfg = self.cfg()
         state = self.root / "state"

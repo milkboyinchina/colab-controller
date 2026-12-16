@@ -1838,6 +1838,26 @@ class LifecycleTuiTests(TuiBase):
         self.assertFalse(any("old failure" in line
                              for line in app.operation_progress))
 
+    def test_teardown_unverified_home_guidance_and_refresh_resolution(self):
+        app = self.app
+        self.refresh(app)
+        app.status_doc = status_doc(state="ERROR",
+                                    reason="TEARDOWN_UNVERIFIED",
+                                    live=False)
+        text = app.render()
+        flat = " ".join(text.split())
+        self.assertIn("press r to refresh now", flat)
+        self.assertIn("auto-refresh checks every ~15s", flat)
+        self.assertIn("colab usage", flat)
+        self.assertIn("colabctl down --all", flat)
+        app._handle_event({
+            "type": "task_done", "name": "status", "ok": True,
+            "doc": status_doc(state="STOPPED", live=False),
+        })
+        self.assertEqual(app.status_doc["state"], "STOPPED")
+        self.assertIn("teardown confirmed stopped", app.notice)
+        self.assertIn("0 active assignments", app.notice)
+
     def test_stop_exception_is_unverified_and_stop_idempotent(self):
         runner = fakes.ScriptedRunner(dict(self.default_responses))
         runner.responses[("stop", "--json")] = tui.CommandError("network down")

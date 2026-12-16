@@ -50,8 +50,8 @@ commands, is in
 ## Install from the public repository
 
 The project is distributed directly from the public GitHub repository
-`https://github.com/milkboyinchina/colab-controller`. Release `v3.0.0` is
-published at <https://github.com/milkboyinchina/colab-controller/releases/tag/v3.0.0>
+`https://github.com/milkboyinchina/colab-controller`. Release `v3.1.0` is
+published at <https://github.com/milkboyinchina/colab-controller/releases/tag/v3.1.0>
 with notes in [CHANGELOG.md](../CHANGELOG.md). There is no installer script piped
 from the network and no `curl | sh` step in this path.
 
@@ -65,7 +65,7 @@ For a reproducible release, check out the release tag (or the exact commit
 listed in the release notes) and re-run the offline checks before `up`:
 
 ```sh
-git checkout v3.0.0          # current release tag; use the latest published tag
+git checkout v3.1.0          # current release tag; use the latest published tag
 ./colabctl selftest
 ```
 
@@ -73,13 +73,13 @@ git checkout v3.0.0          # current release tag; use the latest published tag
 
 Each release publishes both `colab-controller-<version>.tar.gz` and its
 SHA-256 file `colab-controller-<version>.tar.gz.sha256` as release assets; the
-`v3.0.0` assets are on the
+`v3.1.0` assets are on the
 [Releases page](https://github.com/milkboyinchina/colab-controller/releases).
 Download both into one directory and verify the checksum **before** extracting
 (`curl -fLO` downloads the files; it is not piped to a shell):
 
 ```sh
-VERSION=3.0.0
+VERSION=3.1.0
 BASE="https://github.com/milkboyinchina/colab-controller/releases/download/v${VERSION}"
 curl -fLO "${BASE}/colab-controller-${VERSION}.tar.gz"
 curl -fLO "${BASE}/colab-controller-${VERSION}.tar.gz.sha256"

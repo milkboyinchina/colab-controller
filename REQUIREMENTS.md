@@ -481,7 +481,13 @@ UI `tui.py` / `colabctl app`.
   teardown returns nonzero, preserves `started_at`, `balance_at_start`,
   `profile`, `ports`, `gpu` and billing/cost context under
   `TEARDOWN_UNVERIFIED`, and does not finalize the ledger or clear session
-  state until verified. When `colab sessions` is empty but `colab usage` still
+  state until verified. Status refreshes (`status --plain/--json`, TUI `r`,
+  and its ~15s auto-refresh) re-check active assignments and the full session
+  listing; when that fresh probe proves session not live, valid empty session
+  listing and 0 active assignments, the marker is cleared, the session/ledger
+  is finalized and state becomes `STOPPED`; otherwise the marker stays and the
+  TUI home shows refresh/`colab usage`/`colab sessions`/`down --all` guidance.
+  When `colab sessions` is empty but `colab usage` still
   reports an active assignment, default `down` requests `colab stop --all`
   (nonfatal if that command reports nothing to stop during meter lag) and
   then verifies; for post-stop assignment meter lag, verification polls up to
@@ -878,9 +884,9 @@ UI `tui.py` / `colabctl app`.
 
 `colabctl` is distributed from the public GitHub repository
 <https://github.com/milkboyinchina/colab-controller>. It is not a Python package
-and has no third-party dependencies. The current release is `v3.0.0`
-(`./colabctl --version` → `colabctl 3.0.0`), published at
-<https://github.com/milkboyinchina/colab-controller/releases/tag/v3.0.0> with
+and has no third-party dependencies. The current release is `v3.1.0`
+(`./colabctl --version` → `colabctl 3.1.0`), published at
+<https://github.com/milkboyinchina/colab-controller/releases/tag/v3.1.0> with
 release notes and history in `CHANGELOG.md`.
 
 ### One-command clone path
@@ -893,7 +899,7 @@ Pin a release by checking out the published tag or exact commit from the
 release notes, then verify offline before using a paid GPU:
 
 ```sh
-git checkout v3.0.0          # current release tag; use the latest published tag
+git checkout v3.1.0          # current release tag; use the latest published tag
 ./colabctl selftest
 ```
 
@@ -901,13 +907,13 @@ git checkout v3.0.0          # current release tag; use the latest published tag
 
 Each release publishes `colab-controller-<version>.tar.gz` and
 `colab-controller-<version>.tar.gz.sha256` as GitHub release assets; the
-`v3.0.0` assets are on the
+`v3.1.0` assets are on the
 [Releases page](https://github.com/milkboyinchina/colab-controller/releases).
 Download both into one directory and check the SHA-256 digest before
 extracting:
 
 ```sh
-VERSION=3.0.0
+VERSION=3.1.0
 BASE="https://github.com/milkboyinchina/colab-controller/releases/download/v${VERSION}"
 curl -fLO "${BASE}/colab-controller-${VERSION}.tar.gz"
 curl -fLO "${BASE}/colab-controller-${VERSION}.tar.gz.sha256"

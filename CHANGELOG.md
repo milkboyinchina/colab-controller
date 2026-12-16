@@ -4,7 +4,7 @@ All notable changes to `colab-controller` are documented here. The version
 covers the `colabctl` CLI and terminal UI surface; JSON contracts carry their
 own additive `schema_version`.
 
-## [Unreleased]
+## [3.1.0] - 2026-12-16
 
 ### Added
 
@@ -136,6 +136,17 @@ own additive `schema_version`.
 
 ### Fixed
 
+- Status refresh now reconciles stale `TEARDOWN_UNVERIFIED` state: when a fresh
+  live probe shows the session not running, a valid empty `colab sessions`
+  listing, and 0 active assignments in `colab usage`, `status`/TUI refresh
+  clears the marker, finalizes session state/ledger, and reports `STOPPED`.
+  The TUI keeps auto-refreshing status (~15s), pressing `r` refreshes
+  immediately, and while still unverified the home screen shows a `Next:`
+  instruction to wait/refresh and verify `colab usage`/`colab sessions` or run
+  `colabctl down --all`.
+- README now puts an explicit host dependencies section (Python 3.9+, OpenSSH
+  `ssh`/`ssh-keygen`, `git`, Colab CLI 0.8.1 with Python 3.12+/`uv`, TTY, and
+  optional `curl`) with install commands before the quick start.
 - Stop/teardown no longer needs repeated presses on slow Colab assignment
   meters or hidden active assignments:
   - Default `down`/`stop` now requests `colab stop --all` when `colab
@@ -151,8 +162,8 @@ own additive `schema_version`.
 - Verified teardown no longer records a false `TEARDOWN_UNVERIFIED` / `ERROR`
   when `colab sessions` is already empty but `colab usage` lags and still
   reports the just-stopped session's active assignment for a few seconds.
-  `down`/`stop` now polls the assignment meter up to 8 extra times at 5s
-  intervals (40s after the initial 5s check) while sessions stay empty and no
+  `down`/`stop` now polls the assignment meter up to 36 extra times at 5s
+  intervals (180s after the initial 5s check) while sessions stay empty and no
   stop error is present, then prints `STOP CONFIRMED` once it reads 0.
   Durable status-state writes also invalidate `state/status_cache.json` so a
   coalesced status read cannot keep showing a stale error snapshot.

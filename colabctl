@@ -50,7 +50,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-VERSION = "3.0.0"
+VERSION = "3.1.0"
 
 SCHEMA_VERSION = 1
 STATUS_SCHEMA_VERSION = 1
@@ -320,7 +320,7 @@ ERROR_CATALOG = {
     "TEARDOWN_UNVERIFIED": {
         "what_happened": "Teardown could not be verified against active assignments and sessions.",
         "what_it_means": "Billing may still be active; state and ledger were preserved unchanged.",
-        "what_to_do": "Check the Colab dashboard or run `colabctl down --all`, then re-run `colabctl down`.",
+        "what_to_do": "Wait a few minutes for Colab's assignment meter to settle, then refresh status (press `r` in the TUI or run `colabctl status`) and verify `colab usage` shows 0 active assignments and `colab sessions` lists none; if assignments remain, run `colabctl down --all` and then `colabctl down`.",
     },
     "RUNTIME_NOT_READY": {
         "what_happened": "The Colab runtime did not become reachable over SSH after provisioning.",
@@ -4829,14 +4829,22 @@ def _status_probe_live(cfg: dict) -> dict:
             "gpu_power_w": hw.get("gpu_power"),
         }
     balance = cu_balance()
-    assignments = active_assignments() if balance is not None else None
-    return {
+    assignments = active_assignments()
+    probes = {
         "session": {"name": session, "live": live},
         "tunnel": {"up": bool(tpid), "pid": tpid},
         "engine": engine,
         "balance": balance,
         "assignments": assignments,
     }
+    # While a TEARDOWN_UNVERIFIED marker exists, include the full session
+    # listing/validation so a refresh can prove the marker stale and clear it.
+    if (STATE / "teardown_unverified").exists():
+        listing = sessions_snapshot()
+        probes["sessions_ok"] = bool(listing.get("ok") and
+                                     not listing.get("malformed"))
+        probes["remaining_sessions"] = list(listing.get("names") or [])
+    return probes
 
 
 def _read_profile_state() -> "dict | None":
@@ -5036,6 +5044,42 @@ def _acquire_status_poll_lock():
         return None
 
 
+def _status_reconcile_unverified_marker(cfg: dict, probes: dict) -> bool:
+    """Clear a stale TEARDOWN_UNVERIFIED marker after a fresh read-only check.
+
+    Requires the same proof as verified teardown: target session not live, no
+    sessions listed (valid listing), and active assignments == 0. Finalizes the
+    session/ledger and clears the marker so status refreshes (and TUI 15s
+    auto-refresh/`r`) converge to STOPPED once Colab's meter settles.
+    """
+    marker_path = STATE / "teardown_unverified"
+    if not marker_path.exists():
+        return False
+    session = probes.get("session") if isinstance(probes.get("session"), dict) else {}
+    if session.get("live"):
+        return False
+    assignments = probes.get("assignments")
+    if isinstance(assignments, bool) or assignments != 0:
+        return False
+    if probes.get("sessions_ok") is not True:
+        return False
+    remaining = probes.get("remaining_sessions")
+    if not isinstance(remaining, list) or remaining:
+        return False
+    had_state = bool(session_started_at())
+    profile = _read_profile_state() or {}
+    if had_state:
+        try:
+            record_session(cfg, profile)
+        except Exception:
+            # Status must still converge if telemetry/ledger lookup fails.
+            pass
+    clear_state("started_at", "balance_at_start", "profile", "ports", "pause",
+                "pause_until", "remote.env", "gpu", "teardown_unverified")
+    write_status_state("STOPPED", None, "STOPPED")
+    return True
+
+
 def collect_status_document(cfg: dict, coalesce: bool = True) -> dict:
     """Collect a versioned status document, coalescing overlapping polls.
 
@@ -5045,6 +5089,7 @@ def collect_status_document(cfg: dict, coalesce: bool = True) -> dict:
     """
     if not coalesce:
         probes = _status_probe_live(cfg)
+        _status_reconcile_unverified_marker(cfg, probes)
         return build_status_document(cfg, probes,
                                      {"coalesced": False, "source": "live"})
     lock = _acquire_status_poll_lock()
@@ -5069,6 +5114,7 @@ def collect_status_document(cfg: dict, coalesce: bool = True) -> dict:
         return doc
     try:
         probes = _status_probe_live(cfg)
+        _status_reconcile_unverified_marker(cfg, probes)
         doc = build_status_document(cfg, probes,
                                     {"coalesced": False, "source": "live"})
         try:

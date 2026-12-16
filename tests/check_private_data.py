@@ -81,10 +81,13 @@ OWNER_APPROVED_FILE_RULES = {
     ("LICENSE", "personal identifier",
      "copyright holder name (personal identifier candidate)"),
     ("README.md", "measurement trace", "session usage/cost trace"),
+    ("docs/OPERATIONS.md", "measurement trace", "session usage/cost trace"),
     ("TIERS.md", "measurement trace", "session usage/cost trace"),
     ("TIERS.md", "balance/usage", "balance value"),
     # Public repository URL uses the owner-approved GitHub handle in the docs.
     ("README.md", "personal identifier", "derived personal identifier token"),
+    ("docs/INSTALL.md", "personal identifier",
+     "derived personal identifier token"),
     ("REQUIREMENTS.md", "personal identifier", "derived personal identifier token"),
 }
 OWNER_APPROVED_METADATA_LABELS = {

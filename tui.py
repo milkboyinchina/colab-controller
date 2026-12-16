@@ -2923,10 +2923,19 @@ class TuiApp:
                         self.notice = "Google sign-in verified."
                         self.notice_kind = "info"
                 elif name == "status":
-                    old_state = (self.status_doc.get("state")
-                                 if isinstance(self.status_doc, dict) else None)
+                    old_doc = self.status_doc if isinstance(
+                        self.status_doc, dict) else {}
+                    old_state = old_doc.get("state")
+                    old_reason = old_doc.get("reason")
                     self.status_doc = doc
                     new_state = doc.get("state")
+                    if (old_state == "ERROR" and
+                            old_reason == "TEARDOWN_UNVERIFIED" and
+                            new_state == "STOPPED"):
+                        self._set_notice(
+                            "Status refreshed: teardown confirmed stopped "
+                            "(0 active assignments, no sessions listed).",
+                            "info")
                     if old_state and new_state and old_state != new_state:
                         self._maybe_bell(f"state {old_state}->{new_state}")
                 elif name == "cost":
@@ -5841,6 +5850,14 @@ class TuiApp:
             f"tunnel {'up' if tunnel.get('up') else 'down'} · "
             f"engine {self.format_engine()}")
         entries += self._field_entries("Session:", session_text, cols, group="normal")
+        if state == "ERROR" and reason == "TEARDOWN_UNVERIFIED":
+            interval = max(1, int(self.poll_interval or DEFAULT_POLL_INTERVAL))
+            entries += self._field_entries(
+                "Next:", f"press r to refresh now (auto-refresh checks every "
+                f"~{interval}s); if still unverified after a few minutes, run "
+                "`colab usage` (0 active assignments) and `colab sessions` "
+                "(no sessions listed) to confirm stopped, or `colabctl down --all`.",
+                cols, style="warn", group="normal")
         auth_status, auth_detail, auth_cmd = self.auth_summary()
         entries += self._field_entries(
             "Auth:", f"{auth_status} — {auth_detail}", cols,

@@ -45,6 +45,40 @@ nothing is exposed publicly, and the VM is gone once you stop it.
 | [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) | Tests/gates, private-data scanner, lint notes, publishing/release process, file map |
 | [CHANGELOG.md](CHANGELOG.md) | Release notes and history |
 
+## Dependencies (install before running)
+
+`colabctl` itself is stdlib-only Python and has **no third-party Python
+packages**, but the host tools below are required before using it:
+
+| Dependency | Needed for | Notes |
+|---|---|---|
+| Linux, macOS or WSL2 | supported host platforms | native Windows is not supported |
+| `python3` **3.9+** | running `colabctl`, `tui.py`, `setup_wizard.py` | stdlib only; no pip packages for colabctl |
+| `ssh` + `ssh-keygen` (OpenSSH client) | Colab SSH tunnel, remote bootstrap/logs/shell, generated key | generated key: `~/.ssh/colabctl_ed25519` |
+| `git` | cloning the repository | release archive users only need `curl`/`tar`/`sha256sum` |
+| Colab CLI `colab` **0.8.1** | provisioning/auth/usage/sessions | **requires Python 3.12+**, separate install with its own Python |
+| `uv` (recommended) or `pipx` | installing the Colab CLI with Python 3.12+ | `pipx` needs an existing 3.12+ interpreter |
+| Interactive TTY terminal | `colabctl app` TUI | `TERM=dumb` has a plain fallback; min 40×10 |
+| `curl` (optional for host) | installing `uv`, archive verification, endpoint smoke checks | not required by `colabctl` itself |
+
+Install host packages first (example commands):
+
+```sh
+# Debian/Ubuntu
+sudo apt-get update && sudo apt-get install -y git python3 openssh-client curl ca-certificates
+
+# macOS: install Apple command-line tools if git/python3/ssh are missing
+xcode-select --install
+
+# Install the Colab CLI with a Python 3.12+ interpreter (recommended: uv)
+curl -LsSf https://astral.sh/uv/install.sh | sh   # manual install of uv, not run by colabctl
+uv tool install google-colab-cli
+colab version                                     # 0.8.1 is the tested version
+```
+
+More platform-specific setup (including `pipx`, Debian/macOS commands and
+WSL2 notes) is in [docs/INSTALL.md](docs/INSTALL.md#requirements).
+
 ## Quick start (terminal UI)
 
 The recommended path is `colabctl app` (or its desktop launcher). `colabctl`
@@ -62,12 +96,9 @@ itself never starts OAuth or opens a browser.
    `colabctl`. Release archives/checksums are in
    [docs/INSTALL.md](docs/INSTALL.md#release-archive-and-checksum).
 
-2. **Prepare host tools once:** `python3` 3.9+, `ssh`, `ssh-keygen`, and the
-   Colab CLI `0.8.1` (needs Python 3.12+):
+2. **Run guided setup** (after installing the dependencies above):
 
    ```sh
-   curl -LsSf https://astral.sh/uv/install.sh | sh   # install uv once
-   uv tool install google-colab-cli
    ./colabctl setup --dry-run   # read-only/offline preview; no writes/network
    ./colabctl setup             # shows prerequisites and an exact diff; default No
    ```
@@ -133,20 +164,10 @@ itself never starts OAuth or opens a browser.
 - **First-token latency is prompt-bound.** Large tool schemas cost seconds of
   prefill before the first token; warm turns that reuse the prefix are faster.
 
-## Requirements
-
-Detailed host setup is in [docs/INSTALL.md](docs/INSTALL.md); the full matrix
-is in [REQUIREMENTS.md](REQUIREMENTS.md). Models are in [MODELS.md](MODELS.md)
-and measured speed/cost in [TIERS.md](TIERS.md).
-
-| | |
-|---|---|
-| Host | Linux, macOS or WSL2; `python3` **3.9+**, `ssh`, `ssh-keygen` |
-| Terminal | Interactive TTY for `colabctl app` (ANSI; `TERM=dumb` plain fallback; min 40×10) |
-| Colab CLI | `colab` **0.8.1**, needs **Python 3.12+**, authenticated — [install separately](docs/INSTALL.md#colab-cli) |
-| Installer | `uv` recommended; `pipx`/`pip` need a 3.12+ interpreter |
-| Account | Google account with Colab access; paid tier for default profiles, free tier works |
-| SSH key | generated automatically at `~/.ssh/colabctl_ed25519` |
+Host matrix and detailed setup: [docs/INSTALL.md](docs/INSTALL.md) and
+[REQUIREMENTS.md](REQUIREMENTS.md). Google account with Colab access is
+required (paid tier for default profiles; free tier works). Models are in
+[MODELS.md](MODELS.md); measured speed/cost in [TIERS.md](TIERS.md).
 
 ## CLI quick start (advanced)
 
@@ -282,6 +303,7 @@ are in [docs/OPERATIONS.md](docs/OPERATIONS.md#troubleshooting).
 | VM OOM / engine killed / `/health` times out / SSH freezes | stop billing: `colabctl down` (or `down --all` if unverified); after stopped, `7 Settings` → lower `3 Context` and/or `2 Model / overlay` smaller model/quant; restart fresh. `colabctl logs` also detects OOM markers |
 | client cannot connect | `colabctl status`, then `up` |
 | balance still dropping after `down` | read `down` output; if sessions/unverified remain run `colabctl down --all` |
+| State stuck at `ERROR (TEARDOWN_UNVERIFIED)` | press `r` (or wait ~15s auto-refresh); if still unverified after a few minutes check `colab usage` (0 active assignments) / `colab sessions` (none), or run `colabctl down --all` |
 
 ## Access and security
 
@@ -301,4 +323,4 @@ release tags are immutable.
 ## Changelog and licence
 
 Release notes and version history are in [CHANGELOG.md](CHANGELOG.md). Current
-release: `v3.0.0`. See [LICENSE](LICENSE) for licence terms.
+release: `v3.1.0`. See [LICENSE](LICENSE) for licence terms.

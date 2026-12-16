@@ -555,6 +555,13 @@ verifying instead of waiting passively.
 > listed) when in doubt. Retrying Stop clears the previous operation's stale
 > progress lines in the TUI, and while the new Stop is actively running the
 > TUI shows `STOPPING` rather than the old `TEARDOWN_UNVERIFIED` marker.
+> Refreshing status (`r` in the TUI, automatic TUI refresh every ~15s, or
+> `colabctl status --plain/--json`) re-checks active assignments and the full
+> session listing; once Colab reports 0 active assignments and no sessions,
+> the marker is cleared, the session/ledger is finalized, and state becomes
+> `STOPPED`. If it remains unverified, the TUI home shows a `Next:` instruction
+> to press `r`, wait a few minutes and check `colab usage` (0 active
+> assignments) / `colab sessions` (none), or run `colabctl down --all`.
 
 **The budget is per session, not a total ledger limit.** `CU_BUDGET_SOFT` /
 `CU_BUDGET_HARD` in `colab.env` apply only to the current session's accrued CU;

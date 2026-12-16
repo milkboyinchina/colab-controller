@@ -10,7 +10,7 @@ UUID-shaped setup keys, RFC1918 and CGNAT addresses, `/home/` and `/Users/`
 paths, and compute-unit balances. Site-specific exceptions go in `lint.allow`,
 which is gitignored so personal strings never ship.
 
-> **Known lint false positives:** on the `v3.0.0` tree `./colabctl lint` exits
+> **Known lint false positives:** on the current release tree `./colabctl lint` exits
 > 1 with 21 `compute-unit balance` findings in `colabctl` and test fixtures
 > that discuss the balance concept rather than a real balance. Add matching
 > patterns to `lint.allow` if you want it to exit 0 locally; do not treat those
