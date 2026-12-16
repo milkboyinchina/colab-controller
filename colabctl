@@ -2971,13 +2971,14 @@ def cmd_up(args) -> int:
                         "(ready-made engine + model download)")
         print(f"[colabctl] {estimate}; engine wait timeout "
               f"{_format_duration_short(health_timeout)} (HEALTH_TIMEOUT). "
-              "Current step and elapsed/max time update below; Ctrl-C cancels "
+              "Current step and elapsed / timeout update below; Ctrl-C cancels "
               "and verifies teardown.", flush=True)
     opid = enqueue_lifecycle_request(
         "start", {"yes": bool(getattr(args, "yes", False))}, source="cli")
     result = wait_for_operation_client(
         opid, json_events=json_events, interrupt_mode="start",
-        progress=not json_events, verbose=verbose, timeout=client_timeout)
+        progress=not json_events, verbose=verbose, timeout=client_timeout,
+        display_timeout=health_timeout)
     if result is None:
         print(f"[colabctl] ERROR: timed out waiting for operation {opid}",
               file=sys.stderr, flush=True)
@@ -3840,6 +3841,7 @@ def wait_for_operation_client(operation_id: str, *, after_seq: int = 0,
                               event_stream=None,
                               interrupt_mode: str = "none",
                               timeout: "float | None" = None,
+                              display_timeout: "float | None" = None,
                               progress: bool = False,
                               verbose: bool = False) -> "dict | None":
     """Tail the journal for one operation until its terminal event.
@@ -3855,6 +3857,8 @@ def wait_for_operation_client(operation_id: str, *, after_seq: int = 0,
     """
     journal = EventJournal()
     limit_seconds = CLIENT_WAIT_TIMEOUT if timeout is None else float(timeout)
+    display_seconds = (limit_seconds if display_timeout is None
+                       else float(display_timeout))
     deadline = time.time() + limit_seconds
     last_seq = int(after_seq)
     interrupted = False
@@ -3890,7 +3894,7 @@ def wait_for_operation_client(operation_id: str, *, after_seq: int = 0,
             return
         start = operation_started if operation_started is not None else now
         elapsed = _format_elapsed(max(0.0, now - start))
-        limit = _format_elapsed(limit_seconds)
+        limit = _format_elapsed(display_seconds)
         suffix = (f" [{_SPINNER_FRAMES[spinner_frame % len(_SPINNER_FRAMES)]}] "
                   f"{elapsed} / {limit}")
         spinner_frame += 1

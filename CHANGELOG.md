@@ -69,6 +69,10 @@ own additive `schema_version`.
   the wall cap; idle time still starts only when the supervisor activates after
   `/health`, so cold start does not consume `IDLE_MIN`. Setup/review warn when
   the wall cap is not longer than the typical cold start for the selected plan.
+- Fixed the Start spinner timeout display to show the engine wait bound
+  (`HEALTH_TIMEOUT`, e.g. `45:00`) instead of the thin client's hidden
+  15-minute grace timeout (`1:00:00`); the actual client grace timeout is
+  unchanged.
 - Fixed the TUI screen rendering garbled/stair-stepped in real terminals:
   the terminal now uses cbreak input mode instead of raw mode, preserving
   `OPOST`/`ONLCR` output processing so newlines return to column 0 (input echo

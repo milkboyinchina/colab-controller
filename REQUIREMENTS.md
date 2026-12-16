@@ -539,7 +539,9 @@ UI `tui.py` / `colabctl app`.
   (Preflight, Provisioning VM, Runtime, Profile, Bootstrapping, Waiting for
   engine, Tunnel, Supervisor), the plan-specific cold-start estimate, and the
   engine timeout. On an interactive non-dumb TTY the current step line updates
-  with an ASCII spinner and `elapsed / max` time; non-TTY/plain output prints
+  with an ASCII spinner and `elapsed / timeout` time (the displayed timeout is
+  `HEALTH_TIMEOUT`; the thin client keeps an extra 15-minute grace margin
+  before its own hard timeout); non-TTY/plain output prints
   step lines without carriage-return animation. `--verbose` prints every
   journal step with `+m:ss` timestamps and no spinner; combining `--verbose`
   with `--json-events` is a usage error. Engine-health wait emits an initial

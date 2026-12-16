@@ -318,6 +318,8 @@ class ThinClientAndArbiterTests(LifecycleBase):
         text = out.getvalue()
         self.assertIn("\r", text)
         self.assertRegex(text, r"\[[|/\\-]\] \d+:\d\d / \d+:\d\d")
+        self.assertIn("/ 45:00", text)
+        self.assertNotIn("1:00:00", text)
         self.assertIn("Provisioning VM: fake slow provisioning", text)
         self.assertIn("ready: http://127.0.0.1:18081/v1", text)
 

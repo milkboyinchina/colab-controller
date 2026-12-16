@@ -367,8 +367,10 @@ $EDITOR colab.env            # optional: GPU (T4/L4), budget, a different tier
 
 `start`/`up` shows the current lifecycle step (Preflight, Provisioning VM,
 Runtime, Profile, Bootstrapping, Waiting for engine, Tunnel, Supervisor), the
-cold-start estimate for your plan, and elapsed/max wait time; on an interactive
-terminal the current step line has an ASCII spinner. `Waiting for engine`
+cold-start estimate for your plan, and elapsed / timeout wait time (the
+spinner's timeout is `HEALTH_TIMEOUT`; the thin client keeps an extra 15-minute
+grace margin); on an interactive terminal the current step line has an ASCII
+spinner. `Waiting for engine`
 updates about once a minute during the long model download and setup.
 `--verbose` prints every step with `+m:ss` timestamps and no spinner for
 logs/pipes; `--json-events` remains the machine-readable JSONL contract.
