@@ -470,6 +470,14 @@ UI `tui.py` / `colabctl app`.
   `errors` and `poll`; it exits 0 whenever a valid document is emitted, including
   `STOPPED`. Live status polls coalesce through `state/status_poll.lock` and
   `state/status_cache.json` (mode 0600) so slow Colab calls cannot overlap.
+- **Config validation bounds:** `setup`/`config set`/preflight validate
+  `POLY_CONTEXT`/`FREE_CONTEXT` 1024–1048576, `IDLE_MIN` 0–10080,
+  `MAX_SESSION_MIN` 1–10080 and `>= IDLE_MIN` when idle is enabled,
+  `WATCH_POLL` 5–600 s, `UNREACHABLE_STOP_MIN` 1–1440 min, `HEALTH_TIMEOUT`
+  120–7200 s, `PRO_MIN_RAM_GB` 4–1024, `TUNNEL_PORT` 1024–65535, `POLY_KV` in
+  the engine allowlist, and safe absolute `COLAB_PROJECT`/`POLY_DATA` paths
+  (not `/` or `/content`, no `..`). Interactive setup re-prompts for invalid
+  budget/cap values and warns on paid cost for disabled idle or >24 h caps.
 - **Ledger settlement reconciliation:** paid ledger rows are
   written as `settlement: pending` with `balance_start`/`balance_end_seen` and
   provisional `cu_used` (marked `*` in `ledger.md`); `cost`, `down`, and

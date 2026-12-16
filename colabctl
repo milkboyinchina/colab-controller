@@ -696,11 +696,50 @@ def cfg_int(cfg: dict, key: str) -> int:
         fail("CONFIG_INVALID", f"{key}={raw!r} is not an integer")
 
 
-def cfg_int_min(cfg: dict, key: str, minimum: int) -> int:
+ALLOWED_KV = {"int8", "q4_0", "k8v4", "fp16", "q8_0", "int8k", "fp8",
+              "nvfp4", "fp4"}
+
+CFG_INT_RANGES = {
+    "POLY_CONTEXT": (1024, 1048576),
+    "FREE_CONTEXT": (1024, 1048576),
+    "PRO_MIN_RAM_GB": (4, 1024),
+    "IDLE_MIN": (0, 10080),
+    "MAX_SESSION_MIN": (1, 10080),
+    "WATCH_POLL": (5, 600),
+    "UNREACHABLE_STOP_MIN": (1, 1440),
+    "HEALTH_TIMEOUT": (120, 7200),
+}
+
+
+def cfg_int_range(cfg: dict, key: str, low: int, high: "int | None" = None) -> int:
     value = cfg_int(cfg, key)
-    if value < minimum:
-        fail("CONFIG_INVALID", f"{key} must be >= {minimum}, got {value}")
+    if value < low or (high is not None and value > high):
+        bound = f">= {low}" if high is None else f"{low}-{high}"
+        fail("CONFIG_INVALID", f"{key} must be {bound}, got {value}")
     return value
+
+
+def cfg_int_min(cfg: dict, key: str, minimum: int) -> int:
+    return cfg_int_range(cfg, key, minimum, None)
+
+
+def cfg_supervision_caps(cfg: dict) -> tuple:
+    idle = cfg_int_range(cfg, "IDLE_MIN", *CFG_INT_RANGES["IDLE_MIN"])
+    wall = cfg_int_range(cfg, "MAX_SESSION_MIN", *CFG_INT_RANGES["MAX_SESSION_MIN"])
+    if idle > 0 and idle > wall:
+        fail("CONFIG_INVALID",
+             f"IDLE_MIN ({idle}) must not exceed MAX_SESSION_MIN ({wall})")
+    return idle, wall
+
+
+def cfg_safe_abs_path(cfg: dict, key: str) -> str:
+    path = cfg_str(cfg, key).strip()
+    if (not path.startswith("/") or path.rstrip("/") in ("", "/content") or
+            ".." in path.split("/")):
+        fail("CONFIG_INVALID",
+             f"{key} must be a safe absolute path (not / or /content, "
+             "and without '..' segments)")
+    return path
 
 
 def cfg_bool(cfg: dict, key: str) -> bool:
@@ -2517,10 +2556,11 @@ class Session:
         for binary in ("colab", "ssh", "ssh-keygen"):
             if not have(binary):
                 fail("MISSING_CLI", f"{binary} is not on PATH")
-        if cfg_int(cfg, "TUNNEL_PORT") == FORBIDDEN_PORT:
+        tunnel_port = cfg_int_range(cfg, "TUNNEL_PORT", 1024, 65535)
+        if tunnel_port == FORBIDDEN_PORT:
             fail("PORT_BUSY", "TUNNEL_PORT=8080 is taken by Colab's node process")
-        if not Path(cfg_str(cfg, "COLAB_PROJECT")).is_absolute():
-            fail("CONFIG_INVALID", "COLAB_PROJECT must be an absolute path")
+        cfg_safe_abs_path(cfg, "COLAB_PROJECT")
+        cfg_safe_abs_path(cfg, "POLY_DATA")
         family = cfg_str(cfg, "POLY_FAMILY")
         model = cfg_str(cfg, "POLY_MODEL")
         if known := KNOWN_MODELS.get(family):
@@ -2528,11 +2568,14 @@ class Session:
                 fail("MODEL_MISMATCH",
                      f"{model!r} is not a known tier for {family!r}; "
                      f"see `colabctl models {family}`")
-        cfg_int_min(cfg, "IDLE_MIN", 0)
-        cfg_int_min(cfg, "MAX_SESSION_MIN", 1)
-        cfg_int(cfg, "WATCH_POLL")
-        cfg_int(cfg, "HEALTH_TIMEOUT")
-        cfg_int(cfg, "PRO_MIN_RAM_GB")
+        if cfg_str(cfg, "POLY_KV") not in ALLOWED_KV:
+            fail("CONFIG_INVALID",
+                 f"POLY_KV must be one of: {', '.join(sorted(ALLOWED_KV))}")
+        cfg_supervision_caps(cfg)
+        for key in ("POLY_CONTEXT", "FREE_CONTEXT", "WATCH_POLL",
+                    "UNREACHABLE_STOP_MIN", "HEALTH_TIMEOUT",
+                    "PRO_MIN_RAM_GB"):
+            cfg_int_range(cfg, key, *CFG_INT_RANGES[key])
         port_of(cfg, "POLY_PORT")
         self.identity = ssh_identity(cfg, create=True)
         if not port_free(self.tunnel_port) and not tunnel_pid(cfg):
@@ -2794,8 +2837,7 @@ def write_supervisor_state(cfg: dict, started_at: int, last_activity_at: int,
                            requests=None, phase: str = "supervising",
                            pid: "int | None" = None) -> dict:
     """Persist supervisor heartbeat + authoritative deadlines (mode 0600)."""
-    idle_min = cfg_int_min(cfg, "IDLE_MIN", 0)
-    max_session = cfg_int_min(cfg, "MAX_SESSION_MIN", 1)
+    idle_min, max_session = cfg_supervision_caps(cfg)
     now = time.time()
     payload = {
         "schema_version": SCHEMA_VERSION,
@@ -2906,11 +2948,11 @@ def cmd_watch(args) -> int:
         return 0
 
     cfg = load_cfg()
-    idle_min = cfg_int_min(cfg, "IDLE_MIN", 0)
-    max_session = cfg_int_min(cfg, "MAX_SESSION_MIN", 1)
-    poll = cfg_int(cfg, "WATCH_POLL")
-    unreachable_stop = cfg_int(cfg, "UNREACHABLE_STOP_MIN")
-    tunnel_port = cfg_int(cfg, "TUNNEL_PORT")
+    idle_min, max_session = cfg_supervision_caps(cfg)
+    poll = cfg_int_range(cfg, "WATCH_POLL", *CFG_INT_RANGES["WATCH_POLL"])
+    unreachable_stop = cfg_int_range(
+        cfg, "UNREACHABLE_STOP_MIN", *CFG_INT_RANGES["UNREACHABLE_STOP_MIN"])
+    tunnel_port = cfg_int_range(cfg, "TUNNEL_PORT", 1024, 65535)
     session = cfg_str(cfg, "COLAB_SESSION")
 
     write_state("watch.pid", os.getpid())
@@ -2956,7 +2998,8 @@ def cmd_watch(args) -> int:
                     ensure_tunnel(cfg)
                 if unreachable_since is None:
                     unreachable_since = now
-                elif not paused() and (now - unreachable_since) / 60.0 >= unreachable_stop:
+                elif (unreachable_stop > 0 and not paused() and
+                      (now - unreachable_since) / 60.0 >= unreachable_stop):
                     info(f"engine unreachable for {unreachable_stop}m; stopping")
                     return supervisor_request_stop("watch_unreachable")
                 time.sleep(poll)
@@ -5423,29 +5466,45 @@ def cmd_doctor(args) -> int:
             check(False, "POLY_PORT parses", f"{poly_raw!r} is not an integer or 'auto'")
 
     try:
-        tport = cfg_int(cfg, "TUNNEL_PORT")
+        tport = cfg_int_range(cfg, "TUNNEL_PORT", 1024, 65535)
         busy = not port_free(tport)
         check(not busy or bool(tunnel_pid(cfg)), f"TUNNEL_PORT {tport}",
               "free" if not busy else "in use by our tunnel")
     except SystemExit:
-        check(False, "TUNNEL_PORT parses")
+        check(False, "TUNNEL_PORT 1024-65535")
 
     for key in ("IDLE_MIN", "MAX_SESSION_MIN", "WATCH_POLL",
                 "HEALTH_TIMEOUT", "PRO_MIN_RAM_GB", "UNREACHABLE_STOP_MIN"):
+        low, high = CFG_INT_RANGES[key]
         try:
-            value = cfg_int(cfg, key)
-            if key == "IDLE_MIN":
-                check(value >= 0, "IDLE_MIN >= 0", str(value))
-            elif key == "MAX_SESSION_MIN":
-                check(value >= 1, "MAX_SESSION_MIN >= 1", str(value))
-            else:
-                check(True, f"{key} parses", str(value))
+            value = cfg_int_range(cfg, key, low, high)
+            check(True, f"{key} {low}-{high}", str(value))
         except SystemExit:
-            check(False, f"{key} parses")
+            check(False, f"{key} {low}-{high}")
+    try:
+        cfg_supervision_caps(cfg)
+        check(True, "IDLE_MIN/MAX_SESSION_MIN order")
+    except SystemExit:
+        check(False, "IDLE_MIN/MAX_SESSION_MIN order")
+    for key in ("POLY_CONTEXT", "FREE_CONTEXT"):
+        low, high = CFG_INT_RANGES[key]
+        try:
+            value = cfg_int_range(cfg, key, low, high)
+            check(True, f"{key} {low}-{high}", str(value))
+        except SystemExit:
+            check(False, f"{key} {low}-{high}")
+    for key in ("COLAB_PROJECT", "POLY_DATA"):
+        try:
+            cfg_safe_abs_path(cfg, key)
+            check(True, key, "safe absolute path")
+        except SystemExit:
+            check(False, key, "must be a safe absolute path")
 
     family = cfg_str(cfg, "POLY_FAMILY")
     model = cfg_str(cfg, "POLY_MODEL")
     check(bool(family) and bool(model), "POLY_FAMILY / POLY_MODEL set")
+    check(cfg_str(cfg, "POLY_KV") in ALLOWED_KV, "POLY_KV valid",
+          cfg_str(cfg, "POLY_KV"))
     if family in KNOWN_MODELS:
         check(model in KNOWN_MODELS[family], f"POLY_MODEL valid for {family}",
               model if model in KNOWN_MODELS[family] else f"{model} (see `colabctl models {family}`)")

@@ -22,6 +22,12 @@ own additive `schema_version`.
   budget stops it, and a Free-shaped profile on a metered account has no local
   CU budget gate. Status/JSON/TUI display idle stop disabled with wall-cap-only
   time left.
+- Closed remaining config validation gaps in setup/config/preflight: bounds for
+  contexts, RAM threshold, caps (≤ 10080 min; `IDLE_MIN <= MAX_SESSION_MIN`),
+  poll/health/unreachable timers, `TUNNEL_PORT >= 1024`, safe
+  `COLAB_PROJECT`/`POLY_DATA` paths, and `POLY_KV` engine allowlist;
+  interactive re-prompts for invalid custom budget/soft-hard/cap values;
+  long (>24 h) cap paid-cost and overlapping `POLY_PORT`/`TUNNEL_PORT` warnings.
 
 ### Documentation
 

@@ -460,6 +460,16 @@ Five settings are traps; the example comments each one:
 | `OVERRIDE_SHA256` | An override with no resolvable checksum is **refused**, not silently accepted. |
 | `TUNNEL_PORT` | Fixed on purpose: rendered client configs point at it. If it is busy, `up` fails rather than moving it. |
 
+`setup`, `config set` and preflight validate bounds: `POLY_CONTEXT`/`FREE_CONTEXT`
+1024–1048576; `IDLE_MIN` 0–10080 (`0` = no idle stop); `MAX_SESSION_MIN`
+1–10080 and at least `IDLE_MIN` when idle stop is enabled; `WATCH_POLL` 5–600
+seconds; `UNREACHABLE_STOP_MIN` 1–1440 minutes; `HEALTH_TIMEOUT` 120–7200
+seconds; `PRO_MIN_RAM_GB` 4–1024; `TUNNEL_PORT` 1024–65535; `POLY_KV` one of
+the engine cache types; `COLAB_PROJECT`/`POLY_DATA` safe absolute paths (not
+`/` or `/content`, no `..` segments). Interactive setup re-asks immediately for
+invalid custom budget or cap values, and reviews warn about paid cost for long
+caps (`>24 h`) or a disabled idle stop.
+
 ### SSH key
 
 `colabctl` generates a **dedicated** key at `~/.ssh/colabctl_ed25519` on first

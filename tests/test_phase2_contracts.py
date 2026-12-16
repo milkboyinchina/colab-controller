@@ -483,12 +483,38 @@ class ErrorMappingTests(BaseCase):
 
     def test_preflight_rejects_wall_cap_zero_and_negative_idle(self):
         cases = (
-            (self.cfg(MAX_SESSION_MIN="0"), "MAX_SESSION_MIN must be >= 1, got 0"),
-            (self.cfg(IDLE_MIN="-1"), "IDLE_MIN must be >= 0, got -1"),
+            (self.cfg(MAX_SESSION_MIN="0"), "MAX_SESSION_MIN must be 1-10080, got 0"),
+            (self.cfg(IDLE_MIN="-1"), "IDLE_MIN must be 0-10080, got -1"),
         )
         for cfg, expected in cases:
             with self.subTest(expected=expected):
                 sess = self.mod.Session(cfg)
+                with mock.patch.object(self.mod, "have", return_value=True), \
+                        mock.patch.object(self.mod, "port_free", return_value=True), \
+                        mock.patch.object(self.mod, "tunnel_pid", return_value=None):
+                    with self.assertRaises(self.mod.ColabctlError) as ctx:
+                        sess.preflight()
+                self.assertEqual(ctx.exception.error_code, "CONFIG_INVALID")
+                self.assertIn(expected, ctx.exception.detail)
+
+    def test_preflight_enforces_new_config_bounds_and_safe_paths(self):
+        cases = (
+            ({"IDLE_MIN": "600", "MAX_SESSION_MIN": "300"},
+             "IDLE_MIN (600) must not exceed MAX_SESSION_MIN (300)"),
+            ({"WATCH_POLL": "1"}, "WATCH_POLL must be 5-600, got 1"),
+            ({"HEALTH_TIMEOUT": "30"}, "HEALTH_TIMEOUT must be 120-7200, got 30"),
+            ({"PRO_MIN_RAM_GB": "1"}, "PRO_MIN_RAM_GB must be 4-1024, got 1"),
+            ({"UNREACHABLE_STOP_MIN": "0"},
+             "UNREACHABLE_STOP_MIN must be 1-1440, got 0"),
+            ({"POLY_CONTEXT": "512"}, "POLY_CONTEXT must be 1024-1048576, got 512"),
+            ({"TUNNEL_PORT": "80"}, "TUNNEL_PORT must be 1024-65535, got 80"),
+            ({"COLAB_PROJECT": "/"}, "COLAB_PROJECT must be a safe absolute path"),
+            ({"POLY_DATA": "/content/../etc"},
+             "POLY_DATA must be a safe absolute path"),
+        )
+        for updates, expected in cases:
+            with self.subTest(expected=expected):
+                sess = self.mod.Session(self.cfg(**updates))
                 with mock.patch.object(self.mod, "have", return_value=True), \
                         mock.patch.object(self.mod, "port_free", return_value=True), \
                         mock.patch.object(self.mod, "tunnel_pid", return_value=None):

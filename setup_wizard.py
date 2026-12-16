@@ -47,17 +47,21 @@ BOOL_KEYS = {
 }
 
 INT_RULES = {
-    "POLY_CONTEXT": (1, None),
-    "FREE_CONTEXT": (1, None),
-    "PRO_MIN_RAM_GB": (1, None),
+    "POLY_CONTEXT": (1024, 1048576),
+    "FREE_CONTEXT": (1024, 1048576),
+    "PRO_MIN_RAM_GB": (4, 1024),
     "CU_BUDGET_SOFT": (0, None),
     "CU_BUDGET_HARD": (1, None),
-    "IDLE_MIN": (0, None),
-    "MAX_SESSION_MIN": (1, None),
-    "WATCH_POLL": (1, None),
-    "UNREACHABLE_STOP_MIN": (0, None),
-    "HEALTH_TIMEOUT": (1, None),
+    "IDLE_MIN": (0, 10080),
+    "MAX_SESSION_MIN": (1, 10080),
+    "WATCH_POLL": (5, 600),
+    "UNREACHABLE_STOP_MIN": (1, 1440),
+    "HEALTH_TIMEOUT": (120, 7200),
 }
+
+# Keep in sync with remote/patch_config.py ALLOWED_KV.
+ALLOWED_KV = {"int8", "q4_0", "k8v4", "fp16", "q8_0", "int8k", "fp8",
+              "nvfp4", "fp4"}
 
 KNOWN_MODELS = {
     "qwen4": ["UD-IQ2_XS", "UD-Q2_K_XL", "UD-Q3_K_XL", "UD-IQ4_XS",
@@ -249,8 +253,9 @@ def validate_config_value(key: str, value, known_keys=None) -> str:
         if not re.fullmatch(r"\d+", raw.strip()):
             raise SetupError(f"TUNNEL_PORT must be a port number, got {raw!r}")
         port = int(raw.strip())
-        if not 1 <= port <= 65535:
-            raise SetupError(f"TUNNEL_PORT must be 1-65535, got {port}")
+        if not 1024 <= port <= 65535:
+            raise SetupError(
+                f"TUNNEL_PORT must be 1024-65535 (non-root local listener), got {port}")
         if port == 8080:
             raise SetupError("TUNNEL_PORT=8080 is taken by Colab's node process")
         return str(port)
@@ -281,8 +286,9 @@ def validate_config_value(key: str, value, known_keys=None) -> str:
 
     if key == "POLY_KV":
         kv = raw.strip()
-        if not kv or not re.fullmatch(r"[A-Za-z0-9._-]+", kv):
-            raise SetupError(f"POLY_KV must be a cache type token, got {raw!r}")
+        if kv not in ALLOWED_KV:
+            raise SetupError(
+                f"POLY_KV must be one of: {', '.join(sorted(ALLOWED_KV))}")
         return kv
 
     if key == "POLY_MTP":
@@ -301,6 +307,10 @@ def validate_config_value(key: str, value, known_keys=None) -> str:
         path = raw.strip()
         if not path.startswith("/"):
             raise SetupError(f"{key} must be an absolute path")
+        if path.rstrip("/") in ("", "/content") or ".." in path.split("/"):
+            raise SetupError(
+                f"{key} must be a safe absolute path (not / or /content, "
+                "and without '..' segments)")
         return path
 
     if key == "COLAB_SESSION":
@@ -334,6 +344,13 @@ def validate_env_values(values: dict, known_keys=None) -> None:
     if "CU_BUDGET_SOFT" in normalized and "CU_BUDGET_HARD" in normalized:
         if int(normalized["CU_BUDGET_SOFT"]) > int(normalized["CU_BUDGET_HARD"]):
             raise SetupError("CU_BUDGET_SOFT must not exceed CU_BUDGET_HARD")
+    if "IDLE_MIN" in normalized and "MAX_SESSION_MIN" in normalized:
+        idle = int(normalized["IDLE_MIN"])
+        wall = int(normalized["MAX_SESSION_MIN"])
+        if idle > 0 and idle > wall:
+            raise SetupError(
+                "IDLE_MIN must not exceed MAX_SESSION_MIN "
+                "(idle cap could never trigger before the wall cap)")
     if "POLY_FAMILY" in normalized and "POLY_MODEL" in normalized:
         family, model = normalized["POLY_FAMILY"], normalized["POLY_MODEL"]
         if family in KNOWN_MODELS and model not in KNOWN_MODELS[family]:
@@ -1406,19 +1423,35 @@ def collect_selection(paths, cfg, args, detection: dict, interactive: bool = Tru
 
         if budget_arg == "custom":
             if interactive and soft_arg is None:
-                ans = _choose(f"Soft threshold in CU (default {defaults['soft']}): ",
-                              str(defaults["soft"]), reader, out)
-                try:
-                    soft_arg = int(ans)
-                except ValueError as exc:
-                    raise SetupError("soft threshold must be an integer") from exc
+                while True:
+                    ans = _choose(f"Soft threshold in CU (default {defaults['soft']}): ",
+                                  str(defaults["soft"]), reader, out)
+                    try:
+                        soft_arg = int(ans)
+                    except ValueError:
+                        print("  Soft threshold must be an integer >= 0.", file=out)
+                        continue
+                    if soft_arg < 0:
+                        print("  Soft threshold must be >= 0.", file=out)
+                        continue
+                    break
             if interactive and hard_arg is None:
-                ans = _choose(f"Hard threshold in CU (default {defaults['hard']}): ",
-                              str(defaults["hard"]), reader, out)
-                try:
-                    hard_arg = int(ans)
-                except ValueError as exc:
-                    raise SetupError("hard threshold must be an integer") from exc
+                while True:
+                    ans = _choose(f"Hard threshold in CU (default {defaults['hard']}): ",
+                                  str(defaults["hard"]), reader, out)
+                    try:
+                        hard_arg = int(ans)
+                    except ValueError:
+                        print("  Hard threshold must be an integer >= 1.", file=out)
+                        continue
+                    if hard_arg < 1:
+                        print("  Hard threshold must be >= 1.", file=out)
+                        continue
+                    if soft_arg is not None and soft_arg > hard_arg:
+                        print(f"  Hard threshold must be >= soft threshold "
+                              f"({soft_arg} CU).", file=out)
+                        continue
+                    break
             soft = int(soft_arg if soft_arg is not None else defaults["soft"])
             hard = int(hard_arg if hard_arg is not None else defaults["hard"])
             budget_name = "custom"
@@ -1435,7 +1468,7 @@ def collect_selection(paths, cfg, args, detection: dict, interactive: bool = Tru
     if interactive:
         if idle_arg is None:
             print("  Idle cap: stop the session after this many minutes with no "
-                  "requests; 0 = no idle stop.", file=out)
+                  "requests; 0 = no idle stop (max 10080).", file=out)
             while True:
                 ans = _choose(f"Idle cap in minutes (default {defaults['idle_min']}): ",
                               str(defaults["idle_min"]), reader, out)
@@ -1445,14 +1478,15 @@ def collect_selection(paths, cfg, args, detection: dict, interactive: bool = Tru
                     print("  Idle cap must be an integer >= 0 (0 = no idle stop).",
                           file=out)
                     continue
-                if idle_arg < 0:
-                    print("  Idle cap must be 0 (no idle stop) or a positive "
-                          "number of minutes.", file=out)
+                if idle_arg < 0 or idle_arg > 10080:
+                    print("  Idle cap must be 0 (no idle stop) or 1-10080 "
+                          "minutes.", file=out)
                     continue
                 break
+        idle_min = int(idle_arg if idle_arg is not None else defaults["idle_min"])
         if wall_arg is None:
             print("  Wall cap: maximum session duration in minutes, even while "
-                  "requests keep arriving (required, minimum 1).", file=out)
+                  "requests keep arriving (required, 1-10080).", file=out)
             while True:
                 ans = _choose(f"Wall cap in minutes (default {defaults['max_session_min']}): ",
                               str(defaults["max_session_min"]), reader, out)
@@ -1464,6 +1498,15 @@ def collect_selection(paths, cfg, args, detection: dict, interactive: bool = Tru
                 if wall_arg < 1:
                     print("  Wall cap must be at least 1 minute (0 is not "
                           "allowed; the wall cap cannot be disabled).", file=out)
+                    continue
+                if wall_arg > 10080:
+                    print("  Wall cap must be at most 10080 minutes (7 days).",
+                          file=out)
+                    continue
+                if idle_min > 0 and wall_arg < idle_min:
+                    print(f"  Wall cap must be at least the idle cap ({idle_min} "
+                          "min); shorten the idle cap or enter a larger wall cap.",
+                          file=out)
                     continue
                 break
         if autostart is None:
@@ -1486,6 +1529,16 @@ def collect_selection(paths, cfg, args, detection: dict, interactive: bool = Tru
             print(f"  Warning: no idle stop — this paid {gpu} session can keep "
                   f"consuming compute units while idle until the wall cap ({wall_min} min) "
                   "or the hard budget threshold stops it; use Stop when done.", file=out)
+    if interactive and (wall_min > 1440 or idle_min > 1440):
+        if free:
+            print("  Warning: long cap (over 24 h) — if your Colab account is "
+                  "metered, the session can keep billing until the cap or you Stop.",
+                  file=out)
+        else:
+            print(f"  Warning: long cap (over 24 h; idle {idle_min} min / wall "
+                  f"{wall_min} min) — this paid {gpu} session can keep consuming "
+                  "compute units until the cap or hard budget threshold; use Stop "
+                  "when done.", file=out)
 
     return {
         "plan": plan,
@@ -1635,6 +1688,26 @@ def build_review(paths, cfg, selection: dict, updates: dict,
                 "can keep consuming compute units while idle until the wall cap "
                 f"({selection['max_session_min']} min) or hard budget threshold "
                 "stops it. Check cost/time-left and Stop when done.")
+    if selection["max_session_min"] > 1440 or selection["idle_min"] > 1440:
+        if selection["free"]:
+            warnings.append(
+                f"Long cap (over 24 h; idle {selection['idle_min']} min / wall "
+                f"{selection['max_session_min']} min): if your Colab account is "
+                "metered, the session can keep billing until the cap or you Stop.")
+        else:
+            warnings.append(
+                f"Long cap (over 24 h; idle {selection['idle_min']} min / wall "
+                f"{selection['max_session_min']} min): this paid {selection['gpu']} "
+                "session can keep consuming compute units until the cap or hard "
+                "budget threshold; check cost/time-left and Stop when done.")
+    # Warn when POLY_PORT and TUNNEL_PORT overlap numerically (different hosts,
+    # but often a copy/paste mistake).
+    poly_port = str(cfg.get("POLY_PORT", "")).strip()
+    tunnel_port = str(cfg.get("TUNNEL_PORT", "")).strip()
+    if poly_port.isdigit() and tunnel_port.isdigit() and poly_port == tunnel_port:
+        warnings.append(
+            f"POLY_PORT and TUNNEL_PORT are both {poly_port} (remote VM vs local "
+            "host; verify this is intentional).")
     warnings.append("CLEANUP_ON_FAILURE=true is enabled for wizard-written configs: Start failures use the same verified teardown (manual colab.env.example default stays false).")
     return {
         "plan": selection["plan_label"],

@@ -182,6 +182,19 @@ class WriterTests(unittest.TestCase):
             {"IDLE_MIN": "zero"},
             {"MAX_SESSION_MIN": "0"},
             {"IDLE_MIN": "-1"},
+            {"IDLE_MIN": "20000"},
+            {"MAX_SESSION_MIN": "20000"},
+            {"IDLE_MIN": "600", "MAX_SESSION_MIN": "300"},
+            {"WATCH_POLL": "1"},
+            {"UNREACHABLE_STOP_MIN": "0"},
+            {"HEALTH_TIMEOUT": "30"},
+            {"PRO_MIN_RAM_GB": "1"},
+            {"POLY_CONTEXT": "512"},
+            {"TUNNEL_PORT": "80"},
+            {"POLY_KV": "bogus"},
+            {"COLAB_PROJECT": "/"},
+            {"COLAB_PROJECT": "/content"},
+            {"POLY_DATA": "/content/../etc"},
         ]
         for updates in bad_updates:
             with self.subTest(updates=updates):
@@ -589,8 +602,8 @@ class SetupCliTests(unittest.TestCase):
         self.assertIn("TIER: auto -> pro", out)
         self.assertIn("CU_BUDGET_HARD: 40 -> 10", out)
         self.assertIn("Not a guaranteed account cap".lower(), out.lower())
-        self.assertIn("Idle cap: stop the session after this many minutes with no requests; 0 = no idle stop.", out)
-        self.assertIn("Wall cap: maximum session duration in minutes, even while requests keep arriving (required, minimum 1).", out)
+        self.assertIn("Idle cap: stop the session after this many minutes with no requests; 0 = no idle stop (max 10080).", out)
+        self.assertIn("Wall cap: maximum session duration in minutes, even while requests keep arriving (required, 1-10080).", out)
         self.assertIn("Idle cap:      30 min (stop after no requests)", out)
         self.assertIn("Wall cap:      180 min (maximum session duration)", out)
         self.assertIn("Change caps later: ./colabctl config set "
@@ -673,7 +686,7 @@ class SetupCliTests(unittest.TestCase):
              "--max-session-min", "0", "--no-autostart"],
             detection=prepared_detection())
         self.assertNotEqual(code, 0)
-        self.assertIn("MAX_SESSION_MIN must be >= 1", err)
+        self.assertIn("MAX_SESSION_MIN must be 1-10080", err)
 
     def test_interactive_wall_zero_reprompts_until_valid(self):
         answers = ["2", "1", "", "0", "120", "n", "n"]
@@ -686,13 +699,39 @@ class SetupCliTests(unittest.TestCase):
         self.assertIn("Wall cap:      120 min", out)
         self.assertFalse((self.root / "colab.env").exists())
 
+    def test_cap_bounds_and_order_reprompt(self):
+        answers = ["2", "1", "20000", "600", "300", "20000", "10080", "n", "n"]
+        code, out, err = self.run_cli(
+            ["setup"], answers=answers, detection=prepared_detection())
+        self.assertEqual(code, 0, err)
+        self.assertIn("Idle cap must be 0 (no idle stop) or 1-10080 minutes.",
+                      out)
+        self.assertIn("Wall cap must be at least the idle cap (600 min)", out)
+        self.assertIn("Wall cap must be at most 10080 minutes (7 days).", out)
+        self.assertIn("Warning: long cap (over 24 h; idle 600 min / wall 10080 min)",
+                      out)
+        self.assertIn("Wall cap:      10080 min", out)
+        self.assertFalse((self.root / "colab.env").exists())
+
+    def test_custom_budget_reprompts_negative_and_hard_below_soft(self):
+        answers = ["2", "3", "bad", "-1", "20", "0", "10", "60", "", "n", "n"]
+        code, out, err = self.run_cli(
+            ["setup"], answers=answers, detection=prepared_detection())
+        self.assertEqual(code, 0, err)
+        self.assertIn("Soft threshold must be an integer >= 0.", out)
+        self.assertIn("Soft threshold must be >= 0.", out)
+        self.assertIn("Hard threshold must be >= 1.", out)
+        self.assertIn("Hard threshold must be >= soft threshold (20 CU).", out)
+        self.assertIn("Budget choice: Custom — 60 CU hard / 20 CU soft", out)
+        self.assertFalse((self.root / "colab.env").exists())
+
     def test_interactive_idle_negative_and_invalid_require_reentry(self):
         answers = ["2", "1", "-5", "bad", "30", "120", "n", "n"]
         code, out, err = self.run_cli(
             ["setup"], answers=answers, detection=prepared_detection())
         self.assertEqual(code, 0, err)
-        self.assertIn("Idle cap must be 0 (no idle stop) or a positive number "
-                      "of minutes.", out)
+        self.assertIn("Idle cap must be 0 (no idle stop) or 1-10080 minutes.",
+                      out)
         self.assertIn("Idle cap must be an integer >= 0 (0 = no idle stop).", out)
         self.assertIn("Idle cap:      30 min (stop after no requests)", out)
         self.assertFalse((self.root / "colab.env").exists())
@@ -825,6 +864,44 @@ class ConfigCliTests(unittest.TestCase):
         values = sw.parse_env_text(self.mod.ENV_FILE.read_text(encoding="utf-8"))[0]
         self.assertEqual(values["TIER"], "free")
         self.assertIn("# colabctl configuration", self.mod.ENV_FILE.read_text(encoding="utf-8"))
+
+    def test_config_set_validates_cross_field_and_new_bounds(self):
+        self.mod.ENV_FILE.write_text(
+            (REPO / "colab.env.example").read_text(encoding="utf-8"),
+            encoding="utf-8")
+        for bad in (
+            "POLY_MODEL=UD-IQ3_XXS",       # not valid for qwen4
+            "MAX_SESSION_MIN=20000",
+            "WATCH_POLL=1",
+            "POLY_KV=bogus",
+            "POLY_CONTEXT=512",
+            "UNREACHABLE_STOP_MIN=0",
+            "HEALTH_TIMEOUT=30",
+        ):
+            with self.subTest(bad=bad):
+                code, out, err = self.run_main(["config", "set", bad])
+                self.assertNotEqual(code, 0)
+                self.assertIn("ERROR", err)
+        self.assertEqual(sw.validate_config_value("TUNNEL_PORT", "19000"),
+                         "19000")
+        with self.assertRaises(sw.SetupError):
+            sw.validate_config_value("TUNNEL_PORT", "80")
+        for key, value in (("COLAB_PROJECT", "/content"),
+                           ("POLY_DATA", "/content/../etc")):
+            with self.assertRaises(sw.SetupError):
+                sw.validate_config_value(key, value)
+        code, out, err = self.run_main(
+            ["config", "set", "POLY_MODEL=UD-Q3_K_XL", "POLY_KV=q4_0",
+             "WATCH_POLL=30"])
+        self.assertEqual(code, 0, err)
+        values = sw.parse_env_text(self.mod.ENV_FILE.read_text(encoding="utf-8"))[0]
+        self.assertEqual(values["POLY_MODEL"], "UD-Q3_K_XL")
+        self.assertEqual(values["POLY_KV"], "q4_0")
+        self.assertEqual(values["WATCH_POLL"], "30")
+        code, out, err = self.run_main(
+            ["config", "set", "IDLE_MIN=600", "MAX_SESSION_MIN=300"])
+        self.assertNotEqual(code, 0)
+        self.assertIn("IDLE_MIN must not exceed MAX_SESSION_MIN", err)
 
 
 class StartAliasSafetyTests(unittest.TestCase):
