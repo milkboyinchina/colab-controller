@@ -15,6 +15,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import termios
+import threading
 import unittest
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
@@ -325,6 +327,69 @@ class BudgetSpendTests(unittest.TestCase):
             input_fn=lambda _p: "y", out=out))
         self.assertIn("L4", out.getvalue())
 
+    def test_model_catalog_covers_known_models_and_gpu_costs(self):
+        paid_pairs = {(e["family"], e["model"])
+                      for e in sw.PAID_MODEL_CHOICES}
+        known_pairs = {(fam, model) for fam, models in sw.KNOWN_MODELS.items()
+                       for model in models}
+        self.assertEqual(paid_pairs, known_pairs)
+        self.assertEqual(len(paid_pairs), len(sw.PAID_MODEL_CHOICES))
+        free_pairs = {(e["family"], e["model"])
+                      for e in sw.FREE_MODEL_CHOICES}
+        self.assertEqual(free_pairs, {("inkling", "UD-Q2_K_XL")})
+        for entry in sw.PAID_MODEL_CHOICES + sw.FREE_MODEL_CHOICES:
+            for gpu in ("T4", "L4"):
+                self.assertGreaterEqual(sw._entry_context(entry, gpu), 1024)
+        t4 = sw.gpu_cost_text("T4")
+        l4 = sw.gpu_cost_text("L4")
+        self.assertIn("2.17 CU/hr", t4)
+        self.assertIn("4.6 h", t4)
+        self.assertIn("18.4 h", t4)
+        self.assertIn("2.72 CU/hr", l4)
+        self.assertIn("3.7 h", l4)
+        self.assertIn("14.7 h", l4)
+        self.assertIn("~5-8 min", t4)
+        self.assertNotEqual(t4, l4)
+
+    def test_plain_menu_fallback_number_id_and_invalid_reprompt(self):
+        options = [
+            {"id": "qwen4/UD-Q2_K_XL", "label": "qwen4 / UD-Q2_K_XL"},
+            {"id": "tiel/UD-IQ3_XXS", "label": "tiel / UD-IQ3_XXS"},
+        ]
+        out = io.StringIO()
+        answers = iter(["bogus", "2"])
+        idx = sw.interactive_menu(
+            "Pick:", options, default=0,
+            reader=lambda _p: next(answers), out=out)
+        self.assertEqual(idx, 1)
+        self.assertIn("Choose a number 1-2 or an option id", out.getvalue())
+        self.assertNotIn("\x1b[", out.getvalue())
+        out2 = io.StringIO()
+        idx2 = sw.interactive_menu(
+            "Pick:", options, default=0,
+            reader=lambda _p: "qwen4/UD-Q2_K_XL", out=out2)
+        self.assertEqual(idx2, 0)
+        out3 = io.StringIO()
+        idx3 = sw.interactive_menu(
+            "Pick:", options, default=1,
+            reader=lambda _p: "", out=out3)
+        self.assertEqual(idx3, 1)
+
+    def test_menu_plain_overrides_and_dumb_term(self):
+        class TtyStringIO(io.StringIO):
+            def isatty(self):
+                return True
+
+        stream = TtyStringIO()
+        self.assertTrue(sw._menu_enabled(stream, stream,
+                                         {"TERM": "xterm-256color"}))
+        self.assertFalse(sw._menu_enabled(stream, stream, {"TERM": "dumb"}))
+        self.assertFalse(sw._menu_enabled(stream, stream,
+                                          {"TERM": "xterm-256color",
+                                           "COLABCTL_PLAIN_MENU": "1"}))
+        self.assertFalse(sw._menu_enabled(io.StringIO(), io.StringIO(),
+                                          {"TERM": "xterm-256color"}))
+
 
 class AuthProbeTests(unittest.TestCase):
     def _env_with_fake_colab(self, tmp: Path):
@@ -596,7 +661,8 @@ class SetupCliTests(unittest.TestCase):
             encoding="utf-8")
         os.chmod(self.mod.ENV_FILE, 0o644)
         original = self.mod.ENV_FILE.read_bytes()
-        answers = ["2", "1", "", "", "n", "n"]  # paid T4, Light, defaults, no autostart, No
+        # Paid, T4, default model, Light, default caps, no autostart, No.
+        answers = ["2", "1", "", "1", "", "", "n", "n"]
         code, out, err = self.run_cli(["setup"], answers=answers,
                                       detection=prepared_detection())
         self.assertEqual(code, 0, err)
@@ -615,7 +681,7 @@ class SetupCliTests(unittest.TestCase):
         self.assertIn("Change caps later: ./colabctl config set "
                       "IDLE_MIN=45 MAX_SESSION_MIN=120", out)
 
-        answers = ["2", "1", "", "", "n", "y"]
+        answers = ["2", "1", "", "1", "", "", "n", "y"]
         code, out, err = self.run_cli(
             ["setup"], answers=answers, detection=prepared_detection(),
             probe=authenticated_result())
@@ -658,7 +724,7 @@ class SetupCliTests(unittest.TestCase):
             sw.validate_config_value("MAX_SESSION_MIN", "0")
 
         # Interactive: idle 0 + wall 120 prints the paid cost warning and review.
-        answers = ["2", "1", "0", "120", "n", "n"]
+        answers = ["2", "1", "", "1", "0", "120", "n", "n"]
         code, out, err = self.run_cli(
             ["setup"], answers=answers, detection=prepared_detection())
         self.assertEqual(code, 0, err)
@@ -707,7 +773,7 @@ class SetupCliTests(unittest.TestCase):
                       warnings)
         self.assertIn("cold start counts toward MAX_SESSION_MIN", warnings)
 
-        answers = ["1", "5", "6", "n", "n"]
+        answers = ["1", "", "5", "6", "n", "n"]
         code, out, err = self.run_cli(
             ["setup"], answers=answers, detection=prepared_detection())
         self.assertEqual(code, 0, err)
@@ -716,7 +782,7 @@ class SetupCliTests(unittest.TestCase):
         self.assertIn("~4-6 min Free-shaped", out)
 
     def test_interactive_wall_zero_reprompts_until_valid(self):
-        answers = ["2", "1", "", "0", "120", "n", "n"]
+        answers = ["2", "1", "", "1", "", "0", "120", "n", "n"]
         code, out, err = self.run_cli(
             ["setup"], answers=answers, detection=prepared_detection())
         self.assertEqual(code, 0, err)
@@ -727,7 +793,7 @@ class SetupCliTests(unittest.TestCase):
         self.assertFalse((self.root / "colab.env").exists())
 
     def test_cap_bounds_and_order_reprompt(self):
-        answers = ["2", "1", "20000", "600", "300", "20000", "10080", "n", "n"]
+        answers = ["2", "1", "", "1", "20000", "600", "300", "20000", "10080", "n", "n"]
         code, out, err = self.run_cli(
             ["setup"], answers=answers, detection=prepared_detection())
         self.assertEqual(code, 0, err)
@@ -741,7 +807,7 @@ class SetupCliTests(unittest.TestCase):
         self.assertFalse((self.root / "colab.env").exists())
 
     def test_custom_budget_reprompts_negative_and_hard_below_soft(self):
-        answers = ["2", "3", "bad", "-1", "20", "0", "10", "60", "", "n", "n"]
+        answers = ["2", "1", "", "3", "bad", "-1", "20", "0", "10", "60", "", "n", "n"]
         code, out, err = self.run_cli(
             ["setup"], answers=answers, detection=prepared_detection())
         self.assertEqual(code, 0, err)
@@ -753,7 +819,7 @@ class SetupCliTests(unittest.TestCase):
         self.assertFalse((self.root / "colab.env").exists())
 
     def test_interactive_idle_negative_and_invalid_require_reentry(self):
-        answers = ["2", "1", "-5", "bad", "30", "120", "n", "n"]
+        answers = ["2", "1", "", "1", "-5", "bad", "30", "120", "n", "n"]
         code, out, err = self.run_cli(
             ["setup"], answers=answers, detection=prepared_detection())
         self.assertEqual(code, 0, err)
@@ -830,6 +896,182 @@ class SetupCliTests(unittest.TestCase):
         self.assertFalse(self.mod.ENV_FILE.exists())
         self.assertIn("Continue with configuration-only setup", out)
         self.assertIn("Stopped before writing anything", out)
+
+    def test_setup_model_and_gpu_selection_noninteractive(self):
+        code, out, err = self.run_cli(
+            ["setup", "--dry-run", "--json", "--plan", "paid-l4",
+             "--model", "qwen4/UD-Q3_K_XL"],
+            detection=prepared_detection())
+        self.assertEqual(code, 0, err)
+        payload = json.loads(out)
+        selection = payload["selection"]
+        self.assertEqual(selection["plan"], "paid-l4")
+        self.assertEqual(selection["gpu"], "L4")
+        self.assertEqual(selection["family"], "qwen4")
+        self.assertEqual(selection["model"], "UD-Q3_K_XL")
+        self.assertEqual(selection["context"], "131072")
+        self.assertEqual(payload["review"]["profile"],
+                         {"family": "qwen4", "model": "UD-Q3_K_XL",
+                          "context": "131072", "tier": "pro"})
+        self.assertEqual(payload["review"]["gpu_cost"]["gpu"], "L4")
+        self.assertEqual(payload["review"]["gpu_cost"]["rate_cu_hr"], 2.72)
+        diff_map = {item["key"]: (item["old"], item["new"])
+                    for item in payload["env_diff"]}
+        self.assertEqual(diff_map["COLAB_GPU"], ("T4", "L4"))
+        self.assertEqual(diff_map["POLY_MODEL"],
+                         ("UD-Q2_K_XL", "UD-Q3_K_XL"))
+        self.assertEqual(diff_map["POLY_CONTEXT"], ("65536", "131072"))
+        self.assertEqual(diff_map["TIER"], ("auto", "pro"))
+
+        code, out, err = self.run_cli(
+            ["setup", "--dry-run", "--json", "--gpu", "l4",
+             "--family", "tiel", "--model", "UD-IQ3_XXS"],
+            detection=prepared_detection())
+        self.assertEqual(code, 0, err)
+        selection = json.loads(out)["selection"]
+        self.assertEqual((selection["plan"], selection["gpu"],
+                          selection["family"], selection["model"],
+                          selection["context"]),
+                         ("paid-l4", "L4", "tiel", "UD-IQ3_XXS", "65536"))
+
+        code, out, err = self.run_cli(
+            ["setup", "--dry-run", "--json", "--plan", "paid-t4",
+             "--model", "qwen4/UD-IQ2_XS", "--context", "32768"],
+            detection=prepared_detection())
+        self.assertEqual(code, 0, err)
+        selection = json.loads(out)["selection"]
+        self.assertEqual((selection["family"], selection["model"],
+                          selection["context"]),
+                         ("qwen4", "UD-IQ2_XS", "32768"))
+
+        # Without model flags, existing config model values are preserved.
+        code, out, err = self.run_cli(
+            ["setup", "--dry-run", "--json", "--plan", "paid-t4"],
+            detection=prepared_detection())
+        self.assertEqual(code, 0, err)
+        selection = json.loads(out)["selection"]
+        self.assertEqual((selection["family"], selection["model"],
+                          selection["context"]),
+                         ("qwen4", "UD-Q2_K_XL", "65536"))
+        diff_keys = {item["key"] for item in json.loads(out)["env_diff"]}
+        self.assertNotIn("POLY_MODEL", diff_keys)
+        self.assertNotIn("POLY_CONTEXT", diff_keys)
+
+        code, out, err = self.run_cli(
+            ["setup", "--dry-run", "--json", "--plan", "paid-t4",
+             "--model", "gemma4/UD-Q4_K_XL"],
+            detection=prepared_detection())
+        self.assertEqual(code, 0, err)
+        warnings = "\n".join(json.loads(out)["review"]["warnings"])
+        self.assertIn("unmeasured/unverified", warnings)
+
+    def test_setup_rejects_incompatible_free_model_and_gpu_conflicts(self):
+        for argv, needle in (
+            (["setup", "--yes", "--offline", "--plan", "free",
+              "--model", "qwen4/UD-Q2_K_XL"], "Free-shaped"),
+            (["setup", "--yes", "--offline", "--plan", "free",
+              "--family", "qwen4"], "Free-shaped"),
+            (["setup", "--yes", "--offline", "--plan", "free",
+              "--gpu", "L4"], "Free-shaped"),
+            (["setup", "--yes", "--offline", "--plan", "paid-t4",
+              "--gpu", "L4"], "conflicts"),
+        ):
+            with self.subTest(argv=argv):
+                code, out, err = self.run_cli(argv,
+                                               detection=prepared_detection())
+                self.assertNotEqual(code, 0)
+                self.assertIn(needle, err)
+                self.assertFalse((self.root / "colab.env").exists())
+
+    def test_interactive_paid_l4_menu_shows_gpu_cost_and_model(self):
+        answers = ["2", "2", "3", "1", "", "", "n", "n"]
+        code, out, err = self.run_cli(
+            ["setup"], answers=answers, detection=prepared_detection())
+        self.assertEqual(code, 0, err)
+        self.assertIn("Choose your Colab account / plan:", out)
+        self.assertIn("Choose the paid GPU:", out)
+        self.assertIn("~2.72 CU/hr", out)
+        self.assertIn("10 CU ≈ 3.7 h", out)
+        self.assertIn("Choose the model for paid L4:", out)
+        self.assertIn("qwen4 / UD-Q3_K_XL @ 128K [default L4]", out)
+        self.assertIn("GPU cost:      L4 ~2.72 CU/hr", out)
+        self.assertIn("Profile:       pro / qwen4 / UD-Q3_K_XL ctx=131072", out)
+        self.assertIn("COLAB_GPU: T4 -> L4", out)
+        self.assertIn("POLY_MODEL: UD-Q2_K_XL -> UD-Q3_K_XL", out)
+        self.assertIn("POLY_CONTEXT: 65536 -> 131072", out)
+        self.assertFalse((self.root / "colab.env").exists())
+
+    def test_interactive_model_choice_by_id_and_free_menu(self):
+        answers = ["2", "1", "tiel/UD-IQ3_XXS", "1", "", "", "n", "n"]
+        code, out, err = self.run_cli(
+            ["setup"], answers=answers, detection=prepared_detection())
+        self.assertEqual(code, 0, err)
+        self.assertIn("Profile:       pro / tiel / UD-IQ3_XXS ctx=65536", out)
+        self.assertIn("POLY_FAMILY: qwen4 -> tiel", out)
+        self.assertIn("POLY_MODEL: UD-Q2_K_XL -> UD-IQ3_XXS", out)
+        self.assertIn("~2.17 CU/hr", out)
+        self.assertIn("10 CU ≈ 4.6 h", out)
+
+        answers = ["1", "", "", "", "n", "n"]
+        code, out, err = self.run_cli(
+            ["setup"], answers=answers, detection=prepared_detection())
+        self.assertEqual(code, 0, err)
+        self.assertIn("Choose the Free-shaped model", out)
+        self.assertIn("only the measured compatible profile is listed", out)
+        self.assertIn("inkling / UD-Q2_K_XL @ 32K [default T4]", out)
+        self.assertIn("Profile:       free / inkling / UD-Q2_K_XL ctx=32768", out)
+        self.assertNotIn("paid GPU", out)
+        self.assertNotIn("GPU cost:", out)
+        self.assertFalse((self.root / "colab.env").exists())
+
+    def test_tty_menu_arrow_keys_select_and_restore_terminal(self):
+        master, slave = os.openpty()
+        try:
+            before = [list(part) if isinstance(part, list) else part
+                      for part in termios.tcgetattr(slave)]
+            infile = os.fdopen(os.dup(slave), "r", encoding="utf-8",
+                               errors="replace")
+            outfile = os.fdopen(os.dup(slave), "w", encoding="utf-8",
+                                errors="replace")
+            gate = threading.Event()
+
+            def feeder():
+                # Event.wait uses a lock timeout, not time.sleep (other tests
+                # in the full suite monkeypatch the time module's sleep).
+                gate.wait(0.15)
+                os.write(master, b"\x1b[B\r")
+            thread = threading.Thread(target=feeder)
+            thread.start()
+            idx = sw.interactive_menu(
+                "Pick:",
+                [{"id": "a", "label": "A", "detail": "first"},
+                 {"id": "b", "label": "B", "detail": "second"}],
+                default=0, out=outfile, stdin=infile,
+                env={"TERM": "xterm-256color"})
+            thread.join(2)
+            infile.close()
+            outfile.close()
+            self.assertEqual(idx, 1)
+            after = [list(part) if isinstance(part, list) else part
+                     for part in termios.tcgetattr(slave)]
+            self.assertEqual(after, before)
+            self.assertTrue(after[3] & termios.OPOST)
+            os.set_blocking(master, False)
+            data = b""
+            while True:
+                try:
+                    chunk = os.read(master, 4096)
+                except BlockingIOError:
+                    break
+                if not chunk:
+                    break
+                data += chunk
+            self.assertIn(b"\x1b[?25l", data)
+            self.assertIn(b"\x1b[?25h", data)
+            self.assertIn("Pick: B".encode("utf-8"), data)
+        finally:
+            os.close(master)
+            os.close(slave)
 
     def test_setup_restore_cli(self):
         original = (REPO / "colab.env.example").read_text(encoding="utf-8")

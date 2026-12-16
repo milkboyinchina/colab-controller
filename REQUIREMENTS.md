@@ -192,7 +192,21 @@ as “not checked in dry-run”). It prints exact safe commands for anything
 missing and never auto-runs `curl | sh`; optional `--install-cli` (after
 confirmation, never in dry-run) runs only `uv tool install
 google-colab-cli`. `--offline` or `COLABCTL_OFFLINE=1` skips auth/install, and
-a read-only checkout is detected before any write. `colabctl auth` runs the
+a read-only checkout is detected before any write. Interactive setup uses
+arrow-key TTY menus (stdlib `termios` cbreak + ANSI, terminal restored on
+exit; numbered prompts on non-TTY/`TERM=dumb`/`COLABCTL_PLAIN_MENU=1`) for:
+account/plan (Free-shaped vs Paid), paid GPU with cost (T4 ~2.17 CU/hr,
+10 CU ≈ 4.6 h, 40 CU ≈ 18.4 h; L4 ~2.72 CU/hr, 10 CU ≈ 3.7 h, 40 CU ≈ 14.7 h;
+only T4/L4 offered, other GPUs remain manual config), and a curated model
+list (all `KNOWN_MODELS` families/tiers on paid, marking unmeasured entries
+and warning in review; Free-shaped lists only measured compatible
+`inkling/UD-Q2_K_XL @32K` and rejects qwen4 because it needs 16–20+ GB RAM).
+Defaults are `qwen4/UD-Q2_K_XL @64K` on T4, `qwen4/UD-Q3_K_XL @128K` on L4,
+and `inkling/UD-Q2_K_XL @32K` on Free-shaped; selected model keys are written
+as `POLY_*` (paid) or `FREE_*` (Free-shaped). Noninteractive flags:
+`--plan free|paid-t4|paid-l4`, `--gpu T4|L4`, `--family`, `--model`
+(`FAMILY/MODEL` or a unique tier token), and `--context`; without model flags
+the existing config model is preserved. `colabctl auth` runs the
 fixed-argv read-only probe (`colab usage`, `stdin=DEVNULL`, no TTY,
 `BROWSER=/bin/false`, `DISPLAY=""`, bounded timeout) and reports
 `authenticated`, `unauthenticated` or `AUTH_UNKNOWN` (versioned `--json`).
@@ -494,8 +508,12 @@ UI `tui.py` / `colabctl app`.
   suggestion without changing config. `POLY_PORT=auto` probes 8081–8099 inside
   the VM at Start; a fixed `POLY_PORT` is probed inside the VM before
   bootstrap/install and fails `PORT_BUSY` early if occupied. Interactive setup
-  re-prompts for invalid budget/cap values and warns on paid cost for disabled
-  idle or >24 h caps.
+  re-prompts for invalid menu/budget/cap values and warns on paid cost for
+  disabled idle or >24 h caps; unsupported Free-shaped models and
+  `--plan`/`--gpu` conflicts are rejected before any write, and unmeasured
+  model choices add a review warning. Selected GPU/model/cost details are
+  additive in setup review JSON (`selection.family/model/context/model_status`,
+  `review.gpu_cost`).
 - **Ledger settlement reconciliation:** paid ledger rows are
   written as `settlement: pending` with `balance_start`/`balance_end_seen` and
   provisional `cu_used` (marked `*` in `ledger.md`); `cost`, `down`, and

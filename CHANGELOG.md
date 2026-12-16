@@ -6,6 +6,26 @@ own additive `schema_version`.
 
 ## [Unreleased]
 
+### Added
+
+- `colabctl setup` now offers account, paid GPU, and model selection:
+  - Interactive TTY menus use arrow keys/`j`/`k`, 1-9 jump, and Enter (with
+    numbered-prompt fallback for non-TTY, `TERM=dumb`, or
+    `COLABCTL_PLAIN_MENU=1`; terminal state is restored on exit).
+  - Paid GPU choice is T4 (~2.17 CU/hr; 10 CU ≈ 4.6 h, 40 CU ≈ 18.4 h) or
+    L4 (~2.72 CU/hr; 10 CU ≈ 3.7 h, 40 CU ≈ 14.7 h), with cost shown in the
+    menu and review; G4/H100/A100 remain manual `colab.env` settings.
+  - Model menu lists the curated paid catalog (all `KNOWN_MODELS` families/
+    tiers, with footprint/speed notes and unmeasured entries marked plus a
+    review warning; defaults `qwen4/UD-Q2_K_XL @64K` on T4 and
+    `qwen4/UD-Q3_K_XL @128K` on L4). Free-shaped lists only the measured
+    compatible `inkling/UD-Q2_K_XL @32K` and rejects qwen4 (16-20+ GB RAM).
+  - Noninteractive flags: `--gpu T4|L4`, `--family`, `--model FAMILY/MODEL`
+    (or a unique tier token), and `--context`; without model flags the
+    existing config model is preserved. Selected keys are written to
+    `POLY_*` (paid) or `FREE_*` (Free-shaped), and setup JSON adds selection
+    `family`/`model`/`context`/`model_status` plus `review.gpu_cost`.
+
 ### Changed
 
 - PolyStrata checkouts now default to `POLY_REF=latest-release`, which resolves

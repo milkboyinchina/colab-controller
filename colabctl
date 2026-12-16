@@ -6421,7 +6421,7 @@ def cmd_selftest(args) -> int:
             sw.detect_environment = lambda *a, **k: dict(det)
             try:
                 def _run_review(final):
-                    answers = iter(["1", "", "", "n", final])
+                    answers = iter(["1", "", "", "", "n", final])
                     out = _io.StringIO()
                     ns = argparse.Namespace(
                         dry_run=False, json=False, yes=False, restore=False,
@@ -6627,6 +6627,15 @@ def build_parser() -> argparse.ArgumentParser:
                        help="do not check auth or run install commands (also COLABCTL_OFFLINE=1)")
     setup.add_argument("--plan", choices=["free", "paid-t4", "paid-l4"],
                        help="noninteractive plan/profile choice")
+    setup.add_argument("--gpu", type=lambda value: str(value).upper(),
+                       choices=["T4", "L4"],
+                       help="noninteractive paid GPU choice (T4 or L4)")
+    setup.add_argument("--family",
+                       help="noninteractive model family (see `colabctl models`)")
+    setup.add_argument("--model",
+                       help="noninteractive model: FAMILY/MODEL or a model tier")
+    setup.add_argument("--context", type=int,
+                       help="noninteractive model context tokens (1024-1048576)")
     setup.add_argument("--budget", choices=["light", "standard", "custom"],
                        help="noninteractive budget choice")
     setup.add_argument("--soft", type=int, help="custom soft CU threshold")

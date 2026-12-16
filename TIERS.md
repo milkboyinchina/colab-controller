@@ -33,7 +33,11 @@ That split is why `qwen4` cannot run on a free tier (RAM) while Inkling can
 | **Pro**, want maximum quality | `qwen4` / `UD-Q3_K_XL` @ 64 K | ~0–20 % slower, materially better weights |
 | **Free tier** (~12.7 GiB RAM) | `inkling` / `UD-Q2_K_XL` @ 32 K | **measured on a 12 GB free T4**: 100 % resident, 24.6 tok/s at 27.7 K, **1.14 GiB RssAnon** |
 
-Set it in `colab.env`:
+`colabctl setup` offers these choices in its model menu (paid: every family/
+tier below, with unmeasured entries marked; Free-shaped: the measured
+`inkling / UD-Q2_K_XL @32K` profile) and its paid GPU menu shows CU/hr and
+budget-hour estimates for T4 and L4. You can also set it directly in
+`colab.env`:
 
 ```ini
 TIER=auto                     # picks FREE_* or POLY_* from measured RAM

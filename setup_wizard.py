@@ -11,12 +11,15 @@ from __future__ import annotations
 import json
 import os
 import re
+import select
 import shlex
 import shutil
 import socket
 import subprocess
 import sys
 import tempfile
+import termios
+import tty
 from pathlib import Path
 
 SCHEMA_VERSION = 1
@@ -126,6 +129,104 @@ PLAN_INFO = {
         "tradeoff": "paid compute units (~2.72 CU/hr); faster L4; qwen4 profile",
     },
 }
+
+# GPUs the setup wizard offers as validated paid choices. Other schema values
+# (G4/H100/A100) remain manual colab.env settings until rates/availability are
+# verified. Costs come from GPU_RATES_CU_HR/GPU_BUDGET_HOURS above.
+SETUP_GPU_CHOICES = ("T4", "L4")
+GPU_DESCRIPTIONS = {
+    "T4": "High-RAM T4, 15 GiB VRAM",
+    "L4": "24 GiB VRAM, faster",
+}
+
+
+def _model_entry(family, model, context, detail, status="measured",
+                 default_for=()):
+    return {
+        "family": family,
+        "model": model,
+        "context": context,
+        "detail": detail,
+        "status": status,
+        "default_for": tuple(default_for),
+    }
+
+
+# Curated setup choices. Paid covers every family/tier in KNOWN_MODELS (with
+# unmeasured profiles clearly marked); Free lists only the profile measured to
+# fit the 12 GB Free-shaped T4. Contexts are recommendations (L4 entries can
+# use a larger window where measured) and can be overridden with --context or
+# colabctl config set POLY_CONTEXT=... / FREE_CONTEXT=....
+PAID_MODEL_CHOICES = [
+    _model_entry("qwen4", "UD-Q2_K_XL", 65536,
+                 "27.7 GB · RAM floor ~20 GB · 88.8-90% resident on T4 · 54-71 tok/s · measured",
+                 default_for=("T4",)),
+    _model_entry("qwen4", "UD-IQ2_XS", 131072,
+                 "24.5 GB · RAM floor ~16 GB · 100% resident on T4 · 69-90 tok/s · measured"),
+    _model_entry("qwen4", "UD-Q3_K_XL", {"T4": 65536, "L4": 131072},
+                 "30.9 GB · RAM floor ~24 GB · 72.6% resident on T4, 100% on L4 · 53-68 tok/s · measured",
+                 default_for=("L4",)),
+    _model_entry("qwen4", "UD-IQ4_XS", 65536,
+                 "32.0 GB · RAM floor ~24 GB · 68.9% resident on T4 · 63-77 tok/s · measured"),
+    _model_entry("qwen4", "UD-Q4_K_XL", 65536,
+                 "36.2 GB · RAM floor ~32 GB · 55.2% resident on T4 · 43-58 tok/s · measured"),
+    _model_entry("qwen4", "UD-Q6_K_XL", 65536,
+                 "larger qwen4 tier · slower/heavier than Q4 · unmeasured here",
+                 status="unmeasured"),
+    _model_entry("qwen4", "UD-Q8_K_XL", 32768,
+                 "largest qwen4 tier · may exceed Pro RAM/VRAM · unmeasured here",
+                 status="unmeasured"),
+    _model_entry("qwen4-gsq", "IQ2_S", 65536,
+                 "35.1 GB incl. table · RAM floor ~16 GB · ISTA published scores; not measured here",
+                 status="unmeasured"),
+    _model_entry("qwen4-gsq", "Q2_K_XL", 65536,
+                 "36.2 GB incl. table · RAM floor ~20 GB · ISTA published scores; not measured here",
+                 status="unmeasured"),
+    _model_entry("qwen4-gsq", "IQ3_XXS", 65536,
+                 "37.3 GB incl. table · RAM floor ~24 GB · ISTA published scores (100.2%); not measured here",
+                 status="unmeasured"),
+    _model_entry("qwen4-gsq", "IQ3_S", 65536,
+                 "38.4 GB incl. table · RAM floor ~32 GB · ISTA published scores; not measured here",
+                 status="unmeasured"),
+    _model_entry("tiel", "UD-IQ3_XXS", 65536,
+                 "14 GB · RAM floor ~18 GB · 100% resident on T4 · 41-59 tok/s · measured"),
+    _model_entry("tiel", "UD-Q3_K_XL", 65536,
+                 "larger tiel tier · unmeasured here", status="unmeasured"),
+    _model_entry("tiel", "UD-Q4_K_XL", 65536,
+                 "largest tiel tier · unmeasured here", status="unmeasured"),
+    _model_entry("qwen36", "UD-IQ2_XS", 65536,
+                 "13 GB · RAM floor ~17 GB · mature 35B-A3B fallback · not measured here",
+                 status="unmeasured"),
+    _model_entry("qwen36", "UD-Q2_K_XL", 65536,
+                 "qwen36 fallback tier · unmeasured here", status="unmeasured"),
+    _model_entry("qwen36", "UD-Q3_K_XL", 65536,
+                 "qwen36 fallback tier · unmeasured here", status="unmeasured"),
+    _model_entry("qwen36", "UD-Q4_K_XL", 65536,
+                 "qwen36 fallback tier · unmeasured here", status="unmeasured"),
+    _model_entry("inkling", "UD-Q2_K_XL", 32768,
+                 "9.7 GB · 100% resident on T4 · 24.6 tok/s measured on free T4"),
+    _model_entry("inkling", "IQ3_S", 32768,
+                 "12.0 GB · fits T4 · not free-tier measured", status="unmeasured"),
+    _model_entry("inkling", "UD-Q3_K_XL", 32768,
+                 "14.2 GB · fits T4 · unmeasured here", status="unmeasured"),
+    _model_entry("inkling", "UD-Q4_K_XL", 32768,
+                 "18.2 GB · fits T4, borderline VRAM · unmeasured here",
+                 status="unmeasured"),
+    _model_entry("gemma4", "UD-Q4_K_XL", 65536,
+                 "~16 GB · 4B active · unverified/unmeasured here", status="unmeasured"),
+    _model_entry("ornith", "APEX-I-COMPACT", 65536,
+                 "14.4 GB · leanest VRAM footprint · unmeasured here", status="unmeasured"),
+    _model_entry("ornith", "APEX-I-MINI", 65536,
+                 "ornith APEX tier · unmeasured here", status="unmeasured"),
+    _model_entry("ornith", "APEX-I-QUALITY", 65536,
+                 "ornith APEX tier · unmeasured here", status="unmeasured"),
+]
+
+FREE_MODEL_CHOICES = [
+    _model_entry("inkling", "UD-Q2_K_XL", 32768,
+                 "9.7 GB · 100% resident on free T4 · 24.6 tok/s · measured; qwen4 needs 16-20+ GB RAM",
+                 default_for=("T4",)),
+]
 
 
 class SetupError(Exception):
@@ -721,6 +822,32 @@ def budget_estimates_text() -> str:
         "Conservative runtime estimates: about 10 CU = 4.6 T4 h or 3.7 L4 h; "
         "about 40 CU = 18.4 T4 h or 14.7 L4 h."
     )
+
+
+def gpu_cost_text(gpu: str) -> str:
+    gpu_up = str(gpu).strip().upper()
+    return (f"~{gpu_rate(gpu_up):.2f} CU/hr · "
+            f"10 CU ≈ {estimated_hours(10, gpu_up):.1f} h · "
+            f"40 CU ≈ {estimated_hours(40, gpu_up):.1f} h · "
+            "typical cold start ~5-8 min")
+
+
+def _entry_context(entry: dict, gpu: str) -> int:
+    ctx = entry.get("context", 65536)
+    gpu_up = str(gpu or "T4").strip().upper()
+    if isinstance(ctx, dict):
+        return int(ctx.get(gpu_up, ctx.get("T4", next(iter(ctx.values())))))
+    return int(ctx)
+
+
+def _format_context(ctx) -> str:
+    try:
+        tokens = int(ctx)
+    except (TypeError, ValueError):
+        return str(ctx)
+    if tokens and tokens % 1024 == 0:
+        return f"{tokens // 1024}K"
+    return str(tokens)
 
 
 def format_budget_lines(budget: str, soft: "int | None", hard: "int | None",
@@ -1399,45 +1526,618 @@ def _choose(prompt: str, default: str, reader, out) -> str:
     return answer or default
 
 
+def _option_text(opt: dict) -> str:
+    label = str(opt.get("label", "")).strip()
+    detail = str(opt.get("detail", "")).strip()
+    return f"{label} — {detail}" if detail else label
+
+
+def _wrap_menu_text(text, width, prefix="", cont_prefix=None) -> list:
+    width = max(20, int(width))
+    if cont_prefix is None:
+        cont_prefix = " " * len(prefix)
+    text = str(text).replace("\r", " ").replace("\n", " ").strip()
+    if not text:
+        return [prefix.rstrip(" ")] if prefix else [""]
+    lines = []
+    cur_prefix = prefix
+    cur = ""
+    cur_limit = max(8, width - len(cur_prefix))
+    cont_limit = max(8, width - len(cont_prefix))
+    for word in text.split(" "):
+        if not word:
+            continue
+        while word:
+            if not cur:
+                if len(word) <= cur_limit:
+                    cur = word
+                    word = ""
+                else:
+                    lines.append(cur_prefix + word[:cur_limit])
+                    word = word[cur_limit:]
+                    cur_prefix = cont_prefix
+                    cur_limit = cont_limit
+            elif len(cur) + 1 + len(word) <= cur_limit:
+                cur += " " + word
+                word = ""
+            else:
+                lines.append(cur_prefix + cur)
+                cur = ""
+                cur_prefix = cont_prefix
+                cur_limit = cont_limit
+    if cur or not lines:
+        lines.append(cur_prefix + cur)
+    return lines
+
+
+def _parse_menu_answer(answer, options: list, default_idx: int):
+    ans = str(answer or "").strip()
+    if not ans:
+        return default_idx
+    if ans.isdigit():
+        num = int(ans)
+        if 1 <= num <= len(options):
+            return num - 1
+        return None
+    low = ans.lower()
+    for idx, opt in enumerate(options):
+        oid = str(opt.get("id", "")).strip()
+        if oid and low == oid.lower():
+            return idx
+    matches = []
+    for idx, opt in enumerate(options):
+        oid = str(opt.get("id", "")).strip()
+        if "/" in oid and oid.split("/", 1)[1].lower() == low:
+            matches.append(idx)
+    if len(matches) == 1:
+        return matches[0]
+    return None
+
+
+def _menu_enabled(stdin, out, env) -> bool:
+    if str(env.get("COLABCTL_PLAIN_MENU", "")).strip().lower() in (
+            "1", "true", "yes", "on"):
+        return False
+    term = str(env.get("TERM", "")).strip().lower()
+    if term in ("", "dumb", "unknown"):
+        return False
+    try:
+        return bool(getattr(stdin, "isatty")() and getattr(out, "isatty")())
+    except (AttributeError, OSError, ValueError):
+        return False
+
+
+def _menu_size(out) -> tuple:
+    cols, rows = 0, 0
+    try:
+        size = os.get_terminal_size(out.fileno())
+        cols, rows = int(size.columns), int(size.lines)
+    except Exception:
+        pass
+    if cols <= 0 or rows <= 0:
+        try:
+            size = shutil.get_terminal_size((88, 24))
+            cols, rows = int(size.columns), int(size.lines)
+        except Exception:
+            cols, rows = 88, 24
+    return max(40, cols or 88), max(6, rows or 24)
+
+
+def _read_menu_key(fd: int) -> str:
+    try:
+        data = os.read(fd, 1)
+    except OSError:
+        return "eof"
+    if not data:
+        return "eof"
+    if data == b"\x1b":
+        seq = b""
+        while len(seq) < 3:
+            try:
+                ready, _, _ = select.select([fd], [], [], 0.05)
+            except (OSError, ValueError):
+                break
+            if not ready:
+                break
+            try:
+                chunk = os.read(fd, 1)
+            except OSError:
+                break
+            if not chunk:
+                break
+            seq += chunk
+            if seq in (b"[A", b"[B", b"[H", b"[F", b"OA", b"OB",
+                       b"OH", b"OF", b"[5~", b"[6~"):
+                break
+            if len(seq) >= 2 and not (seq.startswith(b"[") or
+                                      seq.startswith(b"O")):
+                break
+        if seq in (b"[A", b"OA"):
+            return "up"
+        if seq in (b"[B", b"OB"):
+            return "down"
+        if seq in (b"[H", b"OH"):
+            return "home"
+        if seq in (b"[F", b"OF"):
+            return "end"
+        if seq == b"[5~":
+            return "pageup"
+        if seq == b"[6~":
+            return "pagedown"
+        return "unknown"
+    if data in (b"\r", b"\n"):
+        return "enter"
+    if data in (b"\x03", b"\x04"):
+        return "cancel"
+    if data in (b"k", b"K"):
+        return "up"
+    if data in (b"j", b"J"):
+        return "down"
+    if data in b"123456789":
+        return "digit:" + data.decode("ascii")
+    return "unknown"
+
+
+def _run_tty_menu(prompt: str, options: list, default: int, out, stdin) -> int:
+    n = len(options)
+    default = max(0, min(int(default), n - 1))
+    fd = stdin.fileno()
+    cols, rows = _menu_size(out)
+    visible = max(3, min(n, max(3, rows - 4)))
+    selected = default
+    printed = 0
+    saved = None
+    try:
+        saved = termios.tcgetattr(fd)
+        # cbreak keeps OPOST/ONLCR so newlines return to column 0 (matching
+        # the TUI fix); no echo/canonical line buffering during the menu.
+        tty.setcbreak(fd)
+        out.write("\x1b[?25l")
+        out.flush()
+
+        def build_lines() -> list:
+            if n <= visible:
+                start = 0
+            else:
+                start = max(0, min(selected - visible // 2, n - visible))
+            end = min(n, start + visible)
+            lines = _wrap_menu_text(prompt, cols)
+            for idx in range(start, end):
+                prefix = f" {'>' if idx == selected else ' '} {idx + 1}) "
+                lines.extend(_wrap_menu_text(
+                    _option_text(options[idx]), cols, prefix=prefix,
+                    cont_prefix=" " * len(prefix)))
+            hint = "   Up/Down or j/k move; 1-9 jump; Enter select"
+            if n > visible:
+                hint += f" (showing {start + 1}-{end} of {n})"
+            lines.extend(_wrap_menu_text(hint, cols))
+            return lines
+
+        def paint() -> None:
+            nonlocal printed
+            lines = build_lines()
+            if printed:
+                out.write(f"\x1b[{printed}A")
+            total = max(len(lines), printed)
+            for idx in range(total):
+                text = lines[idx] if idx < len(lines) else ""
+                out.write("\r\x1b[2K" + text + "\n")
+            printed = total
+            out.flush()
+
+        def finish() -> None:
+            chosen = options[selected]
+            if printed:
+                out.write(f"\x1b[{printed}A")
+                for idx in range(printed):
+                    out.write("\r\x1b[2K" + ("\n" if idx < printed - 1 else ""))
+                if printed > 1:
+                    out.write(f"\x1b[{printed - 1}A")
+                out.write("\r\x1b[2K")
+            final_lines = _wrap_menu_text(
+                f"{prompt} {_option_text(chosen)}", cols)
+            out.write("\n".join(final_lines) + "\n")
+            out.flush()
+
+        paint()
+        page = max(1, visible - 1)
+        while True:
+            key = _read_menu_key(fd)
+            if key == "enter":
+                finish()
+                return selected
+            if key in ("cancel", "eof"):
+                selected = default
+                finish()
+                return default
+            if key == "up":
+                selected = (selected - 1) % n
+                paint()
+            elif key == "down":
+                selected = (selected + 1) % n
+                paint()
+            elif key == "home":
+                selected = 0
+                paint()
+            elif key == "end":
+                selected = n - 1
+                paint()
+            elif key == "pageup":
+                selected = max(0, selected - page)
+                paint()
+            elif key == "pagedown":
+                selected = min(n - 1, selected + page)
+                paint()
+            elif key.startswith("digit:"):
+                num = int(key.split(":", 1)[1]) - 1
+                if 0 <= num < n:
+                    selected = num
+                    paint()
+    finally:
+        try:
+            out.write("\x1b[?25h")
+            out.flush()
+        except Exception:
+            pass
+        if saved is not None:
+            try:
+                termios.tcsetattr(fd, termios.TCSADRAIN, saved)
+            except (OSError, termios.error, ValueError):
+                pass
+
+
+def interactive_menu(prompt: str, options: list, default: int = 0,
+                     reader=None, out=None, stdin=None, env=None,
+                     input_fn=None) -> int:
+    """Choose one menu option: arrow keys on a TTY, numbered prompt otherwise."""
+    options = list(options or [])
+    if not options:
+        raise SetupError("menu has no options")
+    default = max(0, min(int(default), len(options) - 1))
+    out = out or sys.stdout
+    stdin = sys.stdin if stdin is None else stdin
+    env = dict(os.environ if env is None else env)
+    reader = reader or input_fn or (lambda prompt: input(prompt))
+    if input_fn is None and _menu_enabled(stdin, out, env):
+        try:
+            return _run_tty_menu(prompt, options, default, out, stdin)
+        except (KeyboardInterrupt, OSError, termios.error, ValueError):
+            try:
+                print("", file=out)
+            except Exception:
+                pass
+            return default
+    print("", file=out)
+    print(prompt, file=out)
+    for idx, opt in enumerate(options, 1):
+        print(f"  {idx}) {_option_text(opt)}", file=out)
+    while True:
+        answer = _choose(
+            f"Choose [1-{len(options)}] (default {default + 1}): ",
+            str(default + 1), reader, out)
+        chosen = _parse_menu_answer(answer, options, default)
+        if chosen is not None:
+            return chosen
+        print(f"  Choose a number 1-{len(options)} or an option id.", file=out)
+
+
+def _current_model_values(cfg: dict, free: bool) -> tuple:
+    prefix = "FREE" if free else "POLY"
+    family = str(cfg.get(f"{prefix}_FAMILY") or
+                 ("inkling" if free else "qwen4")).strip()
+    model = str(cfg.get(f"{prefix}_MODEL") or "UD-Q2_K_XL").strip()
+    context = str(cfg.get(f"{prefix}_CONTEXT") or
+                  ("32768" if free else "65536")).strip()
+    return family, model, context
+
+
+def _model_table(free: bool) -> list:
+    return FREE_MODEL_CHOICES if free else PAID_MODEL_CHOICES
+
+
+def _find_model_entry(table: list, family: str, model: str):
+    for idx, entry in enumerate(table):
+        if entry["family"] == family and entry["model"] == model:
+            return idx
+    return None
+
+
+def _default_model_index(table: list, cfg: dict, free: bool, gpu: str) -> int:
+    if not table:
+        return 0
+    gpu_up = str(gpu or "T4").strip().upper()
+    cur_family, cur_model, _ctx = _current_model_values(cfg, free)
+    match = _find_model_entry(table, cur_family, cur_model)
+    if free:
+        return match if match is not None else 0
+    cfg_gpu = str(cfg.get("COLAB_GPU", "T4")).strip().upper()
+    if match is not None and cfg_gpu == gpu_up:
+        return match
+    for idx, entry in enumerate(table):
+        if gpu_up in entry.get("default_for", ()):
+            return idx
+    return match if match is not None else 0
+
+
+def _model_menu_options(table: list, free: bool, gpu: str) -> list:
+    gpu_up = str(gpu or "T4").strip().upper()
+    options = []
+    for entry in table:
+        ctx = _entry_context(entry, gpu_up)
+        label = f"{entry['family']} / {entry['model']} @ {_format_context(ctx)}"
+        if gpu_up in entry.get("default_for", ()):
+            label += f" [default {gpu_up}]"
+        options.append({
+            "id": f"{entry['family']}/{entry['model']}",
+            "label": label,
+            "detail": entry.get("detail", ""),
+            "value": entry,
+        })
+    return options
+
+
+def _choose_model_interactive(cfg: dict, free: bool, gpu: str, args,
+                              reader, out, input_fn) -> tuple:
+    table = _model_table(free)
+    default_idx = _default_model_index(table, cfg, free, gpu)
+    if free:
+        prompt = ("Choose the Free-shaped model (12 GB RAM; only the measured "
+                  "compatible profile is listed):")
+    else:
+        prompt = f"Choose the model for paid {gpu}:"
+    idx = interactive_menu(
+        prompt, _model_menu_options(table, free, gpu), default=default_idx,
+        reader=reader, out=out, input_fn=input_fn)
+    entry = table[idx]
+    ctx = _entry_context(entry, gpu)
+    ctx_arg = getattr(args, "context", None)
+    if ctx_arg is not None:
+        ctx = ctx_arg
+    else:
+        cur_family, cur_model, cur_ctx = _current_model_values(cfg, free)
+        cfg_gpu = str(cfg.get("COLAB_GPU", "T4")).strip().upper()
+        same_hw = free or cfg_gpu == str(gpu).strip().upper()
+        if same_hw and entry["family"] == cur_family and \
+                entry["model"] == cur_model:
+            try:
+                old = int(cur_ctx)
+            except (TypeError, ValueError):
+                old = None
+            if old is not None and 1024 <= old <= 1048576:
+                ctx = old
+    prefix = "FREE" if free else "POLY"
+    validate_env_values({
+        f"{prefix}_FAMILY": entry["family"],
+        f"{prefix}_MODEL": entry["model"],
+        f"{prefix}_CONTEXT": str(ctx),
+    })
+    return (entry["family"], entry["model"], str(ctx),
+            entry.get("status", "measured"))
+
+
+def _resolve_model_noninteractive(cfg: dict, free: bool, gpu: str,
+                                  args) -> tuple:
+    table = _model_table(free)
+    prefix = "FREE" if free else "POLY"
+    cur_family, cur_model, cur_ctx = _current_model_values(cfg, free)
+    family_arg = getattr(args, "family", None)
+    model_arg = getattr(args, "model", None)
+    context_arg = getattr(args, "context", None)
+    if model_arg and "/" in str(model_arg):
+        fam_part, mod_part = str(model_arg).split("/", 1)
+        fam_part, mod_part = fam_part.strip(), mod_part.strip()
+        if family_arg and str(family_arg).strip() != fam_part:
+            raise SetupError("--family conflicts with --model FAMILY/MODEL")
+        family_arg, model_arg = fam_part, mod_part
+    if family_arg is not None:
+        family_arg = str(family_arg).strip()
+    if model_arg is not None:
+        model_arg = str(model_arg).strip()
+
+    if not family_arg and not model_arg:
+        family = cur_family or ("inkling" if free else "qwen4")
+        model = cur_model or "UD-Q2_K_XL"
+        ctx = (str(context_arg) if context_arg is not None
+               else cur_ctx or ("32768" if free else "65536"))
+        entry_idx = _find_model_entry(table, family, model)
+        status = (table[entry_idx].get("status", "measured")
+                  if entry_idx is not None else "custom")
+        validate_env_values({
+            f"{prefix}_FAMILY": family,
+            f"{prefix}_MODEL": model,
+            f"{prefix}_CONTEXT": str(ctx),
+        })
+        return family, model, str(ctx), status
+
+    if family_arg and model_arg:
+        entry_idx = _find_model_entry(table, family_arg, model_arg)
+        if entry_idx is None:
+            if family_arg in KNOWN_MODELS and \
+                    model_arg in KNOWN_MODELS[family_arg]:
+                if free:
+                    raise SetupError(
+                        f"model {family_arg}/{model_arg} is not supported for the "
+                        "Free-shaped profile (12 GB RAM); qwen4 needs a 16-20 GB "
+                        "RAM floor. Choose a paid plan or inkling/UD-Q2_K_XL.")
+                raise SetupError(
+                    f"model {family_arg}/{model_arg} is not in the setup catalog")
+            if family_arg not in KNOWN_MODELS:
+                raise SetupError(
+                    f"unknown model family {family_arg!r}; known: "
+                    f"{', '.join(KNOWN_MODELS)}")
+            raise SetupError(
+                f"unknown model {model_arg!r} for family {family_arg!r}; "
+                f"see `colabctl models {family_arg}`")
+        entry = table[entry_idx]
+    elif family_arg:
+        fam_entries = [(idx, e) for idx, e in enumerate(table)
+                       if e["family"] == family_arg]
+        if not fam_entries:
+            if family_arg in KNOWN_MODELS:
+                if free:
+                    raise SetupError(
+                        f"family {family_arg!r} is not supported for the "
+                        "Free-shaped profile (12 GB RAM); only inkling/UD-Q2_K_XL "
+                        "is measured to fit. Choose a paid plan for larger models.")
+                raise SetupError(
+                    f"family {family_arg!r} is not in the setup catalog")
+            raise SetupError(
+                f"unknown model family {family_arg!r}; known: "
+                f"{', '.join(KNOWN_MODELS)}")
+        gpu_up = str(gpu).strip().upper()
+        preferred = [idx for idx, e in fam_entries
+                     if gpu_up in e.get("default_for", ())]
+        if preferred:
+            entry_idx = preferred[0]
+        else:
+            cur = [idx for idx, e in fam_entries if e["model"] == cur_model]
+            entry_idx = cur[0] if cur else fam_entries[0][0]
+        entry = table[entry_idx]
+    else:
+        matches = [(idx, e) for idx, e in enumerate(table)
+                   if e["model"] == model_arg]
+        if not matches:
+            valid_fams = [fam for fam, tiers in KNOWN_MODELS.items()
+                          if model_arg in tiers]
+            if valid_fams:
+                if free:
+                    raise SetupError(
+                        f"model {valid_fams[0]}/{model_arg} is not supported for "
+                        "the Free-shaped profile (12 GB RAM); qwen4 and larger "
+                        "families need 16-20+ GB RAM. Choose a paid plan or "
+                        "inkling/UD-Q2_K_XL.")
+                raise SetupError(
+                    f"model {model_arg!r} is not in the setup catalog")
+            raise SetupError(
+                f"unknown model {model_arg!r}; see `colabctl models`")
+        if len(matches) > 1:
+            cur = [(idx, e) for idx, e in matches if e["family"] == cur_family]
+            if cur:
+                entry_idx = cur[0][0]
+            else:
+                fams = ", ".join(e["family"] for _idx, e in matches)
+                raise SetupError(
+                    f"model token {model_arg!r} is shared by families ({fams}); "
+                    "use --family or --model FAMILY/MODEL")
+        else:
+            entry_idx = matches[0][0]
+        entry = table[entry_idx]
+
+    ctx = (str(context_arg) if context_arg is not None
+           else str(_entry_context(entry, gpu)))
+    validate_env_values({
+        f"{prefix}_FAMILY": entry["family"],
+        f"{prefix}_MODEL": entry["model"],
+        f"{prefix}_CONTEXT": ctx,
+    })
+    return (entry["family"], entry["model"], ctx,
+            entry.get("status", "measured"))
+
+
 def collect_selection(paths, cfg, args, detection: dict, interactive: bool = True,
                       input_fn=None, out=None) -> dict:
     """Resolve plan/budget/caps. Interactive prompts or noninteractive flags."""
     out = out or sys.stdout
     reader = input_fn or (lambda prompt: input(prompt))
     defaults = _default_selection(cfg)
-    plan = getattr(args, "plan", None)
+    plan_arg = getattr(args, "plan", None)
+    gpu_arg = getattr(args, "gpu", None)
     budget_arg = getattr(args, "budget", None)
     soft_arg = getattr(args, "soft", None)
     hard_arg = getattr(args, "hard", None)
     idle_arg = getattr(args, "idle_min", None)
     wall_arg = getattr(args, "max_session_min", None)
     autostart = getattr(args, "autostart", None)
+    if gpu_arg is not None:
+        gpu_arg = str(gpu_arg).strip().upper()
+        if gpu_arg not in SETUP_GPU_CHOICES:
+            raise SetupError(
+                "--gpu must be T4 or L4 (other GPUs are manual colab.env settings)")
+    if plan_arg is not None and plan_arg not in PLAN_INFO:
+        raise SetupError(f"unknown plan: {plan_arg}")
+    if plan_arg == "free" and gpu_arg and gpu_arg != "T4":
+        raise SetupError(
+            "Free-shaped profile uses the 12 GB T4; choose a paid plan for L4")
+    if plan_arg in ("paid-t4", "paid-l4") and gpu_arg:
+        implied = "L4" if plan_arg == "paid-l4" else "T4"
+        if gpu_arg != implied:
+            raise SetupError(f"--plan {plan_arg} conflicts with --gpu {gpu_arg}")
 
     if interactive:
         print("", file=out)
-        print("Do you have a paid Colab plan?", file=out)
-        print("  1) Free-shaped — 12 GB T4; small inkling profile; "
-              "CU metering depends on your Colab account", file=out)
-        print("  2) Paid T4 — paid compute units (~2.17 CU/hr); High-RAM T4; qwen4 profile", file=out)
-        print("  3) Paid L4 — paid compute units (~2.72 CU/hr); faster L4; qwen4 profile", file=out)
-        default_num = {"free": "1", "paid-t4": "2", "paid-l4": "3"}[defaults["plan"]]
-        if plan in ("free", "paid-t4", "paid-l4"):
-            default_num = {"free": "1", "paid-t4": "2", "paid-l4": "3"}[plan]
-        answer = _choose(f"Choose [1/2/3] (default {default_num}): ",
-                         default_num, reader, out)
-        plan = {"1": "free", "2": "paid-t4", "3": "paid-l4",
-                "free": "free", "paid-t4": "paid-t4", "paid-l4": "paid-l4"}.get(
-                    answer.strip().lower())
-        if not plan:
-            raise SetupError("plan selection must be 1, 2 or 3")
+        if plan_arg:
+            default_plan = plan_arg
+        elif gpu_arg:
+            default_plan = "paid-l4" if gpu_arg == "L4" else "paid-t4"
+        else:
+            default_plan = defaults["plan"]
+        default_paid = default_plan != "free"
+        default_gpu = gpu_arg or PLAN_INFO.get(default_plan, {}).get("gpu", "T4")
+        if default_gpu not in SETUP_GPU_CHOICES:
+            default_gpu = "T4"
+        account_options = [
+            {"id": "free",
+             "label": "Free-shaped",
+             "detail": "12 GB T4; small inkling profile; CU metering depends on your Colab account"},
+            {"id": "paid",
+             "label": "Paid (Pro/Pro+)",
+             "detail": "choose GPU and CU budget below"},
+        ]
+        chosen = interactive_menu(
+            "Choose your Colab account / plan:", account_options,
+            default=1 if default_paid else 0, reader=reader, out=out,
+            input_fn=input_fn)
+        account = account_options[chosen]["id"]
+        if account == "free":
+            plan = "free"
+            gpu = "T4"
+        else:
+            gpu_options = []
+            for gpu_name in SETUP_GPU_CHOICES:
+                gpu_options.append({
+                    "id": gpu_name,
+                    "label": f"Paid {gpu_name} ({GPU_DESCRIPTIONS.get(gpu_name, gpu_name)})",
+                    "detail": gpu_cost_text(gpu_name),
+                })
+            gi = interactive_menu(
+                "Choose the paid GPU:", gpu_options,
+                default=(1 if default_gpu == "L4" else 0), reader=reader,
+                out=out, input_fn=input_fn)
+            gpu = gpu_options[gi]["id"]
+            plan = "paid-l4" if gpu == "L4" else "paid-t4"
     else:
-        plan = plan or defaults["plan"]
+        if plan_arg:
+            plan = plan_arg
+        elif gpu_arg:
+            plan = "paid-l4" if gpu_arg == "L4" else "paid-t4"
+        else:
+            plan = defaults["plan"]
+        if plan not in PLAN_INFO:
+            raise SetupError(f"unknown plan: {plan}")
+        if PLAN_INFO[plan]["tier"] == "free":
+            if gpu_arg and gpu_arg != "T4":
+                raise SetupError(
+                    "Free-shaped profile uses the 12 GB T4; choose a paid plan for L4")
+            plan = "free"
+        else:
+            gpu = gpu_arg or PLAN_INFO[plan]["gpu"]
+            if gpu not in SETUP_GPU_CHOICES:
+                raise SetupError(
+                    "paid setup GPU must be T4 or L4; set other GPUs manually in colab.env")
+            plan = "paid-l4" if gpu == "L4" else "paid-t4"
     if plan not in PLAN_INFO:
         raise SetupError(f"unknown plan: {plan}")
 
     info = PLAN_INFO[plan]
     gpu = info["gpu"]
     free = info["tier"] == "free"
+
+    if interactive:
+        family, model, context, model_status = _choose_model_interactive(
+            cfg, free, gpu, args, reader, out, input_fn)
+    else:
+        family, model, context, model_status = _resolve_model_noninteractive(
+            cfg, free, gpu, args)
 
     ledger_used = read_ledger_usage(paths.ledger_jsonl)
     if free:
@@ -1612,6 +2312,10 @@ def collect_selection(paths, cfg, args, detection: dict, interactive: bool = Tru
         "tier": info["tier"],
         "gpu": gpu,
         "high_mem": info["high_mem"],
+        "family": family,
+        "model": model,
+        "context": context,
+        "model_status": model_status,
         "budget": budget_name,
         "soft": soft if not free else None,
         "hard": hard if not free else None,
@@ -1624,16 +2328,23 @@ def collect_selection(paths, cfg, args, detection: dict, interactive: bool = Tru
 
 def selection_profile(cfg: dict, selection: dict) -> dict:
     if selection["free"]:
+        family = selection.get("family", cfg.get("FREE_FAMILY", "inkling"))
+        model = selection.get("model", cfg.get("FREE_MODEL", "UD-Q2_K_XL"))
+        context = str(selection.get("context",
+                                    cfg.get("FREE_CONTEXT", "32768")))
         return {
-            "family": cfg.get("FREE_FAMILY", "inkling"),
-            "model": cfg.get("FREE_MODEL", "UD-Q2_K_XL"),
-            "context": str(cfg.get("FREE_CONTEXT", "32768")),
+            "family": family,
+            "model": model,
+            "context": context,
             "tier": "free",
         }
+    family = selection.get("family", cfg.get("POLY_FAMILY", "qwen4"))
+    model = selection.get("model", cfg.get("POLY_MODEL", "UD-Q2_K_XL"))
+    context = str(selection.get("context", cfg.get("POLY_CONTEXT", "65536")))
     return {
-        "family": cfg.get("POLY_FAMILY", "qwen4"),
-        "model": cfg.get("POLY_MODEL", "UD-Q2_K_XL"),
-        "context": str(cfg.get("POLY_CONTEXT", "65536")),
+        "family": family,
+        "model": model,
+        "context": context,
         "tier": "pro",
     }
 
@@ -1644,6 +2355,12 @@ def updates_for_selection(selection: dict, cfg: dict, args) -> dict:
         "COLAB_GPU": selection["gpu"],
         "COLAB_HIGH_MEM": "true" if selection["high_mem"] else "false",
     }
+    if selection.get("family") and selection.get("model"):
+        prefix = "FREE" if selection["free"] else "POLY"
+        updates[f"{prefix}_FAMILY"] = selection["family"]
+        updates[f"{prefix}_MODEL"] = selection["model"]
+        if selection.get("context") is not None:
+            updates[f"{prefix}_CONTEXT"] = str(selection["context"])
     if selection["free"]:
         updates["HEALTH_TIMEOUT"] = str(FREE_HEALTH_TIMEOUT)
     else:
@@ -1742,6 +2459,11 @@ def build_review(paths, cfg, selection: dict, updates: dict,
                         "values are unchanged. HEALTH_TIMEOUT is set to "
                         f"{FREE_HEALTH_TIMEOUT}s as a generous bound for slower "
                         "2-vCPU setup and model downloads.")
+    if selection.get("model_status") == "unmeasured":
+        warnings.append(
+            f"Model {profile['family']}/{profile['model']} is unmeasured/"
+            "unverified on this harness; verify fit/speed on the VM before "
+            "relying on it.")
     if selection["idle_min"] == 0:
         if selection["free"]:
             warnings.append(
@@ -1808,6 +2530,12 @@ def build_review(paths, cfg, selection: dict, updates: dict,
         "profile": profile,
         "gpu": selection["gpu"],
         "high_mem": selection["high_mem"],
+        "gpu_cost": None if selection["free"] else {
+            "gpu": selection["gpu"],
+            "rate_cu_hr": gpu_rate(selection["gpu"]),
+            "hours_10_cu": estimated_hours(10, selection["gpu"]),
+            "hours_40_cu": estimated_hours(40, selection["gpu"]),
+        },
         "budget": budget_review,
         "port_check": {
             "tunnel_port": tunnel_port,
@@ -1853,6 +2581,12 @@ def render_review_lines(review: dict, detection: dict,
     profile = review["profile"]
     lines.append(f"  Profile:       {profile['tier']} / {profile['family']} / "
                  f"{profile['model']} ctx={profile['context']}")
+    gpu_cost = review.get("gpu_cost")
+    if gpu_cost:
+        lines.append(
+            f"  GPU cost:      {gpu_cost['gpu']} ~{gpu_cost['rate_cu_hr']:.2f} CU/hr; "
+            f"10 CU ≈ {gpu_cost['hours_10_cu']:.1f} h; "
+            f"40 CU ≈ {gpu_cost['hours_40_cu']:.1f} h")
     idle_cap = ("0 min (disabled — no idle stop)"
                 if review["idle_cap_min"] == 0 else
                 f"{review['idle_cap_min']} min (stop after no requests)")

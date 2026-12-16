@@ -53,9 +53,14 @@ The recommended path for a medium-low technical user is the terminal UI,
    ```
 
    `setup` detects missing prerequisites and prints exact commands; it never
-   auto-runs `curl | sh`. It offers Free / Paid T4 / Paid L4 profiles with
-   plain-language spend caps, shows every config key/file it will change before
-   writing, and keeps `colab.env.bak` (mode 0600). If `setup` reports missing
+   auto-runs `curl | sh`. On a TTY it uses arrow-key menus (plain numbered
+   prompts on non-TTY, `TERM=dumb`, or `COLABCTL_PLAIN_MENU=1`): choose
+   Free-shaped or Paid, pick a paid GPU with its CU/hr cost and budget-hour
+   estimates (T4 or L4), then choose a model with footprint/speed notes
+   (default `qwen4 / UD-Q2_K_XL` on T4, `qwen4 / UD-Q3_K_XL @ 128K` on L4,
+   `inkling / UD-Q2_K_XL` on Free-shaped). It shows plain-language spend caps,
+   every config key/file it will change before writing, and keeps
+   `colab.env.bak` (mode 0600). If `setup` reports missing
    tools, run the commands it prints and re-run `setup`; optional
    `--install-cli` (after confirmation, never in `--dry-run`) runs only
    `uv tool install google-colab-cli`. On an already prepared host with a
@@ -343,20 +348,27 @@ Run these from this `colab-controller/` directory. The guided setup path is:
 ./colabctl start             # alias for `up`; asks before paid provisioning
 ```
 
-`setup` detects prerequisites without installing anything automatically, offers
-Free / Paid T4 / Paid L4 profiles with plain-language trade-offs, shows the
-exact allowed `colab.env` diff and files before writing (default **No**), and
-keeps the previous file as `colab.env.bak` (mode 0600). `./colabctl setup
---restore` restores that backup and refuses symlinks. `./colabctl config --json`
-prints safe effective values (secret values are never included);
-`./colabctl config set KEY=VALUE` edits only an allowlist of non-secret keys.
+`setup` detects prerequisites without installing anything automatically. On a
+TTY it presents arrow-key menus (Up/Down or `j`/`k`, 1-9 jump, Enter select)
+for the account/plan, paid GPU (T4 or L4 with ~CU/hr and 10/40 CU hour
+estimates), and model; non-TTY, `TERM=dumb`, or `COLABCTL_PLAIN_MENU=1` falls
+back to numbered prompts. It shows the exact allowed `colab.env` diff and
+files before writing (default **No**), and keeps the previous file as
+`colab.env.bak` (mode 0600). `./colabctl setup --restore` restores that backup
+and refuses symlinks. Noninteractive flags: `--plan free|paid-t4|paid-l4`,
+`--gpu T4|L4`, `--family`, `--model FAMILY/MODEL` (or a unique tier token),
+and `--context`; without model flags the existing config model is preserved.
+`./colabctl config --json` prints safe effective values (secret values are
+never included); `./colabctl config set KEY=VALUE` edits only an allowlist of
+non-secret keys.
 
 On a prepared host, the manual CLI path remains available:
 
 ```sh
 test -f colab.env || cp colab.env.example colab.env
 chmod 600 colab.env
-$EDITOR colab.env            # optional: GPU (T4/L4), budget, a different tier
+$EDITOR colab.env            # optional: GPU (T4/L4), model, budget, a different tier
+# or noninteractive: ./colabctl setup --plan paid-l4 --model qwen4/UD-Q3_K_XL
 
 ./colabctl doctor            # preflight, zero cost
 ./colabctl selftest          # offline tests, zero cost
@@ -388,7 +400,9 @@ elapsed time while `STARTING`).
 
 The defaults are valid for a paid T4 — you do **not** need to edit `POLY_MODEL`
 just to start. On a free tier, `TIER=auto` selects the `FREE_*` profile
-(Inkling) automatically. Read [TIERS.md](TIERS.md) before changing the model.
+(Inkling) automatically. `./colabctl setup` lets you pick another model from the
+curated list (with footprint/speed notes) instead of editing by hand. Read
+[TIERS.md](TIERS.md) before changing the model.
 
 Then prove the endpoint works before configuring a client:
 
@@ -423,7 +437,7 @@ OpenAI-compatible client at the rendered URL. When you are done:
 | `start` | alias for `up` (same options and safety checks) |
 | `down` | stop `COLAB_SESSION`, verify, record; thin client of the detached worker; `--all` forces stop-all when assignment lag remains; `--json` emits the versioned teardown result |
 | `stop` | alias for `down` (same options and safety checks) |
-| `setup` | guided config/prerequisite/auth wizard; `--dry-run`, `--json`, `--yes`, `--restore`, `--offline`, `--install-cli` |
+| `setup` | guided config/prerequisite/auth wizard: arrow-key account/GPU/model menus on a TTY (numbered fallback), paid GPU cost estimates (T4/L4), curated model choices per plan; `--dry-run`, `--json`, `--yes`, `--restore`, `--offline`, `--install-cli`, `--plan`, `--gpu`, `--family`, `--model`, `--context` |
 | `config` | safe effective config (`--json`) or allowlisted `config set KEY=VALUE` |
 | `auth` | read-only non-interactive auth probe (`--json`); `--verify` runs the explicit foreground `colab usage` check |
 | `status` | default output unchanged: session, health, VRAM, residency, supervisor; `--plain` adds durable state/deadlines/time-left and the current operation step/elapsed while starting/stopping; `--json` is the versioned app contract (exit 0 even when STOPPED; additive `operation` progress field) |
@@ -451,6 +465,15 @@ OpenAI-compatible client at the rendered URL. When you are done:
   Paid T4/L4 report separate conservative startup estimates. A noninteractive
   paid `start`/`up` without `--yes` fails safely before provisioning; the
   harness never silently adds `--yes`.
+- **Setup GPU/model/cost:** setup offers only the measured paid GPUs (T4:
+  ~2.17 CU/hr, 10 CU ≈ 4.6 h, 40 CU ≈ 18.4 h; L4: ~2.72 CU/hr, 10 CU ≈ 3.7 h,
+  40 CU ≈ 14.7 h); `G4/H100/A100` remain manual `colab.env` settings. Model
+  choices cover the families in `KNOWN_MODELS` on paid plans (unmeasured
+  entries are marked and add a review warning); Free-shaped lists only the
+  measured compatible `inkling / UD-Q2_K_XL @ 32K` and rejects qwen4 (needs
+  16-20+ GB RAM vs ~12 GB Free T4). Selected model keys are written as
+  `POLY_*` for paid or `FREE_*` for Free-shaped; contexts are recommended per
+  model/GPU and can be overridden with `--context` or `colabctl config set`.
 - **Budgets:** Light = 5 soft / 10 hard CU; Standard = 20 soft / 40 hard CU;
   Custom accepted. Hard values are local cumulative stop thresholds over
   finished ledger + current session, not guaranteed account caps; polling or
