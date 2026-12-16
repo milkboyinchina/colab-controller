@@ -262,6 +262,11 @@ ERROR_CATALOG = {
         "what_it_means": "The engine did not become healthy in time; if cleanup is not verified, the remote VM may still be running and billing.",
         "what_to_do": "Run `colabctl logs`; if teardown is not verified, run `colabctl down` and confirm `colab usage` shows zero active assignments.",
     },
+    "WALL_CAP": {
+        "what_happened": "MAX_SESSION_MIN elapsed before startup finished.",
+        "what_it_means": "The wall cap is an absolute session duration and includes cold start, so colabctl stopped instead of waiting past it.",
+        "what_to_do": "Raise MAX_SESSION_MIN so it is longer than a typical cold start (~5-13 min paid, ~30 min Free-shaped), then retry.",
+    },
     "SUPERVISOR_ACTIVATION": {
         "what_happened": "The supervision process did not confirm activation.",
         "what_it_means": "The VM may be running without idle/wall/budget supervision.",
@@ -389,6 +394,8 @@ def fail(code: str, detail: str = "", exit_code: int = 1) -> "None":
 def classify_error_message(text: str) -> str:
     """Map legacy failure text to a stable code for structured outputs."""
     low = (text or "").lower()
+    if "wall cap" in low or "max_session_min" in low and "reached" in low:
+        return "WALL_CAP"
     if "teardown_unverified" in low or "could not verify assignments" in low or \
             "sessions still listed" in low or "active assignment" in low or \
             "teardown could not be verified" in low:
@@ -2625,10 +2632,23 @@ class Session:
         self.cancel = cancel
         self.identity = None
         self.report = None
+        self.enforce_wall_cap = False
 
     def checkpoint(self) -> None:
         if self.cancel is not None:
             self.cancel.check()
+        self._check_wall_cap()
+
+    def _check_wall_cap(self) -> None:
+        if not self.enforce_wall_cap:
+            return
+        _idle_min, max_session = cfg_supervision_caps(self.cfg)
+        started = session_started_at()
+        if started is not None and max_session > 0 and \
+                (time.time() - started) / 60.0 >= max_session:
+            fail("WALL_CAP",
+                 f"MAX_SESSION_MIN ({max_session} min) wall cap reached during "
+                 "startup before the engine became ready")
 
     def _report(self, phase: str, message: str) -> None:
         """Emit a whitelisted lifecycle progress event when a callback is set."""
@@ -2839,6 +2859,7 @@ class Session:
         return "typical paid cold start ~5-13 min"
 
     def wait_health(self, timeout: int) -> bool:
+        self.checkpoint()
         url = f"http://127.0.0.1:{self.poly_port}/health"
         started = time.time()
         deadline = started + timeout
@@ -3486,7 +3507,8 @@ def record_uncertain_operation(operation_id: str, kind: str, detail: str = "",
 
 def _handle_start_failure(cfg: dict, sess: Session, ctx: OperationContext,
                           exc: ColabctlError, remote_active: bool,
-                          uncertain: bool = False) -> dict:
+                          uncertain: bool = False,
+                          force_cleanup: bool = False) -> dict:
     code = getattr(exc, "error_code", "INTERNAL")
     detail = getattr(exc, "detail", str(exc))
     exit_code = int(getattr(exc, "exit_code", 1) or 1)
@@ -3501,7 +3523,7 @@ def _handle_start_failure(cfg: dict, sess: Session, ctx: OperationContext,
                  f"remote Colab outcome uncertain ({detail}); reconciling before finishing",
                  data={"uncertain": True})
     if remote_active or uncertain:
-        if uncertain or cfg_bool(cfg, "CLEANUP_ON_FAILURE"):
+        if uncertain or force_cleanup or cfg_bool(cfg, "CLEANUP_ON_FAILURE"):
             ctx.emit("stopping",
                      "running verified teardown to reconcile the failure")
             payload, _ = _cmd_down(
@@ -3562,6 +3584,13 @@ def execute_start_operation(cfg: dict, request: dict,
             sess.report = ctx.emit
         except Exception:
             pass
+
+        def checkpoint_session() -> None:
+            checker = getattr(sess, "checkpoint", None)
+            if callable(checker):
+                checker()
+            else:
+                ctx.token.check()
         ctx.token.check()
         sess.preflight()
         ctx.emit("preflight", "local preflight passed")
@@ -3584,14 +3613,18 @@ def execute_start_operation(cfg: dict, request: dict,
         if start_balance is not None:
             write_state("balance_at_start", start_balance)
         write_state("started_at", int(time.time()))
-        ctx.token.check()
+        try:
+            sess.enforce_wall_cap = True
+        except Exception:
+            pass
+        checkpoint_session()
         ctx.emit("bootstrapping",
                  "starting remote bring-up (downloads the model; this is the long part)")
         sess.bootstrap()
-        ctx.token.check()
+        checkpoint_session()
         ctx.emit("tunnel", "opening and verifying the ssh tunnel")
         tunnel_up(cfg, sess.poly_port, cancel=ctx.token)
-        ctx.token.check()
+        checkpoint_session()
         supervisor_pid = watch_pid()
         if not supervisor_pid:
             supervisor_pid = start_supervisor()
@@ -3653,7 +3686,8 @@ def execute_start_operation(cfg: dict, request: dict,
                 and not remote_active:
             uncertain = True
         return _handle_start_failure(cfg, sess, ctx, exc, remote_active,
-                                     uncertain=uncertain)
+                                     uncertain=uncertain,
+                                     force_cleanup=(exc.error_code == "WALL_CAP"))
     except BaseException as exc:
         common = ColabctlError("INTERNAL", f"unexpected error ({type(exc).__name__})")
         if provision_attempted and not remote_active:

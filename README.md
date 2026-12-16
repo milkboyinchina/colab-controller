@@ -489,7 +489,8 @@ seconds; `PRO_MIN_RAM_GB` 4–1024; `TUNNEL_PORT` 1024–65535 (fixed, not
 `auto`); `POLY_KV` one of the engine cache types; `COLAB_PROJECT`/`POLY_DATA`
 safe absolute paths (not `/` or `/content`, no `..` segments). Interactive
 setup re-asks immediately for invalid custom budget or cap values, and reviews
-warn about paid cost for long caps (`>24 h`) or a disabled idle stop.
+warn about paid cost for long caps (`>24 h`), a disabled idle stop, or a wall
+cap that is not longer than the typical cold start for the selected plan.
 
 Port availability is checked before provisioning: `setup` tests the local
 `TUNNEL_PORT` and reports a next-free suggestion without changing it; `doctor`
@@ -576,7 +577,7 @@ and records `TEARDOWN_UNVERIFIED` with preserved state if verification fails.
   exclusive.
 - **Stable errors:** failures map to stable codes (`MISSING_CLI`, `NO_AUTH`,
   `AUTH_UNKNOWN`, `NO_ENTITLEMENT`, `PORT_BUSY`, `MODEL_MISMATCH`,
-  `HEALTH_TIMEOUT`, `STALE_SESSION`, `KEYRING`, `TEARDOWN_UNVERIFIED`,
+  `HEALTH_TIMEOUT`, `WALL_CAP`, `STALE_SESSION`, `KEYRING`, `TEARDOWN_UNVERIFIED`,
   `BUDGET_REACHED`, `SUPERVISOR_ACTIVATION`, …) with
   `What happened / What it means / What to do` text. Structured event/down
   errors include the code and redacted detail.
@@ -780,6 +781,17 @@ the caps later with `./colabctl config set IDLE_MIN=0 MAX_SESSION_MIN=120`
 (example values; edits only those allowlisted keys in `colab.env` and keeps a
 mode-0600 backup), or edit `colab.env` directly. Changes apply to the next
 session/supervisor start.
+
+**Cold start and the caps:** the wall timer starts when VM provisioning
+finishes (just before bootstrap), so cold start **counts toward**
+`MAX_SESSION_MIN`. If the wall cap is reached while the engine is still cold,
+Start fails with `WALL_CAP`, forces verified teardown, and does not wait for
+the rest of `HEALTH_TIMEOUT`. Keep `MAX_SESSION_MIN` longer than a typical cold
+start (~5–13 min paid, ~30 min Free-shaped); setup warns otherwise. The idle
+timer starts only when the supervisor activates after `/health` is ready, so
+cold start **does not consume** `IDLE_MIN` and cannot trigger an idle stop
+before the endpoint is available. `HEALTH_TIMEOUT` remains the separate bound
+on how long startup may wait for `/health`.
 
 ## Troubleshooting
 

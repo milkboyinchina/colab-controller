@@ -1331,6 +1331,27 @@ def _bool_value(raw) -> bool:
     return str(raw).strip().lower() in ("1", "true", "yes", "on")
 
 
+def short_wall_cap_warning(selection: dict) -> "str | None":
+    """Warn when MAX_SESSION_MIN cannot outlast a typical cold start."""
+    try:
+        wall = int(selection.get("max_session_min") or 0)
+    except (TypeError, ValueError):
+        return None
+    if selection.get("free"):
+        limit = 30
+        typical = "~30 min Free-shaped (2 vCPU)"
+    else:
+        limit = 13
+        gpu = str(selection.get("gpu") or "T4").strip().upper()
+        typical = f"~5-13 min paid {gpu}"
+    if wall <= limit:
+        return (f"Wall cap ({wall} min) is not longer than the typical cold "
+                f"start ({typical}); cold start counts toward MAX_SESSION_MIN, "
+                "so the session may stop immediately after becoming ready or "
+                "abort during startup. Choose a larger wall cap (e.g. 180 min).")
+    return None
+
+
 def _default_selection(cfg: dict) -> dict:
     tier = str(cfg.get("TIER", "auto")).strip().lower()
     gpu = str(cfg.get("COLAB_GPU", "T4")).strip().upper()
@@ -1566,6 +1587,10 @@ def collect_selection(paths, cfg, args, detection: dict, interactive: bool = Tru
                   f"{wall_min} min) — this paid {gpu} session can keep consuming "
                   "compute units until the cap or hard budget threshold; use Stop "
                   "when done.", file=out)
+    short_wall = short_wall_cap_warning(
+        {"free": free, "gpu": gpu, "max_session_min": wall_min})
+    if interactive and short_wall:
+        print(f"  Warning: {short_wall}", file=out)
 
     return {
         "plan": plan,
@@ -1727,6 +1752,9 @@ def build_review(paths, cfg, selection: dict, updates: dict,
                 f"{selection['max_session_min']} min): this paid {selection['gpu']} "
                 "session can keep consuming compute units until the cap or hard "
                 "budget threshold; check cost/time-left and Stop when done.")
+    short_wall = short_wall_cap_warning(selection)
+    if short_wall:
+        warnings.append(short_wall)
     # Warn when POLY_PORT and TUNNEL_PORT overlap numerically (different hosts,
     # but often a copy/paste mistake).
     poly_port = str(cfg.get("POLY_PORT", "")).strip()

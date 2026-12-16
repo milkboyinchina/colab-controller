@@ -532,6 +532,16 @@ UI `tui.py` / `colabctl app`.
   with `--json-events` is a usage error. Engine-health wait emits an initial
   event and periodic (~60s) elapsed updates; the client wait timeout is
   `max(45 min, HEALTH_TIMEOUT + 15 min)`. JSON/event contracts are unchanged.
+- **Cold start vs idle/wall caps:** `started_at` is written after VM
+  provisioning and before bootstrap, so cold start counts toward
+  `MAX_SESSION_MIN`; the wall cap is enforced at bootstrap/health/tunnel
+  checkpoints (including `wait_health`), failing `WALL_CAP` with forced
+  verified teardown rather than waiting past the cap. Setup/review warn when
+  `MAX_SESSION_MIN` is not longer than the typical cold start (paid <= 13 min,
+  Free-shaped <= 30 min). The idle timer starts at supervisor activation
+  (`last_change` in `cmd_watch`), so cold start does not consume `IDLE_MIN`
+  and cannot trigger an idle stop before `/health` is ready. `HEALTH_TIMEOUT`
+  remains the separate startup wait bound.
 - **Graceful mid-start Stop:** while `STARTING`, `down`/`stop` (TUI Stop /
   Ctrl-X) uses Stop priority to cancel the active Start at the next safe
   checkpoint. Local `colab`/SSH waits accept the cancel token and terminate the

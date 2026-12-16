@@ -50,6 +50,12 @@ own additive `schema_version`.
   it is stopping an active Start; `status --plain` shows the current operation
   step and elapsed time, and `status --json` adds an additive `operation`
   progress object from the journal.
+- Clarified cold-start vs cap interaction and enforced it: cold start counts
+  toward `MAX_SESSION_MIN` and now aborts with `WALL_CAP` during bootstrap/
+  health/tunnel checkpoints (forced verified teardown) instead of waiting past
+  the wall cap; idle time still starts only when the supervisor activates after
+  `/health`, so cold start does not consume `IDLE_MIN`. Setup/review warn when
+  the wall cap is not longer than the typical cold start for the selected plan.
 
 ### Documentation
 

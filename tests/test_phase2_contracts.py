@@ -462,6 +462,7 @@ class ErrorMappingTests(BaseCase):
             "TEARDOWN_UNVERIFIED: sessions still listed": "TEARDOWN_UNVERIFIED",
             "runtime did not become reachable over ssh": "RUNTIME_NOT_READY",
             "hard budget reached": "BUDGET_REACHED",
+            "MAX_SESSION_MIN (5 min) wall cap reached during startup": "WALL_CAP",
         }
         for msg, expected in cases.items():
             self.assertEqual(self.mod.classify_error_message(msg), expected, msg)
@@ -579,6 +580,71 @@ class ErrorMappingTests(BaseCase):
         self.assertIn("waiting for engine health", events[0][1])
         self.assertIn("timeout 45m", events[0][1])
         self.assertIn("cold start", events[0][1])
+
+    def test_wall_cap_aborts_cold_start_with_forced_cleanup(self):
+        sess = self.mod.Session(self.cfg(IDLE_MIN="0", MAX_SESSION_MIN="1"))
+        sess.poly_port = 8081
+        sess.enforce_wall_cap = True
+        state = self.root / "state"
+        state.mkdir(exist_ok=True)
+        (state / "started_at").write_text(str(int(time.time()) - 120),
+                                          encoding="utf-8")
+        with self.assertRaises(self.mod.ColabctlError) as ctx:
+            sess.wait_health(2700)
+        self.assertEqual(ctx.exception.error_code, "WALL_CAP")
+        self.assertIn("wall cap reached during startup", ctx.exception.detail)
+
+        mod = self.mod
+
+        class FakeSession:
+            def __init__(self, cfg, cancel=None):
+                self.name = "qwen4-t4"
+                self.profile = {}
+                self.tunnel_port = 18081
+                self.provisioned_here = True
+                self.reused_existing = False
+                self.cancel = cancel
+
+            def preflight(self):
+                pass
+
+            def provision(self):
+                pass
+
+            def bootstrap(self):
+                raise mod.ColabctlError(
+                    "WALL_CAP", "MAX_SESSION_MIN (1 min) wall cap reached during startup")
+
+            def checkpoint(self):
+                pass
+
+        auth_ok = {"status": "authenticated", "code": "AUTH_OK",
+                   "checked": True, "message": "ok"}
+        teardown_payload = {
+            "stop_requested": True, "assignment_count": 0,
+            "remaining_sessions": [], "verified": True, "error": None,
+            "schema_version": 1, "command": "down",
+            "operation_id": "op-wall-cap-0001", "code": "OK",
+            "message": "STOP CONFIRMED", "error_info": None,
+        }
+        cfg_no_cleanup = self.cfg(CLEANUP_ON_FAILURE="false")
+        worker = self.mod.LifecycleWorker()
+        token = self.mod.CancelToken("op-wall-cap-0001")
+        ctx = self.mod.OperationContext(worker, "op-wall-cap-0001", token)
+        with mock.patch.object(self.mod, "auth_probe", return_value=auth_ok), \
+                mock.patch.object(self.mod, "budget_gate"), \
+                mock.patch.object(self.mod, "cu_balance", return_value=5.0), \
+                mock.patch.object(self.mod, "spawn_startup_watchdog", return_value=777), \
+                mock.patch.object(self.mod, "Session", FakeSession), \
+                mock.patch.object(self.mod, "_cmd_down",
+                                  return_value=(teardown_payload, 0)) as down:
+            result = self.mod.execute_start_operation(
+                cfg_no_cleanup, {"action": "start"}, ctx)
+        self.assertEqual(result["error_code"], "WALL_CAP")
+        self.assertTrue(result["data"]["verified"])
+        self.assertFalse(result["data"]["billing_may_be_active"])
+        self.assertIn("verified teardown completed", result["message"])
+        down.assert_called_once()
 
     def test_preflight_enforces_new_config_bounds_and_safe_paths(self):
         cases = (
